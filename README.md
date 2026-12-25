@@ -1,0 +1,136 @@
+# DriftHeal Proxy
+
+Webhook proxy that sits between your source services and destinations to detect JSON schema drift, mask sensitive data, and recover events safely before anything breaks silently.
+
+```text
+Source Service (Stripe / Shopify / n8n / Make / Zapier / Custom)
+        │
+        ▼
+  DriftHeal Proxy
+   ├─ 1. Verify signature / shared secret on raw HTTP bytes
+   ├─ 2. Persist raw payload durably (BYTEA) + deduplicate via idempotency key
+   ├─ 3. Validate against approved Golden Schema (Ajv Draft 2020-12)
+   ├─ 4. Apply approved JSONata rule in a memory/time-limited worker sandbox
+   └─ 5. Forward safely with SSRF protection (DNS pinning, no redirects)
+        │
+        ▼
+Destination Service
+```
+
+## Features
+
+- **Provider-specific authentication before parsing**: Constant-time shared-secret, Bearer, and Basic Auth verification (`custom`, `n8n`, `make`, `zapier`), base64 HMAC-SHA256 for `shopify`, and `Stripe-Signature` (`v1` only, `v0` ignored, 300 s timestamp tolerance, key rotation) for `stripe`.
+- **Zero-loss durable ingestion**: Raw HTTP bodies are stored as `BYTEA` in PostgreSQL before returning `202 Accepted`; duplicate idempotency keys return `200 duplicate`; storage failures return `503`.
+- **Golden Schema & drift detection**: Infer Draft 2020-12 schemas from sample payloads, review and approve them, and detect missing/extra/type-mismatched fields at runtime.
+- **Safe Mode rule healing**: Drifted events are held safely (`drift_detected`) until a proposed JSONata rule is tested in an isolated `worker_threads` sandbox, validated back against the Golden Schema, and explicitly approved.
+- **Optional AI drift suggestions**: OpenAI-compatible adapter (`AI_API_URL`, `AI_API_KEY`, `AI_MODEL`) that sends only masked payloads and sandbox-verifies every proposal before saving it as `proposed`.
+- **Optional Telegram alerts & inline approval**: Masked drift notifications with fail-closed callback verification (`X-Telegram-Bot-Api-Secret-Token` + `chat_id` check + idempotent state transition).
+- **SSRF & privacy controls**: HTTPS-only destination policy by default, private/loopback/link-local/metadata IP blocking (IPv4 & IPv6), DNS pinning against rebinding, blocked `3xx` redirects, AES-256-GCM secret encryption, `scrypt` password hashing, opaque `HttpOnly` session cookies, PII masking, retention purging, and account erasure (`NULL`-based erasure + pseudonymized `audit_logs`).
+- **Responsive React 19 PWA dashboard**: Mobile bottom navigation and desktop sidebar layout with Endpoints, Events (status filter, delivery attempts, replay), Rules (sandbox testing, approve/reject), and Privacy controls.
+
+## Tech Stack
+
+- **API**: TypeScript, Hono v5, `@hono/node-server`
+- **Database**: PostgreSQL (tested with PostgreSQL 18 and Neon serverless Postgres with pooled/direct URLs)
+- **Schema & Transforms**: Ajv 2020-12, JSONata inside isolated Node `worker_threads`
+- **Frontend**: React 19, Vite, Progressive Web App (`manifest.webmanifest` + shell-only service worker)
+- **Package Manager**: `pnpm`
+
+## Quick Start
+
+```bash
+pnpm install
+cp .env.example .env.local
+```
+
+Set `DATABASE_URL` and `DATABASE_URL_UNPOOLED` in `.env.local` if using PostgreSQL (leave `DATABASE_URL` empty to run in local in-memory development mode).
+
+Run database migrations (uses `DATABASE_URL_UNPOOLED` when present):
+
+```bash
+pnpm run db:migrate
+```
+
+Build the web dashboard and start the server:
+
+```bash
+pnpm run build:web
+pnpm start
+```
+
+Open `http://127.0.0.1:3000`.
+
+### Generate a master key
+
+Secrets are encrypted at rest with AES-256-GCM using `DRIFTHEAL_MASTER_KEY` (required when `NODE_ENV=production`):
+
+```bash
+node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
+```
+
+## Verification
+
+```bash
+pnpm run typecheck
+pnpm run lint
+pnpm test
+pnpm run build:web
+```
+
+The live PostgreSQL integration test (`src/store/postgres.live.test.ts`) runs automatically when `DATABASE_URL` is set in the environment and is skipped otherwise.
+
+## Environment Variables
+
+| Variable | Required | Description |
+| --- | --- | --- |
+| `NODE_ENV` | Production | Set to `production` to enforce secure cookies and master key |
+| `PORT` | No | HTTP listen port (default `3000`; `render.yaml` sets `10000`) |
+| `DRIFTHEAL_MASTER_KEY` | Production | 32-byte key (64 hex chars or base64) for AES-256-GCM secret encryption |
+| `DATABASE_URL` | No | PostgreSQL pooled URL (`sslmode=verify-full` recommended). Omit for in-memory dev mode |
+| `DATABASE_URL_UNPOOLED` | Migrations | Direct (non-pooled) PostgreSQL URL used by `pnpm run db:migrate` |
+| `TRUST_PROXY` | Behind proxy | Set to `1` when behind a trusted reverse proxy setting `X-Forwarded-For` |
+| `ALLOW_HTTP_TARGETS` | No | Set to `1` only in local dev to allow non-private `http://` targets |
+| `AI_API_URL`, `AI_API_KEY`, `AI_MODEL` | Optional | Enables OpenAI-compatible AI rule proposals on masked diffs |
+| `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `TELEGRAM_WEBHOOK_SECRET`, `PUBLIC_BASE_URL` | Optional | Enables Telegram drift alerts and inline Approve/Reject callbacks |
+
+## Deployment (Render + Neon)
+
+1. Provision a PostgreSQL database (for example on [Neon](https://neon.com)) and run `pnpm run db:migrate` against its direct connection string.
+2. Deploy with the included [`render.yaml`](render.yaml) Blueprint (`runtime: docker`, `plan: free`, `healthCheckPath: /health`).
+3. Provide `DATABASE_URL` (pooled) and `DRIFTHEAL_MASTER_KEY` in the Render dashboard.
+4. Optionally configure an external uptime ping (e.g. `cron-job.org`) against `GET /health` every 10 minutes. `/health` does not query the database, so serverless Postgres computes can still scale to zero while idle.
+
+## Docker
+
+```bash
+docker build -t driftheal-proxy .
+docker run --rm -p 3000:3000 driftheal-proxy
+```
+
+## Documentation
+
+- [Architecture & Security Boundaries](docs/architecture.md)
+- [Provider Verification Guide](docs/providers-guide.md)
+- [Security Policy](SECURITY.md)
+
+## Repository Layout
+
+```text
+db/001_init.sql          PostgreSQL schema migration
+docs/                    Architecture and provider guides
+src/ai/                  Optional AI drift rule suggester (masked input)
+src/crypto/              AES-256-GCM secret encryption & scrypt password hashing
+src/db/                  Migration runner
+src/delivery/            SSRF-safe HTTP client, retry/DLQ/replay worker
+src/middleware/          Privacy-aware in-memory rate limiter
+src/notify/              Optional Telegram alert notifier & callback verifier
+src/schema/              Ajv 2020-12 Golden Schema inference & drift detection
+src/store/               Store contract, MemoryStore, PostgresStore
+src/transform/           Isolated worker_threads JSONata runner
+src/webhook/             Provider verification, PII masking, raw-byte ingestion
+web/                     Mobile-first & desktop-responsive React 19 PWA
+```
+
+## License
+
+All rights reserved. Choose and add a `LICENSE` file before opening this repository publicly.
