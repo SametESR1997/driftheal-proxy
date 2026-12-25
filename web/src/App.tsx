@@ -8,6 +8,16 @@ import {
   type WebhookEvent,
 } from './api.ts'
 
+const GITHUB_REPO_URL = 'https://github.com/SametESR1997/driftheal-proxy'
+
+function GitHubIcon() {
+  return (
+    <svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor" aria-hidden="true">
+      <path d="M8 0C3.58 0 0 3.58 0 8a8 8 0 0 0 5.47 7.59c.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.5 7.5 0 0 1 4 0c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z" />
+    </svg>
+  )
+}
+
 type Tab = 'endpoints' | 'events' | 'rules' | 'privacy'
 
 type DriftItem = { path: string; kind: string; expected?: string; actual?: string }
@@ -53,8 +63,8 @@ function AuthView({ onAuthenticated }: { onAuthenticated: (user: User) => void }
   )
 
   return (
-    <main className="app-shell">
-      <div className="card">
+    <main className="auth-shell">
+      <div className="card auth-card">
         <h1>
           <span className="brand-dot" aria-hidden="true" />
           DriftHeal Proxy
@@ -96,6 +106,12 @@ function AuthView({ onAuthenticated }: { onAuthenticated: (user: User) => void }
             </button>
           </div>
         </form>
+        <div className="auth-footer">
+          <a className="github-link" href={GITHUB_REPO_URL} target="_blank" rel="noopener noreferrer">
+            <GitHubIcon />
+            View on GitHub
+          </a>
+        </div>
       </div>
     </main>
   )
@@ -303,87 +319,93 @@ function EndpointsTab({
 
   return (
     <>
-      <section className="card">
-        <h2>New Endpoint (Safe Mode)</h2>
-        <form action={createAction}>
-          <div className="field">
-            <label htmlFor={nameId}>Name</label>
-            <input id={nameId} name="name" placeholder="Orders Webhook" required />
-          </div>
-          <div className="field">
-            <label htmlFor={providerId}>Provider</label>
-            <select id={providerId} name="provider" defaultValue="custom">
-              <option value="custom">Custom JSON</option>
-              <option value="n8n">n8n</option>
-              <option value="make">Make</option>
-              <option value="zapier">Zapier</option>
-              <option value="shopify">Shopify</option>
-              <option value="stripe">Stripe</option>
-            </select>
-          </div>
-          <div className="field">
-            <label htmlFor={targetId}>Target URL (HTTPS)</label>
-            <input
-              id={targetId}
-              name="targetUrl"
-              type="url"
-              placeholder="https://api.example.com/hook"
-              required
-            />
-          </div>
-          <div className="field">
-            <label htmlFor={secretId}>Verification secret (never shown again after saving)</label>
-            <input id={secretId} name="secret" type="password" required />
-          </div>
-          <button type="submit" disabled={creating}>
-            {creating ? 'Saving...' : 'Create endpoint'}
-          </button>
-        </form>
-      </section>
+      <div className={endpoints.length > 0 ? 'section-grid two-col' : 'section-grid'}>
+        <section className="card">
+          <h2>New Endpoint (Safe Mode)</h2>
+          <form action={createAction}>
+            <div className="field">
+              <label htmlFor={nameId}>Name</label>
+              <input id={nameId} name="name" placeholder="Orders Webhook" required />
+            </div>
+            <div className="field">
+              <label htmlFor={providerId}>Provider</label>
+              <select id={providerId} name="provider" defaultValue="custom">
+                <option value="custom">Custom JSON</option>
+                <option value="n8n">n8n</option>
+                <option value="make">Make</option>
+                <option value="zapier">Zapier</option>
+                <option value="shopify">Shopify</option>
+                <option value="stripe">Stripe</option>
+              </select>
+            </div>
+            <div className="field">
+              <label htmlFor={targetId}>Target URL (HTTPS)</label>
+              <input
+                id={targetId}
+                name="targetUrl"
+                type="url"
+                placeholder="https://api.example.com/hook"
+                required
+              />
+            </div>
+            <div className="field">
+              <label htmlFor={secretId}>Verification secret (never shown again after saving)</label>
+              <input id={secretId} name="secret" type="password" required />
+            </div>
+            <button type="submit" disabled={creating}>
+              {creating ? 'Saving...' : 'Create endpoint'}
+            </button>
+          </form>
+        </section>
 
-      {endpoints.map((ep) => (
-        <EndpointCard key={ep.id} ep={ep} onChanged={onChanged} onMessage={onMessage} />
-      ))}
+        {endpoints.length > 0 ? (
+          <section className="card">
+            <h2>Suggest Golden Schema</h2>
+            <div className="field">
+              <label htmlFor="schema-ep">Endpoint</label>
+              <select
+                id="schema-ep"
+                value={selectedEndpointId || endpoints[0].id}
+                onChange={(e) => setSelectedEndpointId(e.target.value)}
+              >
+                {endpoints.map((ep) => (
+                  <option key={ep.id} value={ep.id}>
+                    {ep.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="field">
+              <label htmlFor="schema-sample">Sample JSON (object or array)</label>
+              <textarea
+                id="schema-sample"
+                value={sampleText}
+                onChange={(e) => setSampleText(e.target.value)}
+              />
+            </div>
+            <div className="row">
+              <button type="button" onClick={() => void handleInfer()}>
+                Suggest schema
+              </button>
+              {suggestedSchema ? (
+                <button type="button" className="secondary" onClick={() => void handleApproveSchema()}>
+                  Approve schema
+                </button>
+              ) : null}
+            </div>
+            {suggestedSchema ? (
+              <pre className="code-block">{JSON.stringify(suggestedSchema, null, 2)}</pre>
+            ) : null}
+          </section>
+        ) : null}
+      </div>
 
       {endpoints.length > 0 ? (
-        <section className="card">
-          <h2>Suggest Golden Schema</h2>
-          <div className="field">
-            <label htmlFor="schema-ep">Endpoint</label>
-            <select
-              id="schema-ep"
-              value={selectedEndpointId || endpoints[0].id}
-              onChange={(e) => setSelectedEndpointId(e.target.value)}
-            >
-              {endpoints.map((ep) => (
-                <option key={ep.id} value={ep.id}>
-                  {ep.name}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div className="field">
-            <label htmlFor="schema-sample">Sample JSON (object or array)</label>
-            <textarea
-              id="schema-sample"
-              value={sampleText}
-              onChange={(e) => setSampleText(e.target.value)}
-            />
-          </div>
-          <div className="row">
-            <button type="button" onClick={() => void handleInfer()}>
-              Suggest schema
-            </button>
-            {suggestedSchema ? (
-              <button type="button" className="secondary" onClick={() => void handleApproveSchema()}>
-                Approve schema
-              </button>
-            ) : null}
-          </div>
-          {suggestedSchema ? (
-            <pre className="code-block">{JSON.stringify(suggestedSchema, null, 2)}</pre>
-          ) : null}
-        </section>
+        <div className="card-grid">
+          {endpoints.map((ep) => (
+            <EndpointCard key={ep.id} ep={ep} onChanged={onChanged} onMessage={onMessage} />
+          ))}
+        </div>
       ) : null}
     </>
   )
@@ -501,10 +523,13 @@ function EventsTab({
         <section className="card">
           <p className="muted">No webhook events match this filter.</p>
         </section>
-      ) : null}
-      {events.map((ev) => (
-        <EventCard key={ev.id} ev={ev} onReplay={onReplay} />
-      ))}
+      ) : (
+        <div className="card-grid">
+          {events.map((ev) => (
+            <EventCard key={ev.id} ev={ev} onReplay={onReplay} />
+          ))}
+        </div>
+      )}
     </>
   )
 }
@@ -602,11 +627,11 @@ function RulesTab({
     )
   }
   return (
-    <>
+    <div className="card-grid">
       {rules.map((rule) => (
         <RuleCard key={rule.id} rule={rule} onApprove={onApprove} onReject={onReject} />
       ))}
-    </>
+    </div>
   )
 }
 
@@ -715,27 +740,33 @@ export function App() {
   const pendingRulesCount = rules.filter((r) => r.status === 'proposed').length
 
   return (
-    <>
+    <div className="app-layout">
       <main className="app-shell">
         <header className="topbar">
-          <h1>
+          <h1 className="topbar-brand">
             <span className="brand-dot" aria-hidden="true" />
             DriftHeal
           </h1>
-          <button
-            type="button"
-            className="secondary"
-            onClick={() => {
-              void api.logout().then(() => {
-                setUser(null)
-                setEndpoints([])
-                setEvents([])
-                setRules([])
-              })
-            }}
-          >
-            Sign out
-          </button>
+          <div className="topbar-actions">
+            <a className="github-link" href={GITHUB_REPO_URL} target="_blank" rel="noopener noreferrer">
+              <GitHubIcon />
+              GitHub
+            </a>
+            <button
+              type="button"
+              className="secondary"
+              onClick={() => {
+                void api.logout().then(() => {
+                  setUser(null)
+                  setEndpoints([])
+                  setEvents([])
+                  setRules([])
+                })
+              }}
+            >
+              Sign out
+            </button>
+          </div>
         </header>
 
         <section className="stats-grid" aria-label="Overview metrics">
@@ -816,9 +847,21 @@ export function App() {
             }}
           />
         ) : null}
+
+        <footer className="app-footer">
+          <span>DriftHeal Proxy · Safe Mode webhook recovery</span>
+          <a href={GITHUB_REPO_URL} target="_blank" rel="noopener noreferrer">
+            <GitHubIcon />
+            SametESR1997/driftheal-proxy
+          </a>
+        </footer>
       </main>
 
       <nav className="bottom-nav" aria-label="Primary navigation">
+        <div className="nav-brand">
+          <span className="brand-dot" aria-hidden="true" />
+          DriftHeal
+        </div>
         <button className={tab === 'endpoints' ? 'active' : ''} onClick={() => setTab('endpoints')}>
           Endpoints
         </button>
@@ -832,6 +875,6 @@ export function App() {
           Privacy
         </button>
       </nav>
-    </>
+    </div>
   )
 }
