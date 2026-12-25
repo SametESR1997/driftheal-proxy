@@ -1,0 +1,73 @@
+import assert from 'node:assert/strict'
+import { describe, it } from 'node:test'
+import {
+  inferGoldenSchema,
+  suggestSimpleRenameRule,
+  validateAgainstGoldenSchema,
+} from '../schema/drift.ts'
+import { runSafeJsonataTransform } from '../transform/jsonata.ts'
+
+describe('schema drift & golden schema', () => {
+  it('infers optional keys across samples and detects drift', () => {
+    const schema = inferGoldenSchema([
+      { id: '1', totalAmount: 10, note: 'hi' },
+      { id: '2', totalAmount: 20 },
+    ])
+
+    const valid = validateAgainstGoldenSchema(schema, { id: '3', totalAmount: 30 })
+    assert.equal(valid.valid, true)
+
+    const drifted = validateAgainstGoldenSchema(schema, { id: '3', total_amount: 30 })
+    assert.equal(drifted.valid, false)
+    assert.ok(drifted.errors.some((e) => e.kind === 'missing_required' && e.path === '/totalAmount'))
+    assert.ok(drifted.errors.some((e) => e.kind === 'additional_property' && e.path === '/total_amount'))
+
+    const suggestion = suggestSimpleRenameRule(schema, { id: '3', total_amount: 30 })
+    assert.ok(suggestion)
+    assert.ok(suggestion.expression.includes('total_amount'))
+  })
+})
+
+describe('safe JSONata runner', () => {
+  const schema = inferGoldenSchema([{ id: '1', totalAmount: 10 }])
+
+  it('transforms valid rename expressions inside worker sandbox and checks schema', async () => {
+    const ok = await runSafeJsonataTransform({
+      expression: '{ "id": id, "totalAmount": total_amount }',
+      payload: { id: '1', total_amount: 42 },
+      goldenSchema: schema,
+    })
+    assert.equal(ok.ok, true)
+    if (ok.ok) {
+      assert.deepEqual(ok.value, { id: '1', totalAmount: 42 })
+    }
+
+    const badOutput = await runSafeJsonataTransform({
+      expression: '{ "id": id, "totalAmount": "not-a-number" }',
+      payload: { id: '1' },
+      goldenSchema: schema,
+    })
+    assert.equal(badOutput.ok, false)
+    if (!badOutput.ok) {
+      assert.equal(badOutput.reason, 'schema_validation_failed')
+    }
+  })
+
+  it('rejects forbidden functions and oversized expressions', async () => {
+    const forbidden = await runSafeJsonataTransform({
+      expression: '$eval("1+1")',
+      payload: { id: '1' },
+      goldenSchema: schema,
+    })
+    assert.equal(forbidden.ok, false)
+    if (!forbidden.ok) assert.equal(forbidden.reason, 'forbidden_expression')
+
+    const tooLong = await runSafeJsonataTransform({
+      expression: 'a'.repeat(2100),
+      payload: { id: '1' },
+      goldenSchema: schema,
+    })
+    assert.equal(tooLong.ok, false)
+    if (!tooLong.ok) assert.equal(tooLong.reason, 'expression_too_long')
+  })
+})

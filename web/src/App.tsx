@@ -1,0 +1,601 @@
+import { useActionState, useEffect, useId, useState } from 'react'
+import { api, type Endpoint, type HealingRule, type User, type WebhookEvent } from './api.ts'
+
+type Tab = 'endpoints' | 'events' | 'rules' | 'privacy'
+
+function AuthView({ onAuthenticated }: { onAuthenticated: (user: User) => void }) {
+  const [isRegister, setIsRegister] = useState(false)
+  const nameId = useId()
+  const emailId = useId()
+  const passwordId = useId()
+
+  const [error, submitAction, isPending] = useActionState(
+    async (_prev: string | null, formData: FormData) => {
+      const email = String(formData.get('email') ?? '')
+      const password = String(formData.get('password') ?? '')
+      const name = String(formData.get('name') ?? '')
+      try {
+        const res = isRegister
+          ? await api.register({ name, email, password })
+          : await api.login({ email, password })
+        onAuthenticated(res.user)
+        return null
+      } catch (err) {
+        return err instanceof Error ? err.message : 'Request failed'
+      }
+    },
+    null,
+  )
+
+  return (
+    <main className="app-shell">
+      <div className="card">
+        <h1>DriftHeal Proxy</h1>
+        <p className="muted">Detect webhook schema drift, mask sensitive data, and recover safely.</p>
+        {error ? <div className="notice error">{error}</div> : null}
+        <form action={submitAction}>
+          {isRegister ? (
+            <div className="field">
+              <label htmlFor={nameId}>Name</label>
+              <input id={nameId} name="name" required autoComplete="name" />
+            </div>
+          ) : null}
+          <div className="field">
+            <label htmlFor={emailId}>Email</label>
+            <input id={emailId} name="email" type="email" required autoComplete="email" />
+          </div>
+          <div className="field">
+            <label htmlFor={passwordId}>Password (at least 8 characters)</label>
+            <input
+              id={passwordId}
+              name="password"
+              type="password"
+              minLength={8}
+              required
+              autoComplete={isRegister ? 'new-password' : 'current-password'}
+            />
+          </div>
+          <div className="row">
+            <button type="submit" disabled={isPending}>
+              {isPending ? 'Please wait...' : isRegister ? 'Create account' : 'Sign in'}
+            </button>
+            <button
+              type="button"
+              className="secondary"
+              onClick={() => setIsRegister((prev) => !prev)}
+            >
+              {isRegister ? 'Sign in' : 'Sign up'}
+            </button>
+          </div>
+        </form>
+      </div>
+    </main>
+  )
+}
+
+function EndpointsTab({
+  endpoints,
+  onChanged,
+  onMessage,
+}: {
+  endpoints: Endpoint[]
+  onChanged: () => Promise<void>
+  onMessage: (msg: string, isError?: boolean) => void
+}) {
+  const nameId = useId()
+  const providerId = useId()
+  const targetId = useId()
+  const secretId = useId()
+  const [sampleText, setSampleText] = useState('{"id":"ord_1","total":42}')
+  const [selectedEndpointId, setSelectedEndpointId] = useState<string>('')
+  const [suggestedSchema, setSuggestedSchema] = useState<Record<string, unknown> | null>(null)
+
+  const [, createAction, creating] = useActionState(
+    async (_prev: null, formData: FormData) => {
+      const provider = String(formData.get('provider')) as Endpoint['provider']
+      const secret = String(formData.get('secret') ?? '')
+      const auth =
+        provider === 'shopify'
+          ? { type: 'shopify_hmac', secret }
+          : provider === 'stripe'
+            ? { type: 'stripe_signature', secret }
+            : { type: 'shared_secret', headerName: 'x-webhook-secret', secret }
+      try {
+        await api.createEndpoint({
+          name: String(formData.get('name') ?? ''),
+          provider,
+          targetUrl: String(formData.get('targetUrl') ?? ''),
+          mode: 'safe',
+          auth,
+        })
+        await onChanged()
+        onMessage('Endpoint created in Safe Mode. Secret encrypted on the server.')
+      } catch (err) {
+        onMessage(err instanceof Error ? err.message : 'Failed to create endpoint', true)
+      }
+      return null
+    },
+    null,
+  )
+
+  const handleInfer = async () => {
+    const targetIdVal = selectedEndpointId || endpoints[0]?.id
+    if (!targetIdVal) return
+    try {
+      const sample = JSON.parse(sampleText)
+      const res = await api.inferSchema(targetIdVal, Array.isArray(sample) ? sample : [sample])
+      setSuggestedSchema(res.suggestedSchema)
+      setSelectedEndpointId(targetIdVal)
+    } catch (err) {
+      onMessage(err instanceof Error ? err.message : 'Invalid JSON sample', true)
+    }
+  }
+
+  const handleApproveSchema = async () => {
+    const targetIdVal = selectedEndpointId || endpoints[0]?.id
+    if (!targetIdVal || !suggestedSchema) return
+    try {
+      await api.updateEndpointSchema(targetIdVal, suggestedSchema)
+      setSuggestedSchema(null)
+      await onChanged()
+      onMessage('Golden Schema approved.')
+    } catch (err) {
+      onMessage(err instanceof Error ? err.message : 'Failed to save schema', true)
+    }
+  }
+
+  return (
+    <>
+      <section className="card">
+        <h2>New Endpoint (Safe Mode)</h2>
+        <form action={createAction}>
+          <div className="field">
+            <label htmlFor={nameId}>Name</label>
+            <input id={nameId} name="name" placeholder="Orders Webhook" required />
+          </div>
+          <div className="field">
+            <label htmlFor={providerId}>Provider</label>
+            <select id={providerId} name="provider" defaultValue="custom">
+              <option value="custom">Custom JSON</option>
+              <option value="n8n">n8n</option>
+              <option value="make">Make</option>
+              <option value="zapier">Zapier</option>
+              <option value="shopify">Shopify</option>
+              <option value="stripe">Stripe</option>
+            </select>
+          </div>
+          <div className="field">
+            <label htmlFor={targetId}>Target URL (HTTPS)</label>
+            <input id={targetId} name="targetUrl" type="url" placeholder="https://api.example.com/hook" required />
+          </div>
+          <div className="field">
+            <label htmlFor={secretId}>Verification secret (never shown again after saving)</label>
+            <input id={secretId} name="secret" type="password" required />
+          </div>
+          <button type="submit" disabled={creating}>
+            {creating ? 'Saving...' : 'Create endpoint'}
+          </button>
+        </form>
+      </section>
+
+      {endpoints.map((ep) => {
+        const proxyUrl = `${window.location.origin}${ep.proxyPath}`
+        return (
+          <section className="card" key={ep.id}>
+            <div className="row" style={{ justifyContent: 'space-between' }}>
+              <h3>{ep.name}</h3>
+              <span className={`badge ${ep.active ? 'delivered' : 'dlq'}`}>
+                {ep.provider} · {ep.mode} · {ep.active ? 'active' : 'paused'}
+              </span>
+            </div>
+            <div className="code-block">{proxyUrl}</div>
+            <div className="row">
+              <button
+                type="button"
+                className="secondary"
+                onClick={() => {
+                  void navigator.clipboard?.writeText(proxyUrl)
+                    .then(() => onMessage('Proxy URL copied to clipboard.'))
+                    .catch(() => onMessage('Copy failed; you can select the URL manually.', true))
+                }}
+              >
+                Copy URL
+              </button>
+              <button
+                type="button"
+                className={ep.active ? 'danger' : 'secondary'}
+                onClick={async () => {
+                  try {
+                    await api.setEndpointActive(ep.id, !ep.active)
+                    await onChanged()
+                    onMessage(ep.active ? 'Endpoint paused.' : 'Endpoint activated.')
+                  } catch (err) {
+                    onMessage(err instanceof Error ? err.message : 'Failed to update status', true)
+                  }
+                }}
+              >
+                {ep.active ? 'Pause' : 'Activate'}
+              </button>
+            </div>
+            <p className="muted">
+              Target: {ep.targetUrl} · Auth: {ep.authConfigured ? ep.authType : 'none'} · Golden Schema:{' '}
+              {ep.goldenSchema ? 'configured' : 'not set'}
+            </p>
+          </section>
+        )
+      })}
+
+      {endpoints.length > 0 ? (
+        <section className="card">
+          <h2>Suggest Golden Schema</h2>
+          <div className="field">
+            <label htmlFor="schema-ep">Endpoint</label>
+            <select
+              id="schema-ep"
+              value={selectedEndpointId || endpoints[0].id}
+              onChange={(e) => setSelectedEndpointId(e.target.value)}
+            >
+              {endpoints.map((ep) => (
+                <option key={ep.id} value={ep.id}>{ep.name}</option>
+              ))}
+            </select>
+          </div>
+          <div className="field">
+            <label htmlFor="schema-sample">Sample JSON (object or array)</label>
+            <textarea
+              id="schema-sample"
+              value={sampleText}
+              onChange={(e) => setSampleText(e.target.value)}
+            />
+          </div>
+          <div className="row">
+            <button type="button" onClick={handleInfer}>Suggest schema</button>
+            {suggestedSchema ? (
+              <button type="button" className="secondary" onClick={handleApproveSchema}>
+                Approve schema
+              </button>
+            ) : null}
+          </div>
+          {suggestedSchema ? (
+            <pre className="code-block">{JSON.stringify(suggestedSchema, null, 2)}</pre>
+          ) : null}
+        </section>
+      ) : null}
+    </>
+  )
+}
+
+function EventsTab({
+  events,
+  statusFilter,
+  onStatusFilterChange,
+  onReplay,
+}: {
+  events: WebhookEvent[]
+  statusFilter: string
+  onStatusFilterChange: (status: string) => void
+  onReplay: (eventId: string) => Promise<void>
+}) {
+  const filterId = useId()
+  return (
+    <>
+      <section className="card">
+        <div className="field" style={{ marginBottom: 0 }}>
+          <label htmlFor={filterId}>Status filter</label>
+          <select
+            id={filterId}
+            value={statusFilter}
+            onChange={(e) => onStatusFilterChange(e.target.value)}
+          >
+            <option value="">All</option>
+            <option value="drift_detected">drift_detected</option>
+            <option value="delivered">delivered</option>
+            <option value="retrying">retrying</option>
+            <option value="dlq">dlq</option>
+            <option value="accepted">accepted</option>
+            <option value="erased">erased</option>
+          </select>
+        </div>
+      </section>
+      {events.length === 0 ? (
+        <section className="card"><p className="muted">No webhook events match this filter.</p></section>
+      ) : null}
+      {events.map((ev) => (
+        <section className="card" key={ev.id}>
+          <div className="row" style={{ justifyContent: 'space-between' }}>
+            <strong>{ev.provider}</strong>
+            <span className={`badge ${ev.status}`}>{ev.status}</span>
+          </div>
+          <p className="muted">
+            {new Date(ev.receivedAtIso).toLocaleString()} · Attempts: {ev.attemptCount}
+            {ev.lastError ? ` · Error: ${ev.lastError}` : ''}
+          </p>
+          {ev.driftSummary && ev.driftSummary.length > 0 ? (
+            <pre className="code-block">{JSON.stringify(ev.driftSummary, null, 2)}</pre>
+          ) : null}
+          <pre className="code-block">{JSON.stringify(ev.maskedPayload, null, 2)}</pre>
+          {ev.status !== 'erased' ? (
+            <button type="button" className="secondary" onClick={() => void onReplay(ev.id)}>
+              Replay
+            </button>
+          ) : null}
+        </section>
+      ))}
+    </>
+  )
+}
+
+function RuleCard({
+  rule,
+  onApprove,
+  onReject,
+}: {
+  rule: HealingRule
+  onApprove: (id: string) => Promise<void>
+  onReject: (id: string) => Promise<void>
+}) {
+  const sampleId = useId()
+  const [sampleText, setSampleText] = useState('{"id":"ord_1","total_amount":42}')
+  const [testResult, setTestResult] = useState<string | null>(null)
+  const [testError, setTestError] = useState(false)
+
+  const handleTest = async () => {
+    try {
+      const sample = JSON.parse(sampleText)
+      const res = await api.testRule(rule.id, sample, rule.jsonataExpression)
+      setTestError(false)
+      setTestResult(JSON.stringify(res.maskedOutput, null, 2))
+    } catch (err) {
+      setTestError(true)
+      setTestResult(err instanceof Error ? err.message : 'Test failed')
+    }
+  }
+
+  return (
+    <section className="card">
+      <div className="row" style={{ justifyContent: 'space-between' }}>
+        <strong>Version v{rule.version}</strong>
+        <span className={`badge ${rule.status}`}>{rule.status}</span>
+      </div>
+      <p className="muted">{rule.explanation} · Uses: {rule.usageCount}</p>
+      <pre className="code-block">{rule.jsonataExpression}</pre>
+      <div className="field">
+        <label htmlFor={sampleId}>Test with sample JSON</label>
+        <textarea
+          id={sampleId}
+          value={sampleText}
+          onChange={(e) => setSampleText(e.target.value)}
+        />
+      </div>
+      <div className="row">
+        <button type="button" className="secondary" onClick={() => void handleTest()}>
+          Test
+        </button>
+        {rule.status === 'proposed' ? (
+          <>
+            <button type="button" onClick={() => void onApprove(rule.id)}>Approve</button>
+            <button type="button" className="danger" onClick={() => void onReject(rule.id)}>Reject</button>
+          </>
+        ) : null}
+      </div>
+      {testResult ? (
+        <pre className={`code-block ${testError ? 'notice error' : ''}`}>{testResult}</pre>
+      ) : null}
+    </section>
+  )
+}
+
+function RulesTab({
+  rules,
+  onApprove,
+  onReject,
+}: {
+  rules: HealingRule[]
+  onApprove: (id: string) => Promise<void>
+  onReject: (id: string) => Promise<void>
+}) {
+  if (rules.length === 0) {
+    return <section className="card"><p className="muted">No healing rules to review.</p></section>
+  }
+  return (
+    <>
+      {rules.map((rule) => (
+        <RuleCard key={rule.id} rule={rule} onApprove={onApprove} onReject={onReject} />
+      ))}
+    </>
+  )
+}
+
+function PrivacyTab({
+  user,
+  onPurge,
+  onErase,
+}: {
+  user: User
+  onPurge: () => Promise<void>
+  onErase: () => Promise<void>
+}) {
+  const [confirmErase, setConfirmErase] = useState(false)
+  return (
+    <section className="card">
+      <h2>Privacy &amp; Data Erasure</h2>
+      <p className="muted">Account: {user.name} ({user.email})</p>
+      <p className="muted">
+        Payloads shown in the dashboard are masked; stored raw bodies are cleared when their
+        retention window expires or when your account is erased.
+      </p>
+      <div className="row">
+        <button type="button" className="secondary" onClick={() => void onPurge()}>
+          Purge expired events
+        </button>
+        {!confirmErase ? (
+          <button type="button" className="danger" onClick={() => setConfirmErase(true)}>
+            Erase account &amp; data
+          </button>
+        ) : (
+          <button type="button" className="danger" onClick={() => void onErase()}>
+            Confirm erasure (irreversible)
+          </button>
+        )}
+      </div>
+    </section>
+  )
+}
+
+export function App() {
+  const [user, setUser] = useState<User | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [tab, setTab] = useState<Tab>('endpoints')
+  const [endpoints, setEndpoints] = useState<Endpoint[]>([])
+  const [events, setEvents] = useState<WebhookEvent[]>([])
+  const [rules, setRules] = useState<HealingRule[]>([])
+  const [statusFilter, setStatusFilter] = useState('')
+  const [notice, setNotice] = useState<{ text: string; isError: boolean } | null>(null)
+
+  const refreshData = async (filterStatus = statusFilter) => {
+    const [epRes, evRes, ruleRes] = await Promise.all([
+      api.listEndpoints(),
+      api.listEvents(filterStatus || undefined),
+      api.listRules(),
+    ])
+    setEndpoints(epRes.endpoints)
+    setEvents(evRes.events)
+    setRules(ruleRes.rules)
+  }
+
+  useEffect(() => {
+    let cancelled = false
+    api
+      .me()
+      .then(async (res) => {
+        if (cancelled) return
+        setUser(res.user)
+        await refreshData()
+      })
+      .catch(() => {
+        if (!cancelled) setUser(null)
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  const showMessage = (text: string, isError = false) => setNotice({ text, isError })
+
+  if (loading) {
+    return <main className="app-shell"><p className="muted">Loading...</p></main>
+  }
+
+  if (!user) {
+    return (
+      <AuthView
+        onAuthenticated={(u) => {
+          setUser(u)
+          void refreshData()
+        }}
+      />
+    )
+  }
+
+  return (
+    <>
+      <main className="app-shell">
+        <header className="topbar">
+          <h1>DriftHeal</h1>
+          <button
+            type="button"
+            className="secondary"
+            onClick={() => {
+              void api.logout().then(() => {
+                setUser(null)
+                setEndpoints([])
+                setEvents([])
+                setRules([])
+              })
+            }}
+          >
+            Sign out
+          </button>
+        </header>
+
+        {notice ? (
+          <div className={`notice ${notice.isError ? 'error' : ''}`}>{notice.text}</div>
+        ) : null}
+
+        {tab === 'endpoints' ? (
+          <EndpointsTab endpoints={endpoints} onChanged={refreshData} onMessage={showMessage} />
+        ) : null}
+        {tab === 'events' ? (
+          <EventsTab
+            events={events}
+            statusFilter={statusFilter}
+            onStatusFilterChange={(next) => {
+              setStatusFilter(next)
+              void refreshData(next)
+            }}
+            onReplay={async (eventId) => {
+              try {
+                const res = await api.replayEvent(eventId)
+                await refreshData()
+                showMessage(`Replay outcome: ${res.outcome}`)
+              } catch (err) {
+                showMessage(err instanceof Error ? err.message : 'Replay failed', true)
+              }
+            }}
+          />
+        ) : null}
+        {tab === 'rules' ? (
+          <RulesTab
+            rules={rules}
+            onApprove={async (id) => {
+              await api.approveRule(id)
+              await refreshData()
+              showMessage('Rule approved.')
+            }}
+            onReject={async (id) => {
+              await api.rejectRule(id)
+              await refreshData()
+              showMessage('Rule rejected.')
+            }}
+          />
+        ) : null}
+        {tab === 'privacy' ? (
+          <PrivacyTab
+            user={user}
+            onPurge={async () => {
+              const res = await api.purgeExpired()
+              await refreshData()
+              showMessage(`Purged ${res.purgedCount} expired events.`)
+            }}
+            onErase={async () => {
+              await api.eraseAccount()
+              setUser(null)
+              setEndpoints([])
+              setEvents([])
+              setRules([])
+              showMessage('Your account and personal data have been erased.')
+            }}
+          />
+        ) : null}
+      </main>
+
+      <nav className="bottom-nav" aria-label="Primary navigation">
+        <button className={tab === 'endpoints' ? 'active' : ''} onClick={() => setTab('endpoints')}>
+          Endpoints
+        </button>
+        <button className={tab === 'events' ? 'active' : ''} onClick={() => setTab('events')}>
+          Events
+        </button>
+        <button className={tab === 'rules' ? 'active' : ''} onClick={() => setTab('rules')}>
+          Rules
+        </button>
+        <button className={tab === 'privacy' ? 'active' : ''} onClick={() => setTab('privacy')}>
+          Privacy
+        </button>
+      </nav>
+    </>
+  )
+}

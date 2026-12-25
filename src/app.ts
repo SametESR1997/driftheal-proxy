@@ -1,0 +1,599 @@
+import { Hono } from 'hono'
+import { bodyLimit } from 'hono/body-limit'
+import { deleteCookie, getCookie, setCookie } from 'hono/cookie'
+import { HTTPException } from 'hono/http-exception'
+import { requestId } from 'hono/request-id'
+import { secureHeaders } from 'hono/secure-headers'
+import { timeout } from 'hono/timeout'
+import {
+  decryptSecret,
+  encryptSecret,
+  generateSessionToken,
+  hashPassword,
+  sha256Hex,
+  verifyPassword,
+} from './crypto/secrets.ts'
+import { validateTargetUrlSyntax, type TargetUrlPolicy } from './delivery/ssrf.ts'
+import { processDueEvents, replayEvent, type DeliverFn } from './delivery/worker.ts'
+import { inferGoldenSchema, isValidJsonSchema, type JsonSchema } from './schema/drift.ts'
+import { createRateLimiter } from './middleware/rateLimit.ts'
+import type { DriftHealStore, EndpointMode, EndpointRecord, EventStatus, WebhookEventRecord } from './store/types.ts'
+import { runSafeJsonataTransform } from './transform/jsonata.ts'
+import type { EndpointAuthConfig, Provider } from './webhook/auth.ts'
+import { DEFAULT_MAX_BODY_BYTES, ingestWebhook } from './webhook/ingest.ts'
+import { maskForLogOrAi } from './webhook/mask.ts'
+
+const SESSION_COOKIE = 'dh_session'
+const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000
+const VALID_PROVIDERS = new Set<Provider>(['custom', 'n8n', 'make', 'zapier', 'shopify', 'stripe'])
+const VALID_MODES = new Set<EndpointMode>(['safe', 'auto_heal'])
+const VALID_EVENT_STATUSES = new Set<EventStatus>([
+  'accepted',
+  'valid',
+  'healed',
+  'drift_detected',
+  'delivered',
+  'retrying',
+  'dlq',
+  'erased',
+])
+
+export interface AppConfig {
+  store: DriftHealStore
+  masterKey: Buffer
+  secureCookies?: boolean
+  urlPolicy?: TargetUrlPolicy
+  deliver?: DeliverFn
+  nowMs?: () => number
+  processImmediately?: boolean
+  onEventAccepted?: () => void
+  trustProxy?: boolean
+  authRateLimitMax?: number
+  webhookRateLimitMax?: number
+}
+
+type AppEnv = {
+  Variables: {
+    userId: string
+    sessionTokenHash: string
+  }
+}
+
+function sanitizeEndpoint(ep: EndpointRecord) {
+  return {
+    id: ep.id,
+    name: ep.name,
+    provider: ep.provider,
+    proxyPath: `/w/${ep.id}`,
+    targetUrl: ep.targetUrl,
+    authType: ep.authType,
+    authConfigured: Boolean(ep.authConfigEncrypted),
+    targetSecretConfigured: Boolean(ep.targetSecretEncrypted),
+    mode: ep.mode,
+    goldenSchema: ep.goldenSchema,
+    active: ep.active,
+    retentionDays: ep.retentionDays,
+    maxBodyBytes: ep.maxBodyBytes,
+    createdAtIso: ep.createdAtIso,
+    updatedAtIso: ep.updatedAtIso,
+  }
+}
+
+function sanitizeEvent(ev: WebhookEventRecord) {
+  let maskedPayload: unknown = null
+  if (ev.status !== 'erased' && ev.rawBody.byteLength > 0) {
+    try {
+      const parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(ev.rawBody))
+      maskedPayload = maskForLogOrAi(parsed)
+    } catch {
+      maskedPayload = '[UNPARSEABLE]'
+    }
+  }
+  return {
+    id: ev.id,
+    endpointId: ev.endpointId,
+    provider: ev.provider,
+    status: ev.status,
+    authMethod: ev.authMethod,
+    idempotencyKey: ev.idempotencyKey,
+    schemaFingerprint: ev.schemaFingerprint,
+    driftSummary: ev.driftSummary,
+    ruleId: ev.ruleId,
+    attemptCount: ev.attemptCount,
+    nextAttemptAtIso: ev.nextAttemptAtIso,
+    lastError: ev.lastError,
+    receivedAtIso: ev.receivedAtIso,
+    expiresAtIso: ev.expiresAtIso,
+    erasedAtIso: ev.erasedAtIso,
+    safeHeaders: ev.safeHeaders,
+    maskedPayload,
+    maskedTransformedBody:
+      ev.transformedBody !== null ? maskForLogOrAi(ev.transformedBody) : null,
+  }
+}
+
+function parseAuthInput(input: unknown): EndpointAuthConfig | null {
+  if (!input || typeof input !== 'object') return null
+  const raw = input as Record<string, unknown>
+  switch (raw.type) {
+    case 'shared_secret':
+      if (typeof raw.secret !== 'string' || raw.secret.length === 0) return null
+      return {
+        type: 'shared_secret',
+        headerName:
+          typeof raw.headerName === 'string' && raw.headerName.trim()
+            ? raw.headerName.trim().toLowerCase()
+            : 'x-webhook-secret',
+        secret: raw.secret,
+      }
+    case 'bearer':
+      if (typeof raw.secret !== 'string' || raw.secret.length === 0) return null
+      return { type: 'bearer', secret: raw.secret }
+    case 'basic':
+      if (
+        typeof raw.username !== 'string' ||
+        raw.username.length === 0 ||
+        typeof raw.password !== 'string' ||
+        raw.password.length === 0
+      ) {
+        return null
+      }
+      return { type: 'basic', username: raw.username, password: raw.password }
+    case 'shopify_hmac':
+      if (typeof raw.secret !== 'string' || raw.secret.length === 0) return null
+      return { type: 'shopify_hmac', secret: raw.secret }
+    case 'stripe_signature':
+      if (typeof raw.secret !== 'string' || raw.secret.length === 0) return null
+      return {
+        type: 'stripe_signature',
+        secret: raw.secret,
+        toleranceSec:
+          typeof raw.toleranceSec === 'number' && raw.toleranceSec > 0 && raw.toleranceSec <= 3600
+            ? Math.floor(raw.toleranceSec)
+            : undefined,
+      }
+    default:
+      return null
+  }
+}
+
+async function readJsonBody(c: { req: { text(): Promise<string> } }): Promise<Record<string, unknown> | null> {
+  try {
+    const parsed = JSON.parse(await c.req.text())
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null
+  } catch {
+    return null
+  }
+}
+
+export function createApp(config: AppConfig): Hono<AppEnv> {
+  const { store, masterKey } = config
+  const nowMs = config.nowMs ?? Date.now
+  const secureCookies = config.secureCookies ?? false
+  const trustProxy = config.trustProxy ?? false
+  const authRateLimit = createRateLimiter({
+    windowMs: 60_000,
+    maxRequests: config.authRateLimitMax ?? 20,
+    nowMs,
+  })
+  const webhookRateLimit = createRateLimiter({
+    windowMs: 60_000,
+    maxRequests: config.webhookRateLimitMax ?? 120,
+    nowMs,
+  })
+  const clientKeyOf = (headers: Headers): string => {
+    if (!trustProxy) return 'direct'
+    const forwarded = headers.get('x-forwarded-for')
+    if (forwarded) return forwarded.split(',')[0].trim() || 'direct'
+    return headers.get('x-real-ip')?.trim() || 'direct'
+  }
+  const app = new Hono<AppEnv>()
+
+  app.use('*', requestId())
+  app.use('*', secureHeaders())
+  app.use('*', timeout(15_000))
+
+  app.onError((err, c) => {
+    if (err instanceof HTTPException) {
+      return err.getResponse()
+    }
+    return c.json({ status: 'error', reason: 'internal_error' }, 500)
+  })
+
+  app.get('/health', (c) => c.json({ status: 'ok' }))
+
+  // Public webhook ingress: raw bytes are read before any JSON parsing or auth middleware.
+  app.post(
+    '/w/:endpointId',
+    bodyLimit({
+      maxSize: DEFAULT_MAX_BODY_BYTES,
+      onError: (c) => c.json({ status: 'error', reason: 'payload_too_large' }, 413),
+    }),
+    async (c) => {
+      const endpointId = c.req.param('endpointId')
+      const limit = webhookRateLimit('webhook', endpointId)
+      if (!limit.allowed) {
+        c.header('Retry-After', String(limit.retryAfterSec))
+        return c.json({ status: 'error', reason: 'rate_limited' }, 429)
+      }
+      const record = await store.findEndpointById(endpointId)
+      if (!record || !record.active) {
+        return c.json({ status: 'error', reason: 'not_found' }, 404)
+      }
+
+      let auth: EndpointAuthConfig
+      if (!record.authConfigEncrypted) {
+        return c.json({ status: 'error', reason: 'auth_not_configured' }, 500)
+      }
+      try {
+        auth = JSON.parse(decryptSecret(record.authConfigEncrypted, masterKey)) as EndpointAuthConfig
+      } catch {
+        return c.json({ status: 'error', reason: 'auth_not_configured' }, 500)
+      }
+
+      const rawBody = new Uint8Array(await c.req.arrayBuffer())
+      const result = await ingestWebhook({
+        endpoint: {
+          id: record.id,
+          ownerId: record.ownerId,
+          provider: record.provider,
+          active: record.active,
+          auth,
+          maxBodyBytes: record.maxBodyBytes,
+        },
+        headers: c.req.raw.headers,
+        rawBody,
+        store,
+        nowMs: nowMs(),
+      })
+
+      if (result.status === 202) {
+        if (config.processImmediately) {
+          await processDueEvents({
+            store,
+            masterKey,
+            deliver: config.deliver,
+            urlPolicy: config.urlPolicy,
+            nowMs,
+          })
+        } else {
+          config.onEventAccepted?.()
+        }
+      }
+
+      return c.json(result.body, result.status)
+    },
+  )
+
+  const api = new Hono<AppEnv>()
+  api.use('*', async (c, next) => {
+    const method = c.req.method.toUpperCase()
+    if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
+      const fetchSite = c.req.header('sec-fetch-site')
+      if (fetchSite === 'cross-site') {
+        return c.json({ error: 'csrf_blocked' }, 403)
+      }
+      const origin = c.req.header('origin')
+      if (origin) {
+        try {
+          if (new URL(origin).host !== new URL(c.req.url).host) {
+            return c.json({ error: 'csrf_blocked' }, 403)
+          }
+        } catch {
+          return c.json({ error: 'csrf_blocked' }, 403)
+        }
+      }
+    }
+    await next()
+    return
+  })
+
+  api.use('/auth/*', async (c, next) => {
+    const method = c.req.method.toUpperCase()
+    if (method === 'POST') {
+      const limit = authRateLimit('auth', clientKeyOf(c.req.raw.headers))
+      if (!limit.allowed) {
+        c.header('Retry-After', String(limit.retryAfterSec))
+        return c.json({ error: 'rate_limited' }, 429)
+      }
+    }
+    await next()
+    return
+  })
+
+  api.post('/auth/register', async (c) => {
+    const body = await readJsonBody(c)
+    const email = typeof body?.email === 'string' ? body.email.trim().toLowerCase() : ''
+    const name = typeof body?.name === 'string' ? body.name.trim() : ''
+    const password = typeof body?.password === 'string' ? body.password : ''
+    if (!email.includes('@') || !name || password.length < 8) {
+      return c.json({ error: 'invalid_registration' }, 400)
+    }
+    const existing = await store.findUserByEmail(email)
+    if (existing) {
+      return c.json({ error: 'email_in_use' }, 409)
+    }
+    const passwordHash = await hashPassword(password)
+    let user
+    try {
+      user = await store.createUser({ email, name, passwordHash })
+    } catch (err) {
+      if (err instanceof Error && err.message === 'email_already_exists') {
+        return c.json({ error: 'email_in_use' }, 409)
+      }
+      throw err
+    }
+    const token = generateSessionToken()
+    const tokenHash = sha256Hex(token)
+    const expiresAtIso = new Date(nowMs() + SESSION_TTL_MS).toISOString()
+    await store.createSession({ tokenHash, userId: user.id, expiresAtIso })
+    setCookie(c, SESSION_COOKIE, token, {
+      httpOnly: true,
+      sameSite: 'Lax',
+      secure: secureCookies,
+      path: '/',
+      maxAge: Math.floor(SESSION_TTL_MS / 1000),
+    })
+    return c.json({ user: { id: user.id, name: user.name, email: user.email } }, 201)
+  })
+
+  api.post('/auth/login', async (c) => {
+    const body = await readJsonBody(c)
+    const email = typeof body?.email === 'string' ? body.email.trim().toLowerCase() : ''
+    const password = typeof body?.password === 'string' ? body.password : ''
+    if (!email || !password) {
+      return c.json({ error: 'invalid_credentials' }, 401)
+    }
+    const user = await store.findUserByEmail(email)
+    if (!user || !user.passwordHash || !(await verifyPassword(password, user.passwordHash))) {
+      return c.json({ error: 'invalid_credentials' }, 401)
+    }
+    const token = generateSessionToken()
+    const tokenHash = sha256Hex(token)
+    const expiresAtIso = new Date(nowMs() + SESSION_TTL_MS).toISOString()
+    await store.createSession({ tokenHash, userId: user.id, expiresAtIso })
+    setCookie(c, SESSION_COOKIE, token, {
+      httpOnly: true,
+      sameSite: 'Lax',
+      secure: secureCookies,
+      path: '/',
+      maxAge: Math.floor(SESSION_TTL_MS / 1000),
+    })
+    return c.json({ user: { id: user.id, name: user.name, email: user.email } })
+  })
+
+  api.post('/auth/logout', async (c) => {
+    const token = getCookie(c, SESSION_COOKIE)
+    if (token) {
+      await store.deleteSession(sha256Hex(token))
+    }
+    deleteCookie(c, SESSION_COOKIE, { path: '/' })
+    return c.json({ status: 'ok' })
+  })
+
+  // Authenticated tenant-scoped routes
+  api.use('*', async (c, next) => {
+    const token = getCookie(c, SESSION_COOKIE)
+    if (!token) return c.json({ error: 'unauthorized' }, 401)
+    const tokenHash = sha256Hex(token)
+    const session = await store.findSession(tokenHash, new Date(nowMs()).toISOString())
+    if (!session) return c.json({ error: 'unauthorized' }, 401)
+    const user = await store.findUserById(session.userId)
+    if (!user || user.erasedAtIso) return c.json({ error: 'unauthorized' }, 401)
+    c.set('userId', user.id)
+    c.set('sessionTokenHash', tokenHash)
+    await next()
+    return
+  })
+
+  api.get('/auth/me', async (c) => {
+    const user = await store.findUserById(c.var.userId)
+    if (!user || user.erasedAtIso) return c.json({ error: 'unauthorized' }, 401)
+    return c.json({ user: { id: user.id, name: user.name, email: user.email } })
+  })
+
+  api.delete('/privacy/account', async (c) => {
+    const userId = c.var.userId
+    const erased = await store.eraseUserAccount(
+      userId,
+      sha256Hex(userId),
+      new Date(nowMs()).toISOString(),
+    )
+    deleteCookie(c, SESSION_COOKIE, { path: '/' })
+    return erased ? c.json({ status: 'erased' }) : c.json({ error: 'not_found' }, 404)
+  })
+
+  api.post('/privacy/purge-expired', async (c) => {
+    const count = await store.purgeExpiredEvents(new Date(nowMs()).toISOString())
+    return c.json({ purgedCount: count })
+  })
+
+  api.get('/endpoints', async (c) => {
+    const endpoints = await store.listEndpointsByOwner(c.var.userId)
+    return c.json({ endpoints: endpoints.map(sanitizeEndpoint) })
+  })
+
+  api.post('/endpoints', async (c) => {
+    const body = await readJsonBody(c)
+    const name = typeof body?.name === 'string' ? body.name.trim() : ''
+    const provider = body?.provider as Provider
+    const targetUrl = typeof body?.targetUrl === 'string' ? body.targetUrl.trim() : ''
+    const mode = (body?.mode as EndpointMode | undefined) ?? 'safe'
+    const auth = parseAuthInput(body?.auth)
+    const targetSecret = typeof body?.targetSecret === 'string' && body.targetSecret ? body.targetSecret : null
+    const retentionDays =
+      typeof body?.retentionDays === 'number' && body.retentionDays >= 1 && body.retentionDays <= 365
+        ? Math.floor(body.retentionDays)
+        : 30
+
+    if (!name || !VALID_PROVIDERS.has(provider) || !VALID_MODES.has(mode) || !auth) {
+      return c.json({ error: 'invalid_endpoint' }, 400)
+    }
+    const urlCheck = validateTargetUrlSyntax(targetUrl, config.urlPolicy)
+    if (!urlCheck.ok) {
+      return c.json({ error: urlCheck.reason }, 400)
+    }
+    let goldenSchema: JsonSchema | null = null
+    if (body?.goldenSchema !== undefined && body?.goldenSchema !== null) {
+      if (!isValidJsonSchema(body.goldenSchema)) {
+        return c.json({ error: 'invalid_golden_schema' }, 400)
+      }
+      goldenSchema = body.goldenSchema
+    }
+
+    const endpoint = await store.createEndpoint({
+      ownerId: c.var.userId,
+      name,
+      provider,
+      targetUrl,
+      authType: auth.type,
+      authConfigEncrypted: encryptSecret(JSON.stringify(auth), masterKey),
+      targetSecretEncrypted: targetSecret ? encryptSecret(targetSecret, masterKey) : null,
+      mode,
+      goldenSchema,
+      retentionDays,
+      maxBodyBytes: DEFAULT_MAX_BODY_BYTES,
+    })
+    await store.recordAudit({
+      userRef: sha256Hex(c.var.userId),
+      action: 'endpoint.created',
+      resourceType: 'endpoint',
+      resourceId: endpoint.id,
+    })
+    return c.json({ endpoint: sanitizeEndpoint(endpoint) }, 201)
+  })
+
+  api.patch('/endpoints/:id', async (c) => {
+    const body = await readJsonBody(c)
+    if (!body) return c.json({ error: 'invalid_json' }, 400)
+    const patch: Parameters<DriftHealStore['updateEndpoint']>[2] = {}
+    if (typeof body.name === 'string' && body.name.trim()) patch.name = body.name.trim()
+    if (typeof body.active === 'boolean') patch.active = body.active
+    if (body.mode !== undefined) {
+      if (!VALID_MODES.has(body.mode as EndpointMode)) return c.json({ error: 'invalid_mode' }, 400)
+      patch.mode = body.mode as EndpointMode
+    }
+    if (typeof body.targetUrl === 'string') {
+      const check = validateTargetUrlSyntax(body.targetUrl.trim(), config.urlPolicy)
+      if (!check.ok) return c.json({ error: check.reason }, 400)
+      patch.targetUrl = body.targetUrl.trim()
+    }
+    if (body.goldenSchema !== undefined) {
+      if (body.goldenSchema === null) {
+        patch.goldenSchema = null
+      } else if (isValidJsonSchema(body.goldenSchema)) {
+        patch.goldenSchema = body.goldenSchema
+      } else {
+        return c.json({ error: 'invalid_golden_schema' }, 400)
+      }
+    }
+    if (body.auth !== undefined) {
+      const auth = parseAuthInput(body.auth)
+      if (!auth) return c.json({ error: 'invalid_auth' }, 400)
+      patch.authType = auth.type
+      patch.authConfigEncrypted = encryptSecret(JSON.stringify(auth), masterKey)
+    }
+
+    const updated = await store.updateEndpoint(c.req.param('id'), c.var.userId, patch)
+    if (!updated) return c.json({ error: 'not_found' }, 404)
+    return c.json({ endpoint: sanitizeEndpoint(updated) })
+  })
+
+  api.post('/endpoints/:id/schema/infer', async (c) => {
+    const endpoint = await store.findEndpointForOwner(c.req.param('id'), c.var.userId)
+    if (!endpoint) return c.json({ error: 'not_found' }, 404)
+    const body = await readJsonBody(c)
+    const samples = Array.isArray(body?.samples) ? body.samples : null
+    if (!samples || samples.length === 0 || samples.length > 20) {
+      return c.json({ error: 'samples_required' }, 400)
+    }
+    return c.json({ suggestedSchema: inferGoldenSchema(samples) })
+  })
+
+  api.get('/events', async (c) => {
+    const endpointId = c.req.query('endpointId')
+    const rawStatus = c.req.query('status')
+    const status = rawStatus && VALID_EVENT_STATUSES.has(rawStatus as EventStatus)
+      ? (rawStatus as EventStatus)
+      : undefined
+    const events = await store.listEventsForOwner(c.var.userId, { endpointId, status })
+    return c.json({ events: events.map(sanitizeEvent) })
+  })
+
+  api.get('/events/:id/attempts', async (c) => {
+    const event = await store.findEventForOwner(c.req.param('id'), c.var.userId)
+    if (!event) return c.json({ error: 'not_found' }, 404)
+    const attempts = await store.listDeliveryAttempts(event.id)
+    return c.json({ attempts })
+  })
+
+  api.post('/events/:id/replay', async (c) => {
+    const res = await replayEvent(c.req.param('id'), c.var.userId, {
+      store,
+      masterKey,
+      deliver: config.deliver,
+      urlPolicy: config.urlPolicy,
+      nowMs,
+    })
+    if (!res.ok) {
+      return c.json({ error: res.reason }, res.reason === 'not_found' ? 404 : 409)
+    }
+    return c.json(res)
+  })
+
+  api.get('/rules', async (c) => {
+    const rules = await store.listHealingRulesForOwner(c.var.userId, c.req.query('endpointId'))
+    return c.json({ rules })
+  })
+
+  api.post('/rules/:id/test', async (c) => {
+    const rule = await store.findHealingRuleForOwner(c.req.param('id'), c.var.userId)
+    if (!rule) return c.json({ error: 'not_found' }, 404)
+    const endpoint = await store.findEndpointForOwner(rule.endpointId, c.var.userId)
+    if (!endpoint?.goldenSchema) return c.json({ error: 'golden_schema_missing' }, 400)
+    const body = await readJsonBody(c)
+    if (!body || !('sample' in body)) return c.json({ error: 'sample_required' }, 400)
+    const expression =
+      typeof body.jsonataExpression === 'string'
+        ? body.jsonataExpression
+        : rule.jsonataExpression
+    const result = await runSafeJsonataTransform({
+      expression,
+      payload: body.sample,
+      goldenSchema: endpoint.goldenSchema,
+    })
+    return result.ok
+      ? c.json({ ok: true, maskedOutput: maskForLogOrAi(result.value) })
+      : c.json({ ok: false, reason: result.reason, schemaErrors: result.schemaErrors ?? [] }, 422)
+  })
+
+  api.post('/rules/:id/approve', async (c) => {
+    const rule = await store.findHealingRuleForOwner(c.req.param('id'), c.var.userId)
+    if (!rule) return c.json({ error: 'not_found' }, 404)
+    const updated = await store.setHealingRuleStatus(rule.id, c.var.userId, 'approved', c.var.userId)
+    await store.recordAudit({
+      userRef: sha256Hex(c.var.userId),
+      action: 'rule.approved',
+      resourceType: 'healing_rule',
+      resourceId: rule.id,
+    })
+    return c.json({ rule: updated })
+  })
+
+  api.post('/rules/:id/reject', async (c) => {
+    const updated = await store.setHealingRuleStatus(c.req.param('id'), c.var.userId, 'rejected', null)
+    if (!updated) return c.json({ error: 'not_found' }, 404)
+    await store.recordAudit({
+      userRef: sha256Hex(c.var.userId),
+      action: 'rule.rejected',
+      resourceType: 'healing_rule',
+      resourceId: updated.id,
+    })
+    return c.json({ rule: updated })
+  })
+
+  app.route('/api', api)
+  return app
+}

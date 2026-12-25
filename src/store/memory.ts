@@ -1,0 +1,403 @@
+import { randomUUID } from 'node:crypto'
+import type { NewWebhookEvent } from '../webhook/ingest.ts'
+import type {
+  AuditLogRecord,
+  CreateEndpointInput,
+  CreateRuleInput,
+  DeliveryAttemptRecord,
+  DriftHealStore,
+  EndpointRecord,
+  EventStatus,
+  HealingRuleRecord,
+  HealingRuleStatus,
+  SessionRecord,
+  UserRecord,
+  WebhookEventRecord,
+} from './types.ts'
+
+export class MemoryStore implements DriftHealStore {
+  private readonly users = new Map<string, UserRecord>()
+  private readonly sessions = new Map<string, SessionRecord>()
+  private readonly endpoints = new Map<string, EndpointRecord>()
+  private readonly events = new Map<string, WebhookEventRecord>()
+  private readonly idempotencyIndex = new Map<string, string>()
+  private readonly attempts = new Map<string, DeliveryAttemptRecord[]>()
+  private readonly rules = new Map<string, HealingRuleRecord>()
+  private readonly audits: AuditLogRecord[] = []
+
+  async createUser(input: { email: string; name: string; passwordHash: string }): Promise<UserRecord> {
+    const normalizedEmail = input.email.trim().toLowerCase()
+    for (const existing of this.users.values()) {
+      if (existing.email === normalizedEmail) {
+        throw new Error('email_already_exists')
+      }
+    }
+    const user: UserRecord = {
+      id: randomUUID(),
+      email: normalizedEmail,
+      name: input.name.trim(),
+      passwordHash: input.passwordHash,
+      createdAtIso: new Date().toISOString(),
+      erasedAtIso: null,
+    }
+    this.users.set(user.id, user)
+    return user
+  }
+
+  async findUserByEmail(email: string): Promise<UserRecord | null> {
+    const normalized = email.trim().toLowerCase()
+    for (const user of this.users.values()) {
+      if (user.email === normalized && !user.erasedAtIso) {
+        return user
+      }
+    }
+    return null
+  }
+
+  async findUserById(userId: string): Promise<UserRecord | null> {
+    return this.users.get(userId) ?? null
+  }
+
+  async createSession(input: { tokenHash: string; userId: string; expiresAtIso: string }): Promise<void> {
+    this.sessions.set(input.tokenHash, {
+      ...input,
+      createdAtIso: new Date().toISOString(),
+    })
+  }
+
+  async findSession(tokenHash: string, nowIso: string): Promise<SessionRecord | null> {
+    const session = this.sessions.get(tokenHash)
+    if (!session) return null
+    if (session.expiresAtIso <= nowIso) {
+      this.sessions.delete(tokenHash)
+      return null
+    }
+    return session
+  }
+
+  async deleteSession(tokenHash: string): Promise<void> {
+    this.sessions.delete(tokenHash)
+  }
+
+  async createEndpoint(input: CreateEndpointInput): Promise<EndpointRecord> {
+    const now = new Date().toISOString()
+    const record: EndpointRecord = {
+      id: randomUUID(),
+      ...input,
+      active: true,
+      createdAtIso: now,
+      updatedAtIso: now,
+    }
+    this.endpoints.set(record.id, record)
+    return record
+  }
+
+  async listEndpointsByOwner(ownerId: string): Promise<EndpointRecord[]> {
+    return Array.from(this.endpoints.values())
+      .filter((ep) => ep.ownerId === ownerId)
+      .sort((a, b) => b.createdAtIso.localeCompare(a.createdAtIso))
+  }
+
+  async findEndpointById(endpointId: string): Promise<EndpointRecord | null> {
+    return this.endpoints.get(endpointId) ?? null
+  }
+
+  async findEndpointForOwner(endpointId: string, ownerId: string): Promise<EndpointRecord | null> {
+    const ep = this.endpoints.get(endpointId)
+    return ep && ep.ownerId === ownerId ? ep : null
+  }
+
+  async updateEndpoint(
+    endpointId: string,
+    ownerId: string,
+    patch: Parameters<DriftHealStore['updateEndpoint']>[2],
+  ): Promise<EndpointRecord | null> {
+    const existing = this.endpoints.get(endpointId)
+    if (!existing || existing.ownerId !== ownerId) return null
+    const updated: EndpointRecord = {
+      ...existing,
+      ...patch,
+      updatedAtIso: new Date().toISOString(),
+    }
+    this.endpoints.set(endpointId, updated)
+    return updated
+  }
+
+  async saveEvent(event: NewWebhookEvent): Promise<{ outcome: 'stored' | 'duplicate'; eventId: string }> {
+    if (event.idempotencyKey) {
+      const key = `${event.endpointId}:${event.idempotencyKey}`
+      const existingId = this.idempotencyIndex.get(key)
+      if (existingId) {
+        return { outcome: 'duplicate', eventId: existingId }
+      }
+      const id = randomUUID()
+      this.idempotencyIndex.set(key, id)
+      this.storeEventRecord(id, event)
+      return { outcome: 'stored', eventId: id }
+    }
+    const id = randomUUID()
+    this.storeEventRecord(id, event)
+    return { outcome: 'stored', eventId: id }
+  }
+
+  private storeEventRecord(id: string, event: NewWebhookEvent): void {
+    const endpoint = this.endpoints.get(event.endpointId)
+    const retentionDays = endpoint?.retentionDays ?? 30
+    const receivedMs = Date.parse(event.receivedAtIso)
+    const expiresAtIso = new Date(receivedMs + retentionDays * 86_400_000).toISOString()
+    this.events.set(id, {
+      id,
+      ...event,
+      rawBody: Uint8Array.from(event.rawBody),
+      transformedBody: null,
+      schemaFingerprint: null,
+      driftSummary: null,
+      ruleId: null,
+      status: 'accepted',
+      attemptCount: 0,
+      nextAttemptAtIso: event.receivedAtIso,
+      lastError: null,
+      expiresAtIso,
+      erasedAtIso: null,
+    })
+  }
+
+  async listEventsForOwner(
+    ownerId: string,
+    filter?: { endpointId?: string; status?: EventStatus; limit?: number },
+  ): Promise<WebhookEventRecord[]> {
+    const limit = Math.min(Math.max(filter?.limit ?? 50, 1), 200)
+    return Array.from(this.events.values())
+      .filter((ev) => ev.ownerId === ownerId)
+      .filter((ev) => !filter?.endpointId || ev.endpointId === filter.endpointId)
+      .filter((ev) => !filter?.status || ev.status === filter.status)
+      .sort((a, b) => b.receivedAtIso.localeCompare(a.receivedAtIso))
+      .slice(0, limit)
+  }
+
+  async findEventForOwner(eventId: string, ownerId: string): Promise<WebhookEventRecord | null> {
+    const ev = this.events.get(eventId)
+    return ev && ev.ownerId === ownerId ? ev : null
+  }
+
+  async findEventById(eventId: string): Promise<WebhookEventRecord | null> {
+    return this.events.get(eventId) ?? null
+  }
+
+  async listDueEvents(nowIso: string, limit: number): Promise<WebhookEventRecord[]> {
+    const leaseUntilIso = new Date(Date.parse(nowIso) + 60_000).toISOString()
+    const due = Array.from(this.events.values())
+      .filter(
+        (ev) =>
+          (ev.status === 'accepted' || ev.status === 'retrying') &&
+          ev.nextAttemptAtIso !== null &&
+          ev.nextAttemptAtIso <= nowIso,
+      )
+      .sort((a, b) => (a.nextAttemptAtIso ?? '').localeCompare(b.nextAttemptAtIso ?? ''))
+      .slice(0, limit)
+    for (const ev of due) {
+      this.events.set(ev.id, { ...ev, nextAttemptAtIso: leaseUntilIso })
+    }
+    return due
+  }
+
+  async updateEvent(eventId: string, patch: Parameters<DriftHealStore['updateEvent']>[1]): Promise<void> {
+    const existing = this.events.get(eventId)
+    if (!existing) return
+    this.events.set(eventId, { ...existing, ...patch })
+  }
+
+  async recordDeliveryAttempt(input: Omit<DeliveryAttemptRecord, 'id'>): Promise<DeliveryAttemptRecord> {
+    const record: DeliveryAttemptRecord = { id: randomUUID(), ...input }
+    const list = this.attempts.get(input.eventId) ?? []
+    list.push(record)
+    this.attempts.set(input.eventId, list)
+    return record
+  }
+
+  async listDeliveryAttempts(eventId: string): Promise<DeliveryAttemptRecord[]> {
+    return [...(this.attempts.get(eventId) ?? [])].sort((a, b) => a.attemptNumber - b.attemptNumber)
+  }
+
+  async createHealingRule(input: CreateRuleInput): Promise<HealingRuleRecord> {
+    let maxVersion = 0
+    for (const rule of this.rules.values()) {
+      if (rule.endpointId === input.endpointId && rule.schemaFingerprint === input.schemaFingerprint) {
+        maxVersion = Math.max(maxVersion, rule.version)
+      }
+    }
+    const now = new Date().toISOString()
+    const record: HealingRuleRecord = {
+      id: randomUUID(),
+      ...input,
+      version: maxVersion + 1,
+      usageCount: 0,
+      approvedBy: null,
+      createdAtIso: now,
+      updatedAtIso: now,
+    }
+    this.rules.set(record.id, record)
+    return record
+  }
+
+  async listHealingRulesForOwner(ownerId: string, endpointId?: string): Promise<HealingRuleRecord[]> {
+    return Array.from(this.rules.values())
+      .filter((r) => r.ownerId === ownerId && (!endpointId || r.endpointId === endpointId))
+      .sort((a, b) => b.createdAtIso.localeCompare(a.createdAtIso))
+  }
+
+  async findApprovedRule(endpointId: string, schemaFingerprint: string): Promise<HealingRuleRecord | null> {
+    return (
+      Array.from(this.rules.values())
+        .filter(
+          (r) =>
+            r.endpointId === endpointId &&
+            r.schemaFingerprint === schemaFingerprint &&
+            r.status === 'approved',
+        )
+        .sort((a, b) => b.version - a.version)[0] ?? null
+    )
+  }
+
+  async findPendingRuleByFingerprint(
+    endpointId: string,
+    schemaFingerprint: string,
+  ): Promise<HealingRuleRecord | null> {
+    return (
+      Array.from(this.rules.values()).find(
+        (r) =>
+          r.endpointId === endpointId &&
+          r.schemaFingerprint === schemaFingerprint &&
+          r.status === 'proposed',
+      ) ?? null
+    )
+  }
+
+  async findHealingRuleForOwner(ruleId: string, ownerId: string): Promise<HealingRuleRecord | null> {
+    const rule = this.rules.get(ruleId)
+    return rule && rule.ownerId === ownerId ? rule : null
+  }
+
+  async setHealingRuleStatus(
+    ruleId: string,
+    ownerId: string,
+    status: HealingRuleStatus,
+    approvedBy: string | null,
+  ): Promise<HealingRuleRecord | null> {
+    const existing = this.rules.get(ruleId)
+    if (!existing || existing.ownerId !== ownerId) return null
+    const now = new Date().toISOString()
+    if (status === 'approved') {
+      for (const other of this.rules.values()) {
+        if (
+          other.id !== ruleId &&
+          other.endpointId === existing.endpointId &&
+          other.schemaFingerprint === existing.schemaFingerprint &&
+          other.status === 'approved'
+        ) {
+          this.rules.set(other.id, { ...other, status: 'superseded', updatedAtIso: now })
+        }
+      }
+    }
+    const updated: HealingRuleRecord = {
+      ...existing,
+      status,
+      approvedBy: status === 'approved' ? approvedBy : existing.approvedBy,
+      updatedAtIso: now,
+    }
+    this.rules.set(ruleId, updated)
+    return updated
+  }
+
+  async incrementRuleUsage(ruleId: string): Promise<void> {
+    const existing = this.rules.get(ruleId)
+    if (!existing) return
+    this.rules.set(ruleId, { ...existing, usageCount: existing.usageCount + 1 })
+  }
+
+  async recordAudit(input: Omit<AuditLogRecord, 'id' | 'createdAtIso'>): Promise<void> {
+    this.audits.push({
+      id: randomUUID(),
+      ...input,
+      createdAtIso: new Date().toISOString(),
+    })
+  }
+
+  async listAuditLogs(): Promise<AuditLogRecord[]> {
+    return [...this.audits]
+  }
+
+  async purgeExpiredEvents(nowIso: string): Promise<number> {
+    let erased = 0
+    for (const [id, ev] of this.events.entries()) {
+      if (ev.status !== 'erased' && ev.expiresAtIso <= nowIso) {
+        this.events.set(id, {
+          ...ev,
+          rawBody: new Uint8Array(),
+          transformedBody: null,
+          safeHeaders: {},
+          driftSummary: null,
+          status: 'erased',
+          nextAttemptAtIso: null,
+          erasedAtIso: nowIso,
+        })
+        erased += 1
+      }
+    }
+    return erased
+  }
+
+  async eraseUserAccount(userId: string, userRefHash: string, nowIso: string): Promise<boolean> {
+    const user = this.users.get(userId)
+    if (!user || user.erasedAtIso) return false
+
+    this.users.set(userId, {
+      ...user,
+      email: null,
+      name: null,
+      passwordHash: null,
+      erasedAtIso: nowIso,
+    })
+
+    for (const [tokenHash, session] of this.sessions.entries()) {
+      if (session.userId === userId) {
+        this.sessions.delete(tokenHash)
+      }
+    }
+
+    for (const [id, ep] of this.endpoints.entries()) {
+      if (ep.ownerId === userId) {
+        this.endpoints.set(id, {
+          ...ep,
+          active: false,
+          authConfigEncrypted: null,
+          targetSecretEncrypted: null,
+          updatedAtIso: nowIso,
+        })
+      }
+    }
+
+    for (const [id, ev] of this.events.entries()) {
+      if (ev.ownerId === userId) {
+        this.events.set(id, {
+          ...ev,
+          rawBody: new Uint8Array(),
+          transformedBody: null,
+          safeHeaders: {},
+          driftSummary: null,
+          status: 'erased',
+          nextAttemptAtIso: null,
+          erasedAtIso: nowIso,
+        })
+      }
+    }
+
+    await this.recordAudit({
+      userRef: userRefHash,
+      action: 'account.erased',
+      resourceType: 'user',
+      resourceId: userRefHash,
+    })
+    return true
+  }
+}

@@ -1,0 +1,649 @@
+import { randomUUID } from 'node:crypto'
+import type { Pool, PoolClient } from 'pg'
+import type { NewWebhookEvent } from '../webhook/ingest.ts'
+import type {
+  AuditLogRecord,
+  CreateEndpointInput,
+  CreateRuleInput,
+  DeliveryAttemptRecord,
+  DriftHealStore,
+  EndpointRecord,
+  EventStatus,
+  HealingRuleRecord,
+  HealingRuleStatus,
+  SessionRecord,
+  UserRecord,
+  WebhookEventRecord,
+} from './types.ts'
+
+export interface PgQueryResult {
+  rows: Record<string, unknown>[]
+  rowCount: number | null
+}
+
+export interface PgQueryable {
+  query(text: string, values?: unknown[]): Promise<PgQueryResult>
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+const isUuid = (value: string): boolean => UUID_RE.test(value)
+
+const mapUser = (row: Record<string, unknown>): UserRecord => ({
+  id: String(row.id),
+  email: (row.email as string | null) ?? null,
+  name: (row.name as string | null) ?? null,
+  passwordHash: (row.password_hash as string | null) ?? null,
+  createdAtIso: new Date(row.created_at as string | Date).toISOString(),
+  erasedAtIso: row.erased_at ? new Date(row.erased_at as string | Date).toISOString() : null,
+})
+
+const mapEndpoint = (row: Record<string, unknown>): EndpointRecord => ({
+  id: String(row.id),
+  ownerId: String(row.owner_id),
+  name: String(row.name),
+  provider: row.provider as EndpointRecord['provider'],
+  targetUrl: String(row.target_url),
+  authType: row.auth_type as EndpointRecord['authType'],
+  authConfigEncrypted: (row.auth_config_encrypted as string | null) ?? null,
+  targetSecretEncrypted: (row.target_secret_encrypted as string | null) ?? null,
+  mode: row.mode as EndpointRecord['mode'],
+  goldenSchema: (row.golden_schema as EndpointRecord['goldenSchema']) ?? null,
+  active: Boolean(row.active),
+  retentionDays: Number(row.retention_days),
+  maxBodyBytes: Number(row.max_body_bytes),
+  createdAtIso: new Date(row.created_at as string | Date).toISOString(),
+  updatedAtIso: new Date(row.updated_at as string | Date).toISOString(),
+})
+
+const mapEvent = (row: Record<string, unknown>): WebhookEventRecord => ({
+  id: String(row.id),
+  endpointId: String(row.endpoint_id),
+  ownerId: String(row.owner_id),
+  provider: row.provider as WebhookEventRecord['provider'],
+  idempotencyKey: (row.idempotency_key as string | null) ?? null,
+  contentType: (row.content_type as string | null) ?? null,
+  safeHeaders: (row.safe_headers as Record<string, string> | null) ?? {},
+  rawBody: row.raw_body ? new Uint8Array(row.raw_body as Buffer) : new Uint8Array(),
+  rawBodySha256: String(row.raw_body_sha256),
+  transformedBody: row.transformed_body ?? null,
+  schemaFingerprint: (row.schema_fingerprint as string | null) ?? null,
+  driftSummary: (row.drift_summary as WebhookEventRecord['driftSummary']) ?? null,
+  ruleId: (row.rule_id as string | null) ?? null,
+  authMethod: row.auth_method as WebhookEventRecord['authMethod'],
+  status: row.status as EventStatus,
+  attemptCount: Number(row.attempt_count),
+  nextAttemptAtIso: row.next_attempt_at
+    ? new Date(row.next_attempt_at as string | Date).toISOString()
+    : null,
+  lastError: (row.last_error as string | null) ?? null,
+  receivedAtIso: new Date(row.received_at as string | Date).toISOString(),
+  expiresAtIso: new Date(row.expires_at as string | Date).toISOString(),
+  erasedAtIso: row.erased_at ? new Date(row.erased_at as string | Date).toISOString() : null,
+})
+
+const mapRule = (row: Record<string, unknown>): HealingRuleRecord => ({
+  id: String(row.id),
+  endpointId: String(row.endpoint_id),
+  ownerId: String(row.owner_id),
+  schemaFingerprint: String(row.schema_fingerprint),
+  jsonataExpression: String(row.jsonata_expression),
+  explanation: String(row.explanation),
+  sampleDiffMasked: (row.sample_diff_masked as HealingRuleRecord['sampleDiffMasked']) ?? null,
+  status: row.status as HealingRuleStatus,
+  version: Number(row.version),
+  usageCount: Number(row.usage_count),
+  approvedBy: (row.approved_by as string | null) ?? null,
+  createdAtIso: new Date(row.created_at as string | Date).toISOString(),
+  updatedAtIso: new Date(row.updated_at as string | Date).toISOString(),
+})
+
+export class PostgresStore implements DriftHealStore {
+  private readonly pool: PgQueryable
+  private readonly connector: Pool | null
+
+  constructor(pool: Pool | PgQueryable) {
+    if ('connect' in pool && typeof pool.connect === 'function') {
+      this.connector = pool
+      this.pool = {
+        query: (text, values) => pool.query(text, values) as Promise<PgQueryResult>,
+      }
+    } else {
+      this.connector = null
+      this.pool = pool
+    }
+  }
+
+  private async withTransaction<T>(fn: (client: PgQueryable) => Promise<T>): Promise<T> {
+    if (this.connector) {
+      const client: PoolClient = await this.connector.connect()
+      const wrapped: PgQueryable = {
+        query: (text, values) => client.query(text, values) as Promise<PgQueryResult>,
+      }
+      try {
+        await wrapped.query('BEGIN')
+        const result = await fn(wrapped)
+        await wrapped.query('COMMIT')
+        return result
+      } catch (err) {
+        await wrapped.query('ROLLBACK')
+        throw err
+      } finally {
+        client.release()
+      }
+    }
+    return fn(this.pool)
+  }
+
+  async createUser(input: { email: string; name: string; passwordHash: string }): Promise<UserRecord> {
+    const id = randomUUID()
+    try {
+      const { rows } = await this.pool.query(
+        `INSERT INTO users (id, email, name, password_hash)
+         VALUES ($1, $2, $3, $4)
+         RETURNING *`,
+        [id, input.email.trim().toLowerCase(), input.name.trim(), input.passwordHash],
+      )
+      return mapUser(rows[0])
+    } catch (err) {
+      if (
+        typeof err === 'object' &&
+        err !== null &&
+        'code' in err &&
+        (err as { code?: unknown }).code === '23505'
+      ) {
+        throw new Error('email_already_exists')
+      }
+      throw err
+    }
+  }
+
+  async findUserByEmail(email: string): Promise<UserRecord | null> {
+    const { rows } = await this.pool.query(
+      `SELECT * FROM users WHERE email = $1 AND erased_at IS NULL LIMIT 1`,
+      [email.trim().toLowerCase()],
+    )
+    return rows[0] ? mapUser(rows[0]) : null
+  }
+
+  async findUserById(userId: string): Promise<UserRecord | null> {
+    if (!isUuid(userId)) return null
+    const { rows } = await this.pool.query(`SELECT * FROM users WHERE id = $1 LIMIT 1`, [userId])
+    return rows[0] ? mapUser(rows[0]) : null
+  }
+
+  async createSession(input: { tokenHash: string; userId: string; expiresAtIso: string }): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO sessions (token_hash, user_id, expires_at) VALUES ($1, $2, $3)`,
+      [input.tokenHash, input.userId, input.expiresAtIso],
+    )
+  }
+
+  async findSession(tokenHash: string, nowIso: string): Promise<SessionRecord | null> {
+    const { rows } = await this.pool.query(
+      `SELECT * FROM sessions WHERE token_hash = $1 AND expires_at > $2 LIMIT 1`,
+      [tokenHash, nowIso],
+    )
+    if (!rows[0]) return null
+    return {
+      tokenHash: String(rows[0].token_hash),
+      userId: String(rows[0].user_id),
+      createdAtIso: new Date(rows[0].created_at as string | Date).toISOString(),
+      expiresAtIso: new Date(rows[0].expires_at as string | Date).toISOString(),
+    }
+  }
+
+  async deleteSession(tokenHash: string): Promise<void> {
+    await this.pool.query(`DELETE FROM sessions WHERE token_hash = $1`, [tokenHash])
+  }
+
+  async createEndpoint(input: CreateEndpointInput): Promise<EndpointRecord> {
+    const id = randomUUID()
+    const { rows } = await this.pool.query(
+      `INSERT INTO endpoints (
+         id, owner_id, name, provider, target_url, auth_type,
+         auth_config_encrypted, target_secret_encrypted, mode,
+         golden_schema, retention_days, max_body_bytes
+       )
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+       RETURNING *`,
+      [
+        id,
+        input.ownerId,
+        input.name,
+        input.provider,
+        input.targetUrl,
+        input.authType,
+        input.authConfigEncrypted,
+        input.targetSecretEncrypted,
+        input.mode,
+        input.goldenSchema ? JSON.stringify(input.goldenSchema) : null,
+        input.retentionDays,
+        input.maxBodyBytes,
+      ],
+    )
+    return mapEndpoint(rows[0])
+  }
+
+  async listEndpointsByOwner(ownerId: string): Promise<EndpointRecord[]> {
+    const { rows } = await this.pool.query(
+      `SELECT * FROM endpoints WHERE owner_id = $1 ORDER BY created_at DESC`,
+      [ownerId],
+    )
+    return rows.map(mapEndpoint)
+  }
+
+  async findEndpointById(endpointId: string): Promise<EndpointRecord | null> {
+    if (!isUuid(endpointId)) return null
+    const { rows } = await this.pool.query(`SELECT * FROM endpoints WHERE id = $1 LIMIT 1`, [endpointId])
+    return rows[0] ? mapEndpoint(rows[0]) : null
+  }
+
+  async findEndpointForOwner(endpointId: string, ownerId: string): Promise<EndpointRecord | null> {
+    if (!isUuid(endpointId) || !isUuid(ownerId)) return null
+    const { rows } = await this.pool.query(
+      `SELECT * FROM endpoints WHERE id = $1 AND owner_id = $2 LIMIT 1`,
+      [endpointId, ownerId],
+    )
+    return rows[0] ? mapEndpoint(rows[0]) : null
+  }
+
+  async updateEndpoint(
+    endpointId: string,
+    ownerId: string,
+    patch: Parameters<DriftHealStore['updateEndpoint']>[2],
+  ): Promise<EndpointRecord | null> {
+    if (!isUuid(endpointId) || !isUuid(ownerId)) return null
+    const fields: string[] = ['updated_at = now()']
+    const values: unknown[] = []
+    const push = (column: string, value: unknown) => {
+      values.push(value)
+      fields.push(`${column} = $${values.length}`)
+    }
+    if (patch.name !== undefined) push('name', patch.name)
+    if (patch.targetUrl !== undefined) push('target_url', patch.targetUrl)
+    if (patch.mode !== undefined) push('mode', patch.mode)
+    if (patch.goldenSchema !== undefined) {
+      push('golden_schema', patch.goldenSchema ? JSON.stringify(patch.goldenSchema) : null)
+    }
+    if (patch.active !== undefined) push('active', patch.active)
+    if (patch.authType !== undefined) push('auth_type', patch.authType)
+    if (patch.authConfigEncrypted !== undefined) push('auth_config_encrypted', patch.authConfigEncrypted)
+    if (patch.targetSecretEncrypted !== undefined) push('target_secret_encrypted', patch.targetSecretEncrypted)
+    if (patch.retentionDays !== undefined) push('retention_days', patch.retentionDays)
+
+    values.push(endpointId, ownerId)
+    const { rows } = await this.pool.query(
+      `UPDATE endpoints SET ${fields.join(', ')}
+       WHERE id = $${values.length - 1} AND owner_id = $${values.length}
+       RETURNING *`,
+      values,
+    )
+    return rows[0] ? mapEndpoint(rows[0]) : null
+  }
+
+  async saveEvent(event: NewWebhookEvent): Promise<{ outcome: 'stored' | 'duplicate'; eventId: string }> {
+    const id = randomUUID()
+    const inserted = await this.pool.query(
+      `INSERT INTO webhook_events (
+         id, endpoint_id, owner_id, provider, idempotency_key, content_type,
+         safe_headers, raw_body, raw_body_sha256, auth_method, status,
+         received_at, next_attempt_at, expires_at
+       )
+       SELECT
+         $1, $2, $3, $4, $5, $6,
+         $7::jsonb, $8, $9, $10, 'accepted',
+         $11::timestamptz, $11::timestamptz,
+         $11::timestamptz + make_interval(days => COALESCE(e.retention_days, 30))
+       FROM endpoints e
+       WHERE e.id = $2
+       ON CONFLICT (endpoint_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
+       RETURNING id`,
+      [
+        id,
+        event.endpointId,
+        event.ownerId,
+        event.provider,
+        event.idempotencyKey,
+        event.contentType,
+        JSON.stringify(event.safeHeaders),
+        Buffer.from(event.rawBody),
+        event.rawBodySha256,
+        event.authMethod,
+        event.receivedAtIso,
+      ],
+    )
+    if (inserted.rows[0]) {
+      return { outcome: 'stored', eventId: String(inserted.rows[0].id) }
+    }
+    if (event.idempotencyKey) {
+      const existing = await this.pool.query(
+        `SELECT id FROM webhook_events WHERE endpoint_id = $1 AND idempotency_key = $2 LIMIT 1`,
+        [event.endpointId, event.idempotencyKey],
+      )
+      if (existing.rows[0]) {
+        return { outcome: 'duplicate', eventId: String(existing.rows[0].id) }
+      }
+    }
+    throw new Error('event_insert_failed')
+  }
+
+  async listEventsForOwner(
+    ownerId: string,
+    filter?: { endpointId?: string; status?: EventStatus; limit?: number },
+  ): Promise<WebhookEventRecord[]> {
+    if (!isUuid(ownerId)) return []
+    if (filter?.endpointId && !isUuid(filter.endpointId)) return []
+    const conditions = ['owner_id = $1']
+    const values: unknown[] = [ownerId]
+    if (filter?.endpointId) {
+      values.push(filter.endpointId)
+      conditions.push(`endpoint_id = $${values.length}`)
+    }
+    if (filter?.status) {
+      values.push(filter.status)
+      conditions.push(`status = $${values.length}`)
+    }
+    const limit = Math.min(Math.max(filter?.limit ?? 50, 1), 200)
+    values.push(limit)
+    const { rows } = await this.pool.query(
+      `SELECT * FROM webhook_events
+       WHERE ${conditions.join(' AND ')}
+       ORDER BY received_at DESC
+       LIMIT $${values.length}`,
+      values,
+    )
+    return rows.map(mapEvent)
+  }
+
+  async findEventForOwner(eventId: string, ownerId: string): Promise<WebhookEventRecord | null> {
+    if (!isUuid(eventId) || !isUuid(ownerId)) return null
+    const { rows } = await this.pool.query(
+      `SELECT * FROM webhook_events WHERE id = $1 AND owner_id = $2 LIMIT 1`,
+      [eventId, ownerId],
+    )
+    return rows[0] ? mapEvent(rows[0]) : null
+  }
+
+  async findEventById(eventId: string): Promise<WebhookEventRecord | null> {
+    if (!isUuid(eventId)) return null
+    const { rows } = await this.pool.query(`SELECT * FROM webhook_events WHERE id = $1 LIMIT 1`, [eventId])
+    return rows[0] ? mapEvent(rows[0]) : null
+  }
+
+  async listDueEvents(nowIso: string, limit: number): Promise<WebhookEventRecord[]> {
+    // Atomically claim rows with a 60s lease so concurrent workers cannot double-deliver.
+    const { rows } = await this.pool.query(
+      `WITH due AS (
+         SELECT id FROM webhook_events
+         WHERE status IN ('accepted', 'retrying')
+           AND next_attempt_at IS NOT NULL
+           AND next_attempt_at <= $1::timestamptz
+         ORDER BY next_attempt_at ASC
+         LIMIT $2
+         FOR UPDATE SKIP LOCKED
+       )
+       UPDATE webhook_events w
+       SET next_attempt_at = $1::timestamptz + interval '60 seconds'
+       FROM due
+       WHERE w.id = due.id
+       RETURNING w.*`,
+      [nowIso, limit],
+    )
+    return rows.map(mapEvent)
+  }
+
+  async updateEvent(eventId: string, patch: Parameters<DriftHealStore['updateEvent']>[1]): Promise<void> {
+    const fields: string[] = []
+    const values: unknown[] = []
+    const push = (column: string, value: unknown) => {
+      values.push(value)
+      fields.push(`${column} = $${values.length}`)
+    }
+    if (patch.status !== undefined) push('status', patch.status)
+    if (patch.transformedBody !== undefined) {
+      push('transformed_body', patch.transformedBody !== null ? JSON.stringify(patch.transformedBody) : null)
+    }
+    if (patch.schemaFingerprint !== undefined) push('schema_fingerprint', patch.schemaFingerprint)
+    if (patch.driftSummary !== undefined) {
+      push('drift_summary', patch.driftSummary ? JSON.stringify(patch.driftSummary) : null)
+    }
+    if (patch.ruleId !== undefined) push('rule_id', patch.ruleId)
+    if (patch.attemptCount !== undefined) push('attempt_count', patch.attemptCount)
+    if (patch.nextAttemptAtIso !== undefined) push('next_attempt_at', patch.nextAttemptAtIso)
+    if (patch.lastError !== undefined) push('last_error', patch.lastError)
+    if (fields.length === 0) return
+
+    values.push(eventId)
+    await this.pool.query(
+      `UPDATE webhook_events SET ${fields.join(', ')} WHERE id = $${values.length}`,
+      values,
+    )
+  }
+
+  async recordDeliveryAttempt(input: Omit<DeliveryAttemptRecord, 'id'>): Promise<DeliveryAttemptRecord> {
+    const id = randomUUID()
+    const { rows } = await this.pool.query(
+      `INSERT INTO delivery_attempts (id, event_id, attempt_number, status_code, error_code, duration_ms, attempted_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7::timestamptz)
+       RETURNING *`,
+      [id, input.eventId, input.attemptNumber, input.statusCode, input.errorCode, input.durationMs, input.attemptedAtIso],
+    )
+    return {
+      id: String(rows[0].id),
+      eventId: String(rows[0].event_id),
+      attemptNumber: Number(rows[0].attempt_number),
+      statusCode: rows[0].status_code === null ? null : Number(rows[0].status_code),
+      errorCode: (rows[0].error_code as string | null) ?? null,
+      durationMs: Number(rows[0].duration_ms),
+      attemptedAtIso: new Date(rows[0].attempted_at as string | Date).toISOString(),
+    }
+  }
+
+  async listDeliveryAttempts(eventId: string): Promise<DeliveryAttemptRecord[]> {
+    if (!isUuid(eventId)) return []
+    const { rows } = await this.pool.query(
+      `SELECT * FROM delivery_attempts WHERE event_id = $1 ORDER BY attempt_number ASC`,
+      [eventId],
+    )
+    return rows.map((row) => ({
+      id: String(row.id),
+      eventId: String(row.event_id),
+      attemptNumber: Number(row.attempt_number),
+      statusCode: row.status_code === null ? null : Number(row.status_code),
+      errorCode: (row.error_code as string | null) ?? null,
+      durationMs: Number(row.duration_ms),
+      attemptedAtIso: new Date(row.attempted_at as string | Date).toISOString(),
+    }))
+  }
+
+  async createHealingRule(input: CreateRuleInput): Promise<HealingRuleRecord> {
+    return this.withTransaction(async (client) => {
+      // Lock the parent endpoint row so concurrent drifts allocate distinct rule versions.
+      await client.query(`SELECT id FROM endpoints WHERE id = $1 FOR UPDATE`, [input.endpointId])
+      const versionRes = await client.query(
+        `SELECT COALESCE(MAX(version), 0) + 1 AS next_version
+         FROM healing_rules
+         WHERE endpoint_id = $1 AND schema_fingerprint = $2`,
+        [input.endpointId, input.schemaFingerprint],
+      )
+      const version = Number(versionRes.rows[0]?.next_version ?? 1)
+      const id = randomUUID()
+      const { rows } = await client.query(
+        `INSERT INTO healing_rules (
+           id, endpoint_id, owner_id, schema_fingerprint, jsonata_expression,
+           explanation, sample_diff_masked, status, version
+         )
+         VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9)
+         RETURNING *`,
+        [
+          id,
+          input.endpointId,
+          input.ownerId,
+          input.schemaFingerprint,
+          input.jsonataExpression,
+          input.explanation,
+          input.sampleDiffMasked ? JSON.stringify(input.sampleDiffMasked) : null,
+          input.status,
+          version,
+        ],
+      )
+      return mapRule(rows[0])
+    })
+  }
+
+  async listHealingRulesForOwner(ownerId: string, endpointId?: string): Promise<HealingRuleRecord[]> {
+    if (!isUuid(ownerId)) return []
+    if (endpointId) {
+      if (!isUuid(endpointId)) return []
+      const { rows } = await this.pool.query(
+        `SELECT * FROM healing_rules WHERE owner_id = $1 AND endpoint_id = $2 ORDER BY created_at DESC`,
+        [ownerId, endpointId],
+      )
+      return rows.map(mapRule)
+    }
+    const { rows } = await this.pool.query(
+      `SELECT * FROM healing_rules WHERE owner_id = $1 ORDER BY created_at DESC`,
+      [ownerId],
+    )
+    return rows.map(mapRule)
+  }
+
+  async findApprovedRule(endpointId: string, schemaFingerprint: string): Promise<HealingRuleRecord | null> {
+    const { rows } = await this.pool.query(
+      `SELECT * FROM healing_rules
+       WHERE endpoint_id = $1 AND schema_fingerprint = $2 AND status = 'approved'
+       ORDER BY version DESC LIMIT 1`,
+      [endpointId, schemaFingerprint],
+    )
+    return rows[0] ? mapRule(rows[0]) : null
+  }
+
+  async findPendingRuleByFingerprint(
+    endpointId: string,
+    schemaFingerprint: string,
+  ): Promise<HealingRuleRecord | null> {
+    const { rows } = await this.pool.query(
+      `SELECT * FROM healing_rules
+       WHERE endpoint_id = $1 AND schema_fingerprint = $2 AND status = 'proposed'
+       ORDER BY version DESC LIMIT 1`,
+      [endpointId, schemaFingerprint],
+    )
+    return rows[0] ? mapRule(rows[0]) : null
+  }
+
+  async findHealingRuleForOwner(ruleId: string, ownerId: string): Promise<HealingRuleRecord | null> {
+    if (!isUuid(ruleId) || !isUuid(ownerId)) return null
+    const { rows } = await this.pool.query(
+      `SELECT * FROM healing_rules WHERE id = $1 AND owner_id = $2 LIMIT 1`,
+      [ruleId, ownerId],
+    )
+    return rows[0] ? mapRule(rows[0]) : null
+  }
+
+  async setHealingRuleStatus(
+    ruleId: string,
+    ownerId: string,
+    status: HealingRuleStatus,
+    approvedBy: string | null,
+  ): Promise<HealingRuleRecord | null> {
+    if (!isUuid(ruleId) || !isUuid(ownerId)) return null
+    return this.withTransaction(async (client) => {
+      const currentRes = await client.query(
+        `SELECT * FROM healing_rules WHERE id = $1 AND owner_id = $2 LIMIT 1`,
+        [ruleId, ownerId],
+      )
+      if (!currentRes.rows[0]) return null
+      const current = mapRule(currentRes.rows[0])
+      if (status === 'approved') {
+        await client.query(
+          `UPDATE healing_rules SET status = 'superseded', updated_at = now()
+           WHERE endpoint_id = $1 AND schema_fingerprint = $2 AND status = 'approved' AND id <> $3`,
+          [current.endpointId, current.schemaFingerprint, ruleId],
+        )
+      }
+      const { rows } = await client.query(
+        `UPDATE healing_rules
+         SET status = $1, approved_by = $2, updated_at = now()
+         WHERE id = $3 AND owner_id = $4
+         RETURNING *`,
+        [status, status === 'approved' ? approvedBy : current.approvedBy, ruleId, ownerId],
+      )
+      return rows[0] ? mapRule(rows[0]) : null
+    })
+  }
+
+  async incrementRuleUsage(ruleId: string): Promise<void> {
+    await this.pool.query(
+      `UPDATE healing_rules SET usage_count = usage_count + 1, updated_at = now() WHERE id = $1`,
+      [ruleId],
+    )
+  }
+
+  async recordAudit(input: Omit<AuditLogRecord, 'id' | 'createdAtIso'>): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO audit_logs (id, user_ref, action, resource_type, resource_id)
+       VALUES ($1,$2,$3,$4,$5)`,
+      [randomUUID(), input.userRef, input.action, input.resourceType, input.resourceId],
+    )
+  }
+
+  async listAuditLogs(): Promise<AuditLogRecord[]> {
+    const { rows } = await this.pool.query(`SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT 200`)
+    return rows.map((row) => ({
+      id: String(row.id),
+      userRef: String(row.user_ref),
+      action: String(row.action),
+      resourceType: String(row.resource_type),
+      resourceId: String(row.resource_id),
+      createdAtIso: new Date(row.created_at as string | Date).toISOString(),
+    }))
+  }
+
+  async purgeExpiredEvents(nowIso: string): Promise<number> {
+    const res = await this.pool.query(
+      `UPDATE webhook_events
+       SET raw_body = NULL, transformed_body = NULL, safe_headers = '{}'::jsonb,
+           drift_summary = NULL, status = 'erased', next_attempt_at = NULL,
+           erased_at = $1::timestamptz
+       WHERE status <> 'erased' AND expires_at <= $1::timestamptz`,
+      [nowIso],
+    )
+    return res.rowCount ?? 0
+  }
+
+  async eraseUserAccount(userId: string, userRefHash: string, nowIso: string): Promise<boolean> {
+    if (!isUuid(userId)) return false
+    return this.withTransaction(async (client) => {
+      const userRes = await client.query(
+        `UPDATE users
+         SET email = NULL, name = NULL, password_hash = NULL, erased_at = $2::timestamptz
+         WHERE id = $1 AND erased_at IS NULL`,
+        [userId, nowIso],
+      )
+      if (!userRes.rowCount) return false
+      await client.query(`DELETE FROM sessions WHERE user_id = $1`, [userId])
+      await client.query(
+        `UPDATE endpoints
+         SET active = false, auth_config_encrypted = NULL, target_secret_encrypted = NULL,
+             updated_at = $2::timestamptz
+         WHERE owner_id = $1`,
+        [userId, nowIso],
+      )
+      await client.query(
+        `UPDATE webhook_events
+         SET raw_body = NULL, transformed_body = NULL, safe_headers = '{}'::jsonb,
+             drift_summary = NULL, status = 'erased', next_attempt_at = NULL,
+             erased_at = $2::timestamptz
+         WHERE owner_id = $1`,
+        [userId, nowIso],
+      )
+      await client.query(
+        `INSERT INTO audit_logs (id, user_ref, action, resource_type, resource_id)
+         VALUES ($1,$2,'account.erased','user',$2)`,
+        [randomUUID(), userRefHash],
+      )
+      return true
+    })
+  }
+}

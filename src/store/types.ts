@@ -1,0 +1,195 @@
+import type { DriftFieldChange, JsonSchema } from '../schema/drift.ts'
+import type { EndpointAuthConfig, Provider } from '../webhook/auth.ts'
+import type { NewWebhookEvent, WebhookStore } from '../webhook/ingest.ts'
+
+export type EndpointMode = 'safe' | 'auto_heal'
+
+export type EventStatus =
+  | 'accepted'
+  | 'valid'
+  | 'healed'
+  | 'drift_detected'
+  | 'delivered'
+  | 'retrying'
+  | 'dlq'
+  | 'erased'
+
+export type HealingRuleStatus = 'proposed' | 'approved' | 'rejected' | 'superseded'
+
+export interface UserRecord {
+  id: string
+  email: string | null
+  name: string | null
+  passwordHash: string | null
+  createdAtIso: string
+  erasedAtIso: string | null
+}
+
+export interface SessionRecord {
+  tokenHash: string
+  userId: string
+  createdAtIso: string
+  expiresAtIso: string
+}
+
+export interface EndpointRecord {
+  id: string
+  ownerId: string
+  name: string
+  provider: Provider
+  targetUrl: string
+  authType: EndpointAuthConfig['type']
+  authConfigEncrypted: string | null
+  targetSecretEncrypted: string | null
+  mode: EndpointMode
+  goldenSchema: JsonSchema | null
+  active: boolean
+  retentionDays: number
+  maxBodyBytes: number
+  createdAtIso: string
+  updatedAtIso: string
+}
+
+export interface HealingRuleRecord {
+  id: string
+  endpointId: string
+  ownerId: string
+  schemaFingerprint: string
+  jsonataExpression: string
+  explanation: string
+  sampleDiffMasked: DriftFieldChange[] | null
+  status: HealingRuleStatus
+  version: number
+  usageCount: number
+  approvedBy: string | null
+  createdAtIso: string
+  updatedAtIso: string
+}
+
+export interface WebhookEventRecord extends NewWebhookEvent {
+  id: string
+  rawBody: Uint8Array
+  transformedBody: unknown | null
+  schemaFingerprint: string | null
+  driftSummary: DriftFieldChange[] | null
+  ruleId: string | null
+  status: EventStatus
+  attemptCount: number
+  nextAttemptAtIso: string | null
+  lastError: string | null
+  expiresAtIso: string
+  erasedAtIso: string | null
+}
+
+export interface DeliveryAttemptRecord {
+  id: string
+  eventId: string
+  attemptNumber: number
+  statusCode: number | null
+  errorCode: string | null
+  durationMs: number
+  attemptedAtIso: string
+}
+
+export interface AuditLogRecord {
+  id: string
+  userRef: string
+  action: string
+  resourceType: string
+  resourceId: string
+  createdAtIso: string
+}
+
+export interface CreateEndpointInput {
+  ownerId: string
+  name: string
+  provider: Provider
+  targetUrl: string
+  authType: EndpointAuthConfig['type']
+  authConfigEncrypted: string
+  targetSecretEncrypted: string | null
+  mode: EndpointMode
+  goldenSchema: JsonSchema | null
+  retentionDays: number
+  maxBodyBytes: number
+}
+
+export interface CreateRuleInput {
+  endpointId: string
+  ownerId: string
+  schemaFingerprint: string
+  jsonataExpression: string
+  explanation: string
+  sampleDiffMasked: DriftFieldChange[] | null
+  status: HealingRuleStatus
+}
+
+export interface DriftHealStore extends WebhookStore {
+  createUser(input: { email: string; name: string; passwordHash: string }): Promise<UserRecord>
+  findUserByEmail(email: string): Promise<UserRecord | null>
+  findUserById(userId: string): Promise<UserRecord | null>
+
+  createSession(input: { tokenHash: string; userId: string; expiresAtIso: string }): Promise<void>
+  findSession(tokenHash: string, nowIso: string): Promise<SessionRecord | null>
+  deleteSession(tokenHash: string): Promise<void>
+
+  createEndpoint(input: CreateEndpointInput): Promise<EndpointRecord>
+  listEndpointsByOwner(ownerId: string): Promise<EndpointRecord[]>
+  findEndpointById(endpointId: string): Promise<EndpointRecord | null>
+  findEndpointForOwner(endpointId: string, ownerId: string): Promise<EndpointRecord | null>
+  updateEndpoint(
+    endpointId: string,
+    ownerId: string,
+    patch: Partial<{
+      name: string
+      targetUrl: string
+      mode: EndpointMode
+      goldenSchema: JsonSchema | null
+      active: boolean
+      authType: EndpointAuthConfig['type']
+      authConfigEncrypted: string
+      targetSecretEncrypted: string | null
+      retentionDays: number
+    }>,
+  ): Promise<EndpointRecord | null>
+
+  listEventsForOwner(ownerId: string, filter?: { endpointId?: string; status?: EventStatus; limit?: number }): Promise<WebhookEventRecord[]>
+  findEventForOwner(eventId: string, ownerId: string): Promise<WebhookEventRecord | null>
+  findEventById(eventId: string): Promise<WebhookEventRecord | null>
+  listDueEvents(nowIso: string, limit: number): Promise<WebhookEventRecord[]>
+  updateEvent(
+    eventId: string,
+    patch: Partial<{
+      status: EventStatus
+      transformedBody: unknown | null
+      schemaFingerprint: string | null
+      driftSummary: DriftFieldChange[] | null
+      ruleId: string | null
+      attemptCount: number
+      nextAttemptAtIso: string | null
+      lastError: string | null
+    }>,
+  ): Promise<void>
+
+  recordDeliveryAttempt(input: Omit<DeliveryAttemptRecord, 'id'>): Promise<DeliveryAttemptRecord>
+  listDeliveryAttempts(eventId: string): Promise<DeliveryAttemptRecord[]>
+
+  createHealingRule(input: CreateRuleInput): Promise<HealingRuleRecord>
+  listHealingRulesForOwner(ownerId: string, endpointId?: string): Promise<HealingRuleRecord[]>
+  findApprovedRule(endpointId: string, schemaFingerprint: string): Promise<HealingRuleRecord | null>
+  findPendingRuleByFingerprint(endpointId: string, schemaFingerprint: string): Promise<HealingRuleRecord | null>
+  findHealingRuleForOwner(ruleId: string, ownerId: string): Promise<HealingRuleRecord | null>
+  setHealingRuleStatus(
+    ruleId: string,
+    ownerId: string,
+    status: HealingRuleStatus,
+    approvedBy: string | null,
+  ): Promise<HealingRuleRecord | null>
+  incrementRuleUsage(ruleId: string): Promise<void>
+
+  recordAudit(input: Omit<AuditLogRecord, 'id' | 'createdAtIso'>): Promise<void>
+  listAuditLogs(): Promise<AuditLogRecord[]>
+
+  purgeExpiredEvents(nowIso: string): Promise<number>
+  eraseUserAccount(userId: string, userRefHash: string, nowIso: string): Promise<boolean>
+}

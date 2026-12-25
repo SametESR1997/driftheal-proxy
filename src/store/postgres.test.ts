@@ -1,0 +1,67 @@
+import assert from 'node:assert/strict'
+import { describe, it } from 'node:test'
+import { PostgresStore, type PgQueryable } from './postgres.ts'
+
+describe('PostgresStore SQL contract', () => {
+  it('uses parameterized BYTEA inserts, ON CONFLICT idempotency, and erasure NULL updates', async () => {
+    const calls: Array<{ text: string; values: unknown[] }> = []
+    const fakePool: PgQueryable = {
+      async query(text, values = []) {
+        calls.push({ text, values })
+        if (text.includes('INSERT INTO webhook_events')) {
+          return { rows: [{ id: 'evt-pg-1' }], rowCount: 1 }
+        }
+        if (text.includes('UPDATE users')) {
+          return { rows: [], rowCount: 1 }
+        }
+        return { rows: [], rowCount: 0 }
+      },
+    }
+
+    const store = new PostgresStore(fakePool)
+    const raw = new Uint8Array([123, 34, 97, 34, 58, 49, 125])
+    const saved = await store.saveEvent({
+      endpointId: 'ep-1',
+      ownerId: 'usr-1',
+      provider: 'stripe',
+      idempotencyKey: 'evt_1',
+      contentType: 'application/json',
+      safeHeaders: { 'content-type': 'application/json' },
+      rawBody: raw,
+      rawBodySha256: 'deadbeef',
+      authMethod: 'stripe_signature',
+      receivedAtIso: '2026-12-25T00:00:00.000Z',
+    })
+
+    assert.deepEqual(saved, { outcome: 'stored', eventId: 'evt-pg-1' })
+    assert.ok(calls[0].text.includes('ON CONFLICT (endpoint_id, idempotency_key)'))
+    assert.ok(Buffer.isBuffer(calls[0].values[7]))
+    assert.deepEqual(new Uint8Array(calls[0].values[7] as Buffer), raw)
+
+    calls.length = 0
+    const erased = await store.eraseUserAccount(
+      '00000000-0000-4000-8000-000000000001',
+      'hash-1',
+      '2026-12-25T01:00:00.000Z',
+    )
+    assert.equal(erased, true)
+    assert.ok(calls.some((c) => c.text.includes('email = NULL') && c.text.includes('name = NULL')))
+    assert.ok(calls.some((c) => c.text.includes('raw_body = NULL')))
+    const audits = calls.some((c) => c.text.includes('INSERT INTO audit_logs'))
+    assert.ok(audits)
+  })
+
+  it('maps PostgreSQL unique violation 23505 to email_already_exists', async () => {
+    const fakePool: PgQueryable = {
+      async query() {
+        const err = Object.assign(new Error('duplicate key'), { code: '23505' })
+        throw err
+      },
+    }
+    const store = new PostgresStore(fakePool)
+    await assert.rejects(
+      () => store.createUser({ email: 'dup@example.com', name: 'Dup', passwordHash: 'a:b' }),
+      /email_already_exists/,
+    )
+  })
+})
