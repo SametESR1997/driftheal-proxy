@@ -4,6 +4,7 @@ import { describe, it } from 'node:test'
 import Stripe from 'stripe'
 import { createApp } from './app.ts'
 import { generateMasterKey, sha256Hex } from './crypto/secrets.ts'
+import { normalizeDatabaseUrl } from './db/config.ts'
 import { MemoryStore } from './store/memory.ts'
 import { verifyShopifyHmac, verifyStripeSignature } from './webhook/auth.ts'
 
@@ -252,5 +253,50 @@ describe('Hono app integration', () => {
     assert.equal(w1.status, 404)
     assert.equal(w2.status, 404)
     assert.equal(w3.status, 429)
+  })
+
+  it('sets CSP/security headers, bounds password and Telegram body sizes, and upgrades sslmode', async () => {
+    const app = createApp({
+      store: new MemoryStore(),
+      masterKey: generateMasterKey(),
+    })
+
+    const health = await app.request('/health')
+    assert.equal(health.status, 200)
+    assert.ok(health.headers.get('content-security-policy')?.includes("frame-ancestors 'none'"))
+    assert.equal(health.headers.get('x-frame-options'), 'DENY')
+    assert.equal(health.headers.get('referrer-policy'), 'no-referrer')
+    assert.equal(health.headers.get('x-content-type-options'), 'nosniff')
+
+    const longPassword = 'a'.repeat(257)
+    const regLong = await app.request('/api/auth/register', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'Long', email: 'long@example.com', password: longPassword }),
+    })
+    assert.equal(regLong.status, 400)
+
+    const loginLong = await app.request('/api/auth/login', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'long@example.com', password: longPassword }),
+    })
+    assert.equal(loginLong.status, 401)
+
+    const bigTelegram = await app.request('/webhooks/telegram', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ pad: 'x'.repeat(70 * 1024) }),
+    })
+    assert.equal(bigTelegram.status, 413)
+
+    assert.equal(
+      normalizeDatabaseUrl('postgresql://user:pass@ep.neon.tech/db?sslmode=require&channel_binding=require'),
+      'postgresql://user:pass@ep.neon.tech/db?sslmode=verify-full&channel_binding=require',
+    )
+    assert.equal(
+      normalizeDatabaseUrl('postgresql://user:pass@127.0.0.1:5432/driftheal'),
+      'postgresql://user:pass@127.0.0.1:5432/driftheal',
+    )
   })
 })

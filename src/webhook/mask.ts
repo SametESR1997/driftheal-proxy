@@ -12,7 +12,7 @@ const ALLOWED_METADATA_HEADERS = new Set([
 ])
 
 const SENSITIVE_KEY_RE =
-  /(^|_)(email|e_mail|phone|tel|mobile|address|street|zip|postal|card|cvv|cvc|pan|iban|account_number|ssn|password|passwd|secret|token|api_key|apikey|authorization|cookie|signature|tax_id|ip|ip_address)($|_)/i
+  /(^|_)(email|e_mail|phone|tel|mobile|address|street|zip|postal|card|cvv|cvc|pan|iban|account_number|ssn|password|passwd|secret|token|api_key|apikey|private_key|session_id|bearer|authorization|cookie|signature|tax_id|ip|ip_address)($|_)/i
 
 const EMAIL_RE = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi
 const MAX_MASK_DEPTH = 12

@@ -1,7 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192" role="img" aria-label="DriftHeal">
-  <rect width="192" height="192" rx="36" fill="#0b1220"/>
-  <path d="M52 104c18-32 34-46 56-46 22 0 28 24 32 24" fill="none" stroke="#38bdf8" stroke-width="16" stroke-linecap="round"/>
-  <path d="M52 118c18 16 40 20 88-10" fill="none" stroke="#34d399" stroke-width="16" stroke-linecap="round"/>
-  <circle cx="52" cy="108" r="10" fill="#e8eefc"/>
-  <circle cx="140" cy="108" r="10" fill="#e8eefc"/>
-</svg>

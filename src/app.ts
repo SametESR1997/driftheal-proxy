@@ -194,6 +194,11 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
     maxRequests: config.webhookRateLimitMax ?? 120,
     nowMs,
   })
+  const telegramRateLimit = createRateLimiter({
+    windowMs: 60_000,
+    maxRequests: 60,
+    nowMs,
+  })
   const clientKeyOf = (headers: Headers): string => {
     if (!trustProxy) return 'direct'
     const forwarded = headers.get('x-forwarded-for')
@@ -203,7 +208,28 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
   const app = new Hono<AppEnv>()
 
   app.use('*', requestId())
-  app.use('*', secureHeaders())
+  app.use(
+    '*',
+    secureHeaders({
+      contentSecurityPolicy: {
+        defaultSrc: ["'self'"],
+        scriptSrc: ["'self'"],
+        styleSrc: ["'self'", "'unsafe-inline'"],
+        imgSrc: ["'self'", 'data:'],
+        connectSrc: ["'self'"],
+        fontSrc: ["'self'"],
+        objectSrc: ["'none'"],
+        baseUri: ["'self'"],
+        formAction: ["'self'"],
+        frameAncestors: ["'none'"],
+        workerSrc: ["'self'"],
+        manifestSrc: ["'self'"],
+      },
+      xFrameOptions: 'DENY',
+      referrerPolicy: 'no-referrer',
+      xContentTypeOptions: 'nosniff',
+    }),
+  )
   app.use('*', timeout(15_000))
 
   app.onError((err, c) => {
@@ -281,49 +307,68 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
   )
 
   // Telegram inline-button callback endpoint (fail-closed secret token + chat ID check).
-  app.post('/webhooks/telegram', async (c) => {
-    if (!config.telegram) {
-      return c.json({ status: 'error', reason: 'telegram_not_configured' }, 500)
-    }
-    const auth = verifyTelegramSecret(c.req.raw.headers, config.telegram.webhookSecret)
-    if (auth === 'not_configured') {
-      return c.json({ status: 'error', reason: 'telegram_not_configured' }, 500)
-    }
-    if (auth === 'invalid') {
-      return c.json({ status: 'error', reason: 'invalid_credentials' }, 401)
-    }
-    const body = await readJsonBody(c)
-    const parsed = parseTelegramCallback(body, config.telegram.chatId)
-    if (!parsed) {
-      return c.json({ status: 'ignored' }, 200)
-    }
-    const rule = await store.findHealingRuleById(parsed.ruleId)
-    if (!rule) {
-      await answerTelegramCallback(config.telegram, parsed.callbackQueryId, 'Rule not found')
-      return c.json({ status: 'not_found' }, 200)
-    }
-    if (rule.status !== 'proposed') {
-      await answerTelegramCallback(
-        config.telegram,
-        parsed.callbackQueryId,
-        `Rule already ${rule.status}`,
-      )
-      return c.json({ status: 'already_decided', ruleStatus: rule.status }, 200)
-    }
-    const nextStatus = parsed.action === 'approve' ? 'approved' : 'rejected'
-    const approvedBy = nextStatus === 'approved' ? rule.ownerId : null
-    await store.setHealingRuleStatus(rule.id, rule.ownerId, nextStatus, approvedBy)
-    await store.recordAudit({
-      userRef: sha256Hex(rule.ownerId),
-      action: nextStatus === 'approved' ? 'rule.approved_telegram' : 'rule.rejected_telegram',
-      resourceType: 'healing_rule',
-      resourceId: rule.id,
-    })
-    await answerTelegramCallback(config.telegram, parsed.callbackQueryId, `Rule ${nextStatus}`)
-    return c.json({ status: nextStatus, ruleId: rule.id }, 200)
-  })
+  app.post(
+    '/webhooks/telegram',
+    bodyLimit({
+      maxSize: 64 * 1024,
+      onError: (c) => c.json({ status: 'error', reason: 'payload_too_large' }, 413),
+    }),
+    async (c) => {
+      const limit = telegramRateLimit('telegram', clientKeyOf(c.req.raw.headers))
+      if (!limit.allowed) {
+        c.header('Retry-After', String(limit.retryAfterSec))
+        return c.json({ status: 'error', reason: 'rate_limited' }, 429)
+      }
+      if (!config.telegram) {
+        return c.json({ status: 'error', reason: 'telegram_not_configured' }, 500)
+      }
+      const auth = verifyTelegramSecret(c.req.raw.headers, config.telegram.webhookSecret)
+      if (auth === 'not_configured') {
+        return c.json({ status: 'error', reason: 'telegram_not_configured' }, 500)
+      }
+      if (auth === 'invalid') {
+        return c.json({ status: 'error', reason: 'invalid_credentials' }, 401)
+      }
+      const body = await readJsonBody(c)
+      const parsed = parseTelegramCallback(body, config.telegram.chatId)
+      if (!parsed) {
+        return c.json({ status: 'ignored' }, 200)
+      }
+      const rule = await store.findHealingRuleById(parsed.ruleId)
+      if (!rule) {
+        await answerTelegramCallback(config.telegram, parsed.callbackQueryId, 'Rule not found')
+        return c.json({ status: 'not_found' }, 200)
+      }
+      if (rule.status !== 'proposed') {
+        await answerTelegramCallback(
+          config.telegram,
+          parsed.callbackQueryId,
+          `Rule already ${rule.status}`,
+        )
+        return c.json({ status: 'already_decided', ruleStatus: rule.status }, 200)
+      }
+      const nextStatus = parsed.action === 'approve' ? 'approved' : 'rejected'
+      const approvedBy = nextStatus === 'approved' ? rule.ownerId : null
+      await store.setHealingRuleStatus(rule.id, rule.ownerId, nextStatus, approvedBy)
+      await store.recordAudit({
+        userRef: sha256Hex(rule.ownerId),
+        action: nextStatus === 'approved' ? 'rule.approved_telegram' : 'rule.rejected_telegram',
+        resourceType: 'healing_rule',
+        resourceId: rule.id,
+      })
+      await answerTelegramCallback(config.telegram, parsed.callbackQueryId, `Rule ${nextStatus}`)
+      return c.json({ status: nextStatus, ruleId: rule.id }, 200)
+    },
+  )
 
   const api = new Hono<AppEnv>()
+  api.use(
+    '*',
+    bodyLimit({
+      maxSize: DEFAULT_MAX_BODY_BYTES,
+      onError: (c) => c.json({ error: 'payload_too_large' }, 413),
+    }),
+  )
   api.use('*', async (c, next) => {
     const method = c.req.method.toUpperCase()
     if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
@@ -364,7 +409,7 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
     const email = typeof body?.email === 'string' ? body.email.trim().toLowerCase() : ''
     const name = typeof body?.name === 'string' ? body.name.trim() : ''
     const password = typeof body?.password === 'string' ? body.password : ''
-    if (!email.includes('@') || !name || password.length < 8) {
+    if (!email.includes('@') || !name || password.length < 8 || password.length > 256) {
       return c.json({ error: 'invalid_registration' }, 400)
     }
     const existing = await store.findUserByEmail(email)
@@ -399,7 +444,7 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
     const body = await readJsonBody(c)
     const email = typeof body?.email === 'string' ? body.email.trim().toLowerCase() : ''
     const password = typeof body?.password === 'string' ? body.password : ''
-    if (!email || !password) {
+    if (!email || !password || password.length > 256) {
       return c.json({ error: 'invalid_credentials' }, 401)
     }
     const user = await store.findUserByEmail(email)

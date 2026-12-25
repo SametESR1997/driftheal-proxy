@@ -65,8 +65,8 @@ function AuthView({ onAuthenticated }: { onAuthenticated: (user: User) => void }
   return (
     <main className="auth-shell">
       <div className="card auth-card">
-        <h1>
-          <span className="brand-dot" aria-hidden="true" />
+        <h1 className="auth-brand">
+          <img className="brand-logo lg" src="/logo.png" alt="DriftHeal Proxy logo" width="36" height="36" />
           DriftHeal Proxy
         </h1>
         <p className="muted">Detect webhook schema drift, mask sensitive data, and recover safely.</p>
@@ -744,7 +744,7 @@ export function App() {
       <main className="app-shell">
         <header className="topbar">
           <h1 className="topbar-brand">
-            <span className="brand-dot" aria-hidden="true" />
+            <img className="brand-logo" src="/logo.png" alt="" width="28" height="28" />
             DriftHeal
           </h1>
           <div className="topbar-actions">
@@ -859,7 +859,7 @@ export function App() {
 
       <nav className="bottom-nav" aria-label="Primary navigation">
         <div className="nav-brand">
-          <span className="brand-dot" aria-hidden="true" />
+          <img className="brand-logo" src="/logo.png" alt="" width="28" height="28" />
           DriftHeal
         </div>
         <button className={tab === 'endpoints' ? 'active' : ''} onClick={() => setTab('endpoints')}>

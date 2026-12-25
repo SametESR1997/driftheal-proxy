@@ -14,21 +14,35 @@ describe('SSRF protection', () => {
       '192.168.1.10',
       '169.254.169.254',
       '100.64.0.1',
+      '192.0.0.1',
+      '198.51.100.1',
+      '203.0.113.1',
       '::1',
+      '0:0:0:0:0:0:0:1',
       'fc00::1',
       'fe80::1',
       '::ffff:127.0.0.1',
+      '::ffff:7f00:1',
+      '::ffff:a9fe:a9fe',
+      '::7f00:1',
+      '64:ff9b::7f00:1',
     ]) {
       assert.equal(isBlockedIp(ip), true, `expected ${ip} to be blocked`)
     }
     assert.equal(isBlockedIp('93.184.216.34'), false)
+    assert.equal(isBlockedIp('::ffff:5db8:d822'), false)
+    assert.equal(isBlockedIp('2606:2800:220:1:248:1893:25c8:1946'), false)
   })
 
   it('enforces https and blocks localhost or credentials in target URLs', () => {
     assert.equal(validateTargetUrlSyntax('http://example.com/hook').ok, false)
     assert.equal(validateTargetUrlSyntax('http://example.com/hook', { allowHttpForDev: true }).ok, true)
     assert.equal(validateTargetUrlSyntax('https://localhost/hook').ok, false)
+    assert.equal(validateTargetUrlSyntax('https://localhost./hook').ok, false)
     assert.equal(validateTargetUrlSyntax('https://metadata.google.internal/computeMetadata/v1').ok, false)
+    assert.equal(validateTargetUrlSyntax('https://metadata.google.internal./computeMetadata/v1').ok, false)
+    assert.equal(validateTargetUrlSyntax('https://[::ffff:127.0.0.1]/hook').ok, false)
+    assert.equal(validateTargetUrlSyntax('https://[::ffff:169.254.169.254]/latest/meta-data').ok, false)
     assert.equal(validateTargetUrlSyntax('https://user:pass@example.com/hook').ok, false)
     assert.equal(validateTargetUrlSyntax('https://hooks.example.com/in').ok, true)
   })

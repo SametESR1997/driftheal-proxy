@@ -1,12 +1,14 @@
 import { readFile } from 'node:fs/promises'
 import pg from 'pg'
+import { normalizeDatabaseUrl } from './config.ts'
 
 // Prefer the direct (non-pooled) connection string for DDL migrations on Neon.
-const databaseUrl = process.env.DATABASE_URL_UNPOOLED || process.env.DATABASE_URL
-if (!databaseUrl) {
+const rawDatabaseUrl = process.env.DATABASE_URL_UNPOOLED || process.env.DATABASE_URL
+if (!rawDatabaseUrl) {
   console.error('DATABASE_URL_UNPOOLED or DATABASE_URL is required to run migrations')
   process.exit(1)
 }
+const databaseUrl = normalizeDatabaseUrl(rawDatabaseUrl)
 const connectionMode = process.env.DATABASE_URL_UNPOOLED ? 'direct' : 'default'
 
 const sql = await readFile(new URL('../../db/001_init.sql', import.meta.url), 'utf8')

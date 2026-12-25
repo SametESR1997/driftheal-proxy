@@ -7,6 +7,7 @@ import { createApp } from './app.ts'
 import { generateMasterKey, parseMasterKey } from './crypto/secrets.ts'
 import { processDueEvents } from './delivery/worker.ts'
 import { createTelegramNotifier, loadTelegramConfigFromEnv } from './notify/telegram.ts'
+import { normalizeDatabaseUrl } from './db/config.ts'
 import { MemoryStore } from './store/memory.ts'
 import { PostgresStore } from './store/postgres.ts'
 import type { DriftHealStore } from './store/types.ts'
@@ -28,7 +29,7 @@ const masterKey = process.env.DRIFTHEAL_MASTER_KEY
 let store: DriftHealStore
 let pgPool: pg.Pool | null = null
 if (process.env.DATABASE_URL) {
-  pgPool = new pg.Pool({ connectionString: process.env.DATABASE_URL })
+  pgPool = new pg.Pool({ connectionString: normalizeDatabaseUrl(process.env.DATABASE_URL) })
   await pgPool.query('SELECT 1')
   store = new PostgresStore(pgPool)
 } else {

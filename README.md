@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="web/public/logo.png" alt="DriftHeal Proxy logo" width="96" height="96" />
+</p>
+
 # DriftHeal Proxy
 
 Webhook proxy that sits between your source services and destinations to detect JSON schema drift, mask sensitive data, and recover events safely before anything breaks silently.
