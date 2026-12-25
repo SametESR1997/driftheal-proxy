@@ -1,0 +1,138 @@
+import assert from 'node:assert/strict'
+import { describe, it } from 'node:test'
+import { createApp } from '../app.ts'
+import { encryptSecret, generateMasterKey } from '../crypto/secrets.ts'
+import { MemoryStore } from '../store/memory.ts'
+import { createTelegramNotifier } from './telegram.ts'
+
+describe('Telegram alerts & secure callback authorization', () => {
+  it('sends masked inline alert, rejects bad secret/chat, and approves proposed rule idempotently', async () => {
+    const store = new MemoryStore()
+    const masterKey = generateMasterKey()
+    const sentMessages: Array<Record<string, unknown>> = []
+    const answered: Array<Record<string, unknown>> = []
+
+    const telegramConfig = {
+      botToken: '12345:test-token',
+      chatId: '987654321',
+      webhookSecret: 'tg-secret-token',
+      publicBaseUrl: 'https://driftheal.example.com',
+      fetchImpl: async (url: string | URL | Request, init?: RequestInit) => {
+        const payload = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+        if (String(url).includes('/sendMessage')) sentMessages.push(payload)
+        if (String(url).includes('/answerCallbackQuery')) answered.push(payload)
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      },
+    }
+
+    const notifyDrift = createTelegramNotifier(telegramConfig)
+    const app = createApp({
+      store,
+      masterKey,
+      telegram: telegramConfig,
+      notifyDrift,
+      processImmediately: true,
+      deliver: async () => ({ ok: true, statusCode: 200, errorCode: null, durationMs: 5 }),
+    })
+
+    const user = await store.createUser({ email: 'tg@example.com', name: 'TG', passwordHash: 'a:b' })
+    const ep = await store.createEndpoint({
+      ownerId: user.id,
+      name: 'Orders TG',
+      provider: 'custom',
+      targetUrl: 'https://hooks.example.com/tg',
+      authType: 'shared_secret',
+      authConfigEncrypted: encryptSecret(
+        JSON.stringify({ type: 'shared_secret', headerName: 'x-webhook-secret', secret: 'src' }),
+        masterKey,
+      ),
+      targetSecretEncrypted: null,
+      mode: 'safe',
+      goldenSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['id', 'totalAmount'],
+        properties: { id: { type: 'string' }, totalAmount: { type: 'number' } },
+      },
+      retentionDays: 30,
+      maxBodyBytes: 1024 * 1024,
+    })
+
+    const ingestRes = await app.request(`/w/${ep.id}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-webhook-secret': 'src' },
+      body: JSON.stringify({ id: 'o1', total_amount: 42 }),
+    })
+    assert.equal(ingestRes.status, 202)
+    assert.equal(sentMessages.length, 1)
+    assert.ok(String(sentMessages[0].text).includes('Orders TG'))
+
+    const [rule] = await store.listHealingRulesForOwner(user.id)
+    assert.equal(rule.status, 'proposed')
+
+    const badSecret = await app.request('/webhooks/telegram', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-telegram-bot-api-secret-token': 'wrong',
+      },
+      body: JSON.stringify({}),
+    })
+    assert.equal(badSecret.status, 401)
+
+    const wrongChat = await app.request('/webhooks/telegram', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-telegram-bot-api-secret-token': 'tg-secret-token',
+      },
+      body: JSON.stringify({
+        callback_query: {
+          id: 'cq_wrong',
+          data: `approve:${rule.id}`,
+          message: { chat: { id: 111111 } },
+        },
+      }),
+    })
+    assert.equal(wrongChat.status, 200)
+    assert.equal(((await wrongChat.json()) as { status: string }).status, 'ignored')
+    assert.equal((await store.findHealingRuleById(rule.id))?.status, 'proposed')
+
+    const approve1 = await app.request('/webhooks/telegram', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-telegram-bot-api-secret-token': 'tg-secret-token',
+      },
+      body: JSON.stringify({
+        callback_query: {
+          id: 'cq_1',
+          data: `approve:${rule.id}`,
+          message: { chat: { id: 987654321 } },
+        },
+      }),
+    })
+    assert.equal(approve1.status, 200)
+    assert.equal(((await approve1.json()) as { status: string }).status, 'approved')
+    assert.equal((await store.findHealingRuleById(rule.id))?.status, 'approved')
+
+    const approve2 = await app.request('/webhooks/telegram', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-telegram-bot-api-secret-token': 'tg-secret-token',
+      },
+      body: JSON.stringify({
+        callback_query: {
+          id: 'cq_2',
+          data: `reject:${rule.id}`,
+          message: { chat: { id: 987654321 } },
+        },
+      }),
+    })
+    assert.equal(approve2.status, 200)
+    assert.equal(((await approve2.json()) as { status: string }).status, 'already_decided')
+    assert.equal((await store.findHealingRuleById(rule.id))?.status, 'approved')
+    assert.ok(answered.length >= 2)
+  })
+})

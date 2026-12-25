@@ -1,4 +1,6 @@
+import type { RuleSuggester } from '../ai/suggest.ts'
 import { decryptSecret } from '../crypto/secrets.ts'
+import type { DriftNotifier } from '../notify/telegram.ts'
 import {
   schemaFingerprint,
   suggestSimpleRenameRule,
@@ -24,6 +26,8 @@ export interface WorkerOptions {
   baseRetryDelayMs?: number
   deliver?: DeliverFn
   urlPolicy?: TargetUrlPolicy
+  suggestRule?: RuleSuggester
+  notifyDrift?: DriftNotifier
   nowMs?: () => number
 }
 
@@ -84,9 +88,23 @@ export async function processSingleEvent(
       if (!approvedRule) {
         const pending = await store.findPendingRuleByFingerprint(endpoint.id, fingerprint)
         if (!pending) {
-          const suggestion = suggestSimpleRenameRule(endpoint.goldenSchema, parsedPayload)
+          const aiSuggestion = options.suggestRule
+            ? await options.suggestRule({
+                goldenSchema: endpoint.goldenSchema,
+                payload: parsedPayload,
+                driftErrors: check.errors,
+              })
+            : null
+          const fallback = !aiSuggestion
+            ? suggestSimpleRenameRule(endpoint.goldenSchema, parsedPayload)
+            : null
+          const suggestion =
+            aiSuggestion ??
+            (fallback
+              ? { ...fallback, source: 'deterministic' as const }
+              : null)
           if (suggestion) {
-            await store.createHealingRule({
+            const rule = await store.createHealingRule({
               endpointId: endpoint.id,
               ownerId: endpoint.ownerId,
               schemaFingerprint: fingerprint,
@@ -95,6 +113,14 @@ export async function processSingleEvent(
               sampleDiffMasked: check.errors,
               status: 'proposed',
             })
+            if (options.notifyDrift) {
+              await options.notifyDrift({
+                endpointName: endpoint.name,
+                provider: endpoint.provider,
+                rule,
+                driftErrors: check.errors,
+              })
+            }
           }
         }
         await store.updateEvent(event.id, {

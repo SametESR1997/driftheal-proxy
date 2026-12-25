@@ -152,6 +152,7 @@ export interface DriftHealStore extends WebhookStore {
       retentionDays: number
     }>,
   ): Promise<EndpointRecord | null>
+  deleteEndpoint(endpointId: string, ownerId: string): Promise<boolean>
 
   listEventsForOwner(ownerId: string, filter?: { endpointId?: string; status?: EventStatus; limit?: number }): Promise<WebhookEventRecord[]>
   findEventForOwner(eventId: string, ownerId: string): Promise<WebhookEventRecord | null>
@@ -179,6 +180,7 @@ export interface DriftHealStore extends WebhookStore {
   findApprovedRule(endpointId: string, schemaFingerprint: string): Promise<HealingRuleRecord | null>
   findPendingRuleByFingerprint(endpointId: string, schemaFingerprint: string): Promise<HealingRuleRecord | null>
   findHealingRuleForOwner(ruleId: string, ownerId: string): Promise<HealingRuleRecord | null>
+  findHealingRuleById(ruleId: string): Promise<HealingRuleRecord | null>
   setHealingRuleStatus(
     ruleId: string,
     ownerId: string,

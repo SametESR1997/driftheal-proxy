@@ -2,9 +2,11 @@ import { existsSync } from 'node:fs'
 import { serve } from '@hono/node-server'
 import { serveStatic } from '@hono/node-server/serve-static'
 import pg from 'pg'
+import { loadAiRuleSuggesterFromEnv } from './ai/suggest.ts'
 import { createApp } from './app.ts'
 import { generateMasterKey, parseMasterKey } from './crypto/secrets.ts'
 import { processDueEvents } from './delivery/worker.ts'
+import { createTelegramNotifier, loadTelegramConfigFromEnv } from './notify/telegram.ts'
 import { MemoryStore } from './store/memory.ts'
 import { PostgresStore } from './store/postgres.ts'
 import type { DriftHealStore } from './store/types.ts'
@@ -48,6 +50,10 @@ const scheduleWorker = (delayMs: number) => {
 }
 
 // Drain queued work on demand instead of polling 24/7 so Neon can scale to zero when idle.
+const suggestRule = loadAiRuleSuggesterFromEnv()
+const telegram = loadTelegramConfigFromEnv()
+const notifyDrift = telegram ? createTelegramNotifier(telegram) : undefined
+
 const runWorker = async () => {
   if (workerRunning) {
     workerPendingKick = true
@@ -56,7 +62,13 @@ const runWorker = async () => {
   workerRunning = true
   let hasMoreWork = false
   try {
-    const result = await processDueEvents({ store, masterKey, urlPolicy: { allowHttpForDev } })
+    const result = await processDueEvents({
+      store,
+      masterKey,
+      urlPolicy: { allowHttpForDev },
+      suggestRule,
+      notifyDrift,
+    })
     hasMoreWork = result.processed > 0 || result.retrying > 0
   } catch {
     hasMoreWork = true
@@ -78,6 +90,9 @@ const app = createApp({
   secureCookies: isProd,
   trustProxy: process.env.TRUST_PROXY === '1',
   urlPolicy: { allowHttpForDev },
+  suggestRule,
+  notifyDrift,
+  telegram,
   onEventAccepted: () => {
     void runWorker()
   },

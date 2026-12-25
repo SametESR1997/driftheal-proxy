@@ -35,12 +35,23 @@ export interface WebhookEvent {
   maskedTransformedBody: unknown
 }
 
+export interface DeliveryAttempt {
+  id: string
+  eventId: string
+  attemptNumber: number
+  statusCode: number | null
+  errorCode: string | null
+  durationMs: number
+  attemptedAtIso: string
+}
+
 export interface HealingRule {
   id: string
   endpointId: string
   schemaFingerprint: string
   jsonataExpression: string
   explanation: string
+  sampleDiffMasked: Array<{ path: string; kind: string; expected?: string; actual?: string }> | null
   status: 'proposed' | 'approved' | 'rejected' | 'superseded'
   version: number
   usageCount: number
@@ -93,11 +104,20 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify({ active }),
     }),
+  updateEndpointTarget: (endpointId: string, targetUrl: string) =>
+    request<{ endpoint: Endpoint }>(`/api/endpoints/${endpointId}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ targetUrl }),
+    }),
+  deleteEndpoint: (endpointId: string) =>
+    request<{ status: string }>(`/api/endpoints/${endpointId}`, { method: 'DELETE' }),
 
   listEvents: (status?: string) => {
     const query = status ? `?status=${encodeURIComponent(status)}` : ''
     return request<{ events: WebhookEvent[] }>(`/api/events${query}`)
   },
+  listEventAttempts: (eventId: string) =>
+    request<{ attempts: DeliveryAttempt[] }>(`/api/events/${eventId}/attempts`),
   replayEvent: (eventId: string) =>
     request<{ ok: true; outcome: string }>(`/api/events/${eventId}/replay`, { method: 'POST' }),
 

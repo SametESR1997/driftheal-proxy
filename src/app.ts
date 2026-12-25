@@ -5,6 +5,7 @@ import { HTTPException } from 'hono/http-exception'
 import { requestId } from 'hono/request-id'
 import { secureHeaders } from 'hono/secure-headers'
 import { timeout } from 'hono/timeout'
+import type { RuleSuggester } from './ai/suggest.ts'
 import {
   decryptSecret,
   encryptSecret,
@@ -13,6 +14,13 @@ import {
   sha256Hex,
   verifyPassword,
 } from './crypto/secrets.ts'
+import {
+  answerTelegramCallback,
+  parseTelegramCallback,
+  verifyTelegramSecret,
+  type DriftNotifier,
+  type TelegramConfig,
+} from './notify/telegram.ts'
 import { validateTargetUrlSyntax, type TargetUrlPolicy } from './delivery/ssrf.ts'
 import { processDueEvents, replayEvent, type DeliverFn } from './delivery/worker.ts'
 import { inferGoldenSchema, isValidJsonSchema, type JsonSchema } from './schema/drift.ts'
@@ -44,6 +52,9 @@ export interface AppConfig {
   secureCookies?: boolean
   urlPolicy?: TargetUrlPolicy
   deliver?: DeliverFn
+  suggestRule?: RuleSuggester
+  notifyDrift?: DriftNotifier
+  telegram?: TelegramConfig
   nowMs?: () => number
   processImmediately?: boolean
   onEventAccepted?: () => void
@@ -256,6 +267,8 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
             masterKey,
             deliver: config.deliver,
             urlPolicy: config.urlPolicy,
+            suggestRule: config.suggestRule,
+            notifyDrift: config.notifyDrift,
             nowMs,
           })
         } else {
@@ -266,6 +279,49 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
       return c.json(result.body, result.status)
     },
   )
+
+  // Telegram inline-button callback endpoint (fail-closed secret token + chat ID check).
+  app.post('/webhooks/telegram', async (c) => {
+    if (!config.telegram) {
+      return c.json({ status: 'error', reason: 'telegram_not_configured' }, 500)
+    }
+    const auth = verifyTelegramSecret(c.req.raw.headers, config.telegram.webhookSecret)
+    if (auth === 'not_configured') {
+      return c.json({ status: 'error', reason: 'telegram_not_configured' }, 500)
+    }
+    if (auth === 'invalid') {
+      return c.json({ status: 'error', reason: 'invalid_credentials' }, 401)
+    }
+    const body = await readJsonBody(c)
+    const parsed = parseTelegramCallback(body, config.telegram.chatId)
+    if (!parsed) {
+      return c.json({ status: 'ignored' }, 200)
+    }
+    const rule = await store.findHealingRuleById(parsed.ruleId)
+    if (!rule) {
+      await answerTelegramCallback(config.telegram, parsed.callbackQueryId, 'Rule not found')
+      return c.json({ status: 'not_found' }, 200)
+    }
+    if (rule.status !== 'proposed') {
+      await answerTelegramCallback(
+        config.telegram,
+        parsed.callbackQueryId,
+        `Rule already ${rule.status}`,
+      )
+      return c.json({ status: 'already_decided', ruleStatus: rule.status }, 200)
+    }
+    const nextStatus = parsed.action === 'approve' ? 'approved' : 'rejected'
+    const approvedBy = nextStatus === 'approved' ? rule.ownerId : null
+    await store.setHealingRuleStatus(rule.id, rule.ownerId, nextStatus, approvedBy)
+    await store.recordAudit({
+      userRef: sha256Hex(rule.ownerId),
+      action: nextStatus === 'approved' ? 'rule.approved_telegram' : 'rule.rejected_telegram',
+      resourceType: 'healing_rule',
+      resourceId: rule.id,
+    })
+    await answerTelegramCallback(config.telegram, parsed.callbackQueryId, `Rule ${nextStatus}`)
+    return c.json({ status: nextStatus, ruleId: rule.id }, 200)
+  })
 
   const api = new Hono<AppEnv>()
   api.use('*', async (c, next) => {
@@ -501,6 +557,19 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
     return c.json({ endpoint: sanitizeEndpoint(updated) })
   })
 
+  api.delete('/endpoints/:id', async (c) => {
+    const endpointId = c.req.param('id')
+    const deleted = await store.deleteEndpoint(endpointId, c.var.userId)
+    if (!deleted) return c.json({ error: 'not_found' }, 404)
+    await store.recordAudit({
+      userRef: sha256Hex(c.var.userId),
+      action: 'endpoint.deleted',
+      resourceType: 'endpoint',
+      resourceId: endpointId,
+    })
+    return c.json({ status: 'deleted' })
+  })
+
   api.post('/endpoints/:id/schema/infer', async (c) => {
     const endpoint = await store.findEndpointForOwner(c.req.param('id'), c.var.userId)
     if (!endpoint) return c.json({ error: 'not_found' }, 404)
@@ -535,6 +604,8 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
       masterKey,
       deliver: config.deliver,
       urlPolicy: config.urlPolicy,
+      suggestRule: config.suggestRule,
+      notifyDrift: config.notifyDrift,
       nowMs,
     })
     if (!res.ok) {

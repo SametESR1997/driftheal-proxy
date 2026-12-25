@@ -1,7 +1,32 @@
 import { useActionState, useEffect, useId, useState } from 'react'
-import { api, type Endpoint, type HealingRule, type User, type WebhookEvent } from './api.ts'
+import {
+  api,
+  type DeliveryAttempt,
+  type Endpoint,
+  type HealingRule,
+  type User,
+  type WebhookEvent,
+} from './api.ts'
 
 type Tab = 'endpoints' | 'events' | 'rules' | 'privacy'
+
+type DriftItem = { path: string; kind: string; expected?: string; actual?: string }
+
+function DriftDiffList({ items }: { items: DriftItem[] | null | undefined }) {
+  if (!items || items.length === 0) return null
+  return (
+    <div className="diff-list">
+      {items.map((item, idx) => (
+        <div className="diff-item" key={`${item.path}-${item.kind}-${idx}`}>
+          <span className="badge drift_detected">{item.kind}</span>
+          <strong>{item.path}</strong>
+          {item.expected ? <span className="muted">expected: {item.expected}</span> : null}
+          {item.actual ? <span className="muted">actual: {item.actual}</span> : null}
+        </div>
+      ))}
+    </div>
+  )
+}
 
 function AuthView({ onAuthenticated }: { onAuthenticated: (user: User) => void }) {
   const [isRegister, setIsRegister] = useState(false)
@@ -30,7 +55,10 @@ function AuthView({ onAuthenticated }: { onAuthenticated: (user: User) => void }
   return (
     <main className="app-shell">
       <div className="card">
-        <h1>DriftHeal Proxy</h1>
+        <h1>
+          <span className="brand-dot" aria-hidden="true" />
+          DriftHeal Proxy
+        </h1>
         <p className="muted">Detect webhook schema drift, mask sensitive data, and recover safely.</p>
         {error ? <div className="notice error">{error}</div> : null}
         <form action={submitAction}>
@@ -73,6 +101,135 @@ function AuthView({ onAuthenticated }: { onAuthenticated: (user: User) => void }
   )
 }
 
+function EndpointCard({
+  ep,
+  onChanged,
+  onMessage,
+}: {
+  ep: Endpoint
+  onChanged: () => Promise<void>
+  onMessage: (msg: string, isError?: boolean) => void
+}) {
+  const editUrlId = useId()
+  const [editing, setEditing] = useState(false)
+  const [targetUrlDraft, setTargetUrlDraft] = useState(ep.targetUrl)
+  const [confirmDelete, setConfirmDelete] = useState(false)
+  const proxyUrl = `${window.location.origin}${ep.proxyPath}`
+
+  return (
+    <section className="card">
+      <div className="row" style={{ justifyContent: 'space-between' }}>
+        <h3>{ep.name}</h3>
+        <span className={`badge ${ep.active ? 'delivered' : 'dlq'}`}>
+          {ep.provider} · {ep.mode} · {ep.active ? 'active' : 'paused'}
+        </span>
+      </div>
+      <div className="code-block">{proxyUrl}</div>
+      <div className="row">
+        <button
+          type="button"
+          className="secondary"
+          onClick={() => {
+            void navigator.clipboard
+              ?.writeText(proxyUrl)
+              .then(() => onMessage('Proxy URL copied to clipboard.'))
+              .catch(() => onMessage('Copy failed; you can select the URL manually.', true))
+          }}
+        >
+          Copy URL
+        </button>
+        <button
+          type="button"
+          className="secondary"
+          onClick={() => {
+            setTargetUrlDraft(ep.targetUrl)
+            setEditing((prev) => !prev)
+          }}
+        >
+          {editing ? 'Cancel' : 'Edit URL'}
+        </button>
+        <button
+          type="button"
+          className={ep.active ? 'secondary' : 'secondary'}
+          onClick={async () => {
+            try {
+              await api.setEndpointActive(ep.id, !ep.active)
+              await onChanged()
+              onMessage(ep.active ? 'Endpoint paused.' : 'Endpoint activated.')
+            } catch (err) {
+              onMessage(err instanceof Error ? err.message : 'Failed to update status', true)
+            }
+          }}
+        >
+          {ep.active ? 'Pause' : 'Activate'}
+        </button>
+        {!confirmDelete ? (
+          <button type="button" className="danger" onClick={() => setConfirmDelete(true)}>
+            Delete
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="danger"
+            onClick={async () => {
+              try {
+                await api.deleteEndpoint(ep.id)
+                await onChanged()
+                onMessage('Endpoint deleted.')
+              } catch (err) {
+                onMessage(err instanceof Error ? err.message : 'Failed to delete endpoint', true)
+              }
+            }}
+          >
+            Confirm delete
+          </button>
+        )}
+      </div>
+
+      {editing ? (
+        <div className="field" style={{ marginTop: 10 }}>
+          <label htmlFor={editUrlId}>New Target URL (HTTPS)</label>
+          <input
+            id={editUrlId}
+            type="url"
+            value={targetUrlDraft}
+            onChange={(e) => setTargetUrlDraft(e.target.value)}
+          />
+          <button
+            type="button"
+            onClick={async () => {
+              try {
+                await api.updateEndpointTarget(ep.id, targetUrlDraft)
+                setEditing(false)
+                await onChanged()
+                onMessage('Target URL updated.')
+              } catch (err) {
+                onMessage(err instanceof Error ? err.message : 'Failed to update URL', true)
+              }
+            }}
+          >
+            Save URL
+          </button>
+        </div>
+      ) : null}
+
+      <p className="muted">
+        Target: {ep.targetUrl} · Auth: {ep.authConfigured ? ep.authType : 'none'} · Retention:{' '}
+        {ep.retentionDays}d
+      </p>
+
+      {ep.goldenSchema ? (
+        <details>
+          <summary>View Golden Schema</summary>
+          <pre className="code-block">{JSON.stringify(ep.goldenSchema, null, 2)}</pre>
+        </details>
+      ) : (
+        <p className="muted">Golden Schema: not set yet</p>
+      )}
+    </section>
+  )
+}
+
 function EndpointsTab({
   endpoints,
   onChanged,
@@ -86,7 +243,7 @@ function EndpointsTab({
   const providerId = useId()
   const targetId = useId()
   const secretId = useId()
-  const [sampleText, setSampleText] = useState('{"id":"ord_1","total":42}')
+  const [sampleText, setSampleText] = useState('{"id":"ord_1","totalAmount":42}')
   const [selectedEndpointId, setSelectedEndpointId] = useState<string>('')
   const [suggestedSchema, setSuggestedSchema] = useState<Record<string, unknown> | null>(null)
 
@@ -166,7 +323,13 @@ function EndpointsTab({
           </div>
           <div className="field">
             <label htmlFor={targetId}>Target URL (HTTPS)</label>
-            <input id={targetId} name="targetUrl" type="url" placeholder="https://api.example.com/hook" required />
+            <input
+              id={targetId}
+              name="targetUrl"
+              type="url"
+              placeholder="https://api.example.com/hook"
+              required
+            />
           </div>
           <div className="field">
             <label htmlFor={secretId}>Verification secret (never shown again after saving)</label>
@@ -178,52 +341,9 @@ function EndpointsTab({
         </form>
       </section>
 
-      {endpoints.map((ep) => {
-        const proxyUrl = `${window.location.origin}${ep.proxyPath}`
-        return (
-          <section className="card" key={ep.id}>
-            <div className="row" style={{ justifyContent: 'space-between' }}>
-              <h3>{ep.name}</h3>
-              <span className={`badge ${ep.active ? 'delivered' : 'dlq'}`}>
-                {ep.provider} · {ep.mode} · {ep.active ? 'active' : 'paused'}
-              </span>
-            </div>
-            <div className="code-block">{proxyUrl}</div>
-            <div className="row">
-              <button
-                type="button"
-                className="secondary"
-                onClick={() => {
-                  void navigator.clipboard?.writeText(proxyUrl)
-                    .then(() => onMessage('Proxy URL copied to clipboard.'))
-                    .catch(() => onMessage('Copy failed; you can select the URL manually.', true))
-                }}
-              >
-                Copy URL
-              </button>
-              <button
-                type="button"
-                className={ep.active ? 'danger' : 'secondary'}
-                onClick={async () => {
-                  try {
-                    await api.setEndpointActive(ep.id, !ep.active)
-                    await onChanged()
-                    onMessage(ep.active ? 'Endpoint paused.' : 'Endpoint activated.')
-                  } catch (err) {
-                    onMessage(err instanceof Error ? err.message : 'Failed to update status', true)
-                  }
-                }}
-              >
-                {ep.active ? 'Pause' : 'Activate'}
-              </button>
-            </div>
-            <p className="muted">
-              Target: {ep.targetUrl} · Auth: {ep.authConfigured ? ep.authType : 'none'} · Golden Schema:{' '}
-              {ep.goldenSchema ? 'configured' : 'not set'}
-            </p>
-          </section>
-        )
-      })}
+      {endpoints.map((ep) => (
+        <EndpointCard key={ep.id} ep={ep} onChanged={onChanged} onMessage={onMessage} />
+      ))}
 
       {endpoints.length > 0 ? (
         <section className="card">
@@ -236,7 +356,9 @@ function EndpointsTab({
               onChange={(e) => setSelectedEndpointId(e.target.value)}
             >
               {endpoints.map((ep) => (
-                <option key={ep.id} value={ep.id}>{ep.name}</option>
+                <option key={ep.id} value={ep.id}>
+                  {ep.name}
+                </option>
               ))}
             </select>
           </div>
@@ -249,9 +371,11 @@ function EndpointsTab({
             />
           </div>
           <div className="row">
-            <button type="button" onClick={handleInfer}>Suggest schema</button>
+            <button type="button" onClick={() => void handleInfer()}>
+              Suggest schema
+            </button>
             {suggestedSchema ? (
-              <button type="button" className="secondary" onClick={handleApproveSchema}>
+              <button type="button" className="secondary" onClick={() => void handleApproveSchema()}>
                 Approve schema
               </button>
             ) : null}
@@ -262,6 +386,82 @@ function EndpointsTab({
         </section>
       ) : null}
     </>
+  )
+}
+
+function EventCard({
+  ev,
+  onReplay,
+}: {
+  ev: WebhookEvent
+  onReplay: (eventId: string) => Promise<void>
+}) {
+  const [attempts, setAttempts] = useState<DeliveryAttempt[] | null>(null)
+  const [loadingAttempts, setLoadingAttempts] = useState(false)
+
+  const toggleAttempts = async () => {
+    if (attempts !== null) {
+      setAttempts(null)
+      return
+    }
+    setLoadingAttempts(true)
+    try {
+      const res = await api.listEventAttempts(ev.id)
+      setAttempts(res.attempts)
+    } finally {
+      setLoadingAttempts(false)
+    }
+  }
+
+  return (
+    <section className="card">
+      <div className="row" style={{ justifyContent: 'space-between' }}>
+        <strong>{ev.provider}</strong>
+        <span className={`badge ${ev.status}`}>{ev.status}</span>
+      </div>
+      <p className="muted">
+        {new Date(ev.receivedAtIso).toLocaleString()} · Attempts: {ev.attemptCount}
+        {ev.lastError ? ` · Error: ${ev.lastError}` : ''}
+      </p>
+      <DriftDiffList items={ev.driftSummary} />
+      <pre className="code-block">{JSON.stringify(ev.maskedPayload, null, 2)}</pre>
+      {ev.maskedTransformedBody !== null ? (
+        <details>
+          <summary>Transformed output (masked)</summary>
+          <pre className="code-block">{JSON.stringify(ev.maskedTransformedBody, null, 2)}</pre>
+        </details>
+      ) : null}
+      <div className="row" style={{ marginTop: 8 }}>
+        {ev.status !== 'erased' ? (
+          <button type="button" className="secondary" onClick={() => void onReplay(ev.id)}>
+            Replay
+          </button>
+        ) : null}
+        <button type="button" className="secondary" onClick={() => void toggleAttempts()}>
+          {loadingAttempts ? 'Loading...' : attempts !== null ? 'Hide attempts' : 'View attempts'}
+        </button>
+      </div>
+      {attempts !== null ? (
+        attempts.length === 0 ? (
+          <p className="muted" style={{ marginTop: 8 }}>
+            No delivery attempts yet.
+          </p>
+        ) : (
+          <div className="diff-list">
+            {attempts.map((a) => (
+              <div className="diff-item" key={a.id}>
+                <span>#{a.attemptNumber}</span>
+                <span className={`badge ${a.errorCode ? 'dlq' : 'delivered'}`}>
+                  {a.statusCode ?? 'err'}
+                </span>
+                <span>{a.durationMs}ms</span>
+                {a.errorCode ? <span className="muted">{a.errorCode}</span> : null}
+              </div>
+            ))}
+          </div>
+        )
+      ) : null}
+    </section>
   )
 }
 
@@ -298,28 +498,12 @@ function EventsTab({
         </div>
       </section>
       {events.length === 0 ? (
-        <section className="card"><p className="muted">No webhook events match this filter.</p></section>
+        <section className="card">
+          <p className="muted">No webhook events match this filter.</p>
+        </section>
       ) : null}
       {events.map((ev) => (
-        <section className="card" key={ev.id}>
-          <div className="row" style={{ justifyContent: 'space-between' }}>
-            <strong>{ev.provider}</strong>
-            <span className={`badge ${ev.status}`}>{ev.status}</span>
-          </div>
-          <p className="muted">
-            {new Date(ev.receivedAtIso).toLocaleString()} · Attempts: {ev.attemptCount}
-            {ev.lastError ? ` · Error: ${ev.lastError}` : ''}
-          </p>
-          {ev.driftSummary && ev.driftSummary.length > 0 ? (
-            <pre className="code-block">{JSON.stringify(ev.driftSummary, null, 2)}</pre>
-          ) : null}
-          <pre className="code-block">{JSON.stringify(ev.maskedPayload, null, 2)}</pre>
-          {ev.status !== 'erased' ? (
-            <button type="button" className="secondary" onClick={() => void onReplay(ev.id)}>
-              Replay
-            </button>
-          ) : null}
-        </section>
+        <EventCard key={ev.id} ev={ev} onReplay={onReplay} />
       ))}
     </>
   )
@@ -334,7 +518,9 @@ function RuleCard({
   onApprove: (id: string) => Promise<void>
   onReject: (id: string) => Promise<void>
 }) {
+  const exprId = useId()
   const sampleId = useId()
+  const [expressionDraft, setExpressionDraft] = useState(rule.jsonataExpression)
   const [sampleText, setSampleText] = useState('{"id":"ord_1","total_amount":42}')
   const [testResult, setTestResult] = useState<string | null>(null)
   const [testError, setTestError] = useState(false)
@@ -342,7 +528,7 @@ function RuleCard({
   const handleTest = async () => {
     try {
       const sample = JSON.parse(sampleText)
-      const res = await api.testRule(rule.id, sample, rule.jsonataExpression)
+      const res = await api.testRule(rule.id, sample, expressionDraft)
       setTestError(false)
       setTestResult(JSON.stringify(res.maskedOutput, null, 2))
     } catch (err) {
@@ -357,8 +543,18 @@ function RuleCard({
         <strong>Version v{rule.version}</strong>
         <span className={`badge ${rule.status}`}>{rule.status}</span>
       </div>
-      <p className="muted">{rule.explanation} · Uses: {rule.usageCount}</p>
-      <pre className="code-block">{rule.jsonataExpression}</pre>
+      <p className="muted">
+        {rule.explanation} · Uses: {rule.usageCount}
+      </p>
+      <DriftDiffList items={rule.sampleDiffMasked} />
+      <div className="field">
+        <label htmlFor={exprId}>JSONata expression (editable for sandbox test only)</label>
+        <textarea
+          id={exprId}
+          value={expressionDraft}
+          onChange={(e) => setExpressionDraft(e.target.value)}
+        />
+      </div>
       <div className="field">
         <label htmlFor={sampleId}>Test with sample JSON</label>
         <textarea
@@ -373,8 +569,12 @@ function RuleCard({
         </button>
         {rule.status === 'proposed' ? (
           <>
-            <button type="button" onClick={() => void onApprove(rule.id)}>Approve</button>
-            <button type="button" className="danger" onClick={() => void onReject(rule.id)}>Reject</button>
+            <button type="button" onClick={() => void onApprove(rule.id)}>
+              Approve
+            </button>
+            <button type="button" className="danger" onClick={() => void onReject(rule.id)}>
+              Reject
+            </button>
           </>
         ) : null}
       </div>
@@ -395,7 +595,11 @@ function RulesTab({
   onReject: (id: string) => Promise<void>
 }) {
   if (rules.length === 0) {
-    return <section className="card"><p className="muted">No healing rules to review.</p></section>
+    return (
+      <section className="card">
+        <p className="muted">No healing rules to review.</p>
+      </section>
+    )
   }
   return (
     <>
@@ -419,7 +623,9 @@ function PrivacyTab({
   return (
     <section className="card">
       <h2>Privacy &amp; Data Erasure</h2>
-      <p className="muted">Account: {user.name} ({user.email})</p>
+      <p className="muted">
+        Account: {user.name} ({user.email})
+      </p>
       <p className="muted">
         Payloads shown in the dashboard are masked; stored raw bodies are cleared when their
         retention window expires or when your account is erased.
@@ -486,7 +692,11 @@ export function App() {
   const showMessage = (text: string, isError = false) => setNotice({ text, isError })
 
   if (loading) {
-    return <main className="app-shell"><p className="muted">Loading...</p></main>
+    return (
+      <main className="app-shell">
+        <p className="muted">Loading...</p>
+      </main>
+    )
   }
 
   if (!user) {
@@ -500,11 +710,18 @@ export function App() {
     )
   }
 
+  const deliveredCount = events.filter((e) => e.status === 'delivered').length
+  const driftCount = events.filter((e) => e.status === 'drift_detected').length
+  const pendingRulesCount = rules.filter((r) => r.status === 'proposed').length
+
   return (
     <>
       <main className="app-shell">
         <header className="topbar">
-          <h1>DriftHeal</h1>
+          <h1>
+            <span className="brand-dot" aria-hidden="true" />
+            DriftHeal
+          </h1>
           <button
             type="button"
             className="secondary"
@@ -520,6 +737,25 @@ export function App() {
             Sign out
           </button>
         </header>
+
+        <section className="stats-grid" aria-label="Overview metrics">
+          <div className="stat-card">
+            <div className="stat-value">{endpoints.length}</div>
+            <div className="stat-label">Endpoints</div>
+          </div>
+          <div className="stat-card">
+            <div className="stat-value ok">{deliveredCount}</div>
+            <div className="stat-label">Delivered</div>
+          </div>
+          <div className="stat-card">
+            <div className="stat-value warn">{driftCount}</div>
+            <div className="stat-label">Drift</div>
+          </div>
+          <div className="stat-card">
+            <div className="stat-value warn">{pendingRulesCount}</div>
+            <div className="stat-label">Pending</div>
+          </div>
+        </section>
 
         {notice ? (
           <div className={`notice ${notice.isError ? 'error' : ''}`}>{notice.text}</div>

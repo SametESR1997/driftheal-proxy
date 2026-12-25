@@ -282,6 +282,28 @@ export class PostgresStore implements DriftHealStore {
     return rows[0] ? mapEndpoint(rows[0]) : null
   }
 
+  async deleteEndpoint(endpointId: string, ownerId: string): Promise<boolean> {
+    if (!isUuid(endpointId) || !isUuid(ownerId)) return false
+    return this.withTransaction(async (client) => {
+      const check = await client.query(
+        `SELECT id FROM endpoints WHERE id = $1 AND owner_id = $2 FOR UPDATE`,
+        [endpointId, ownerId],
+      )
+      if (!check.rows[0]) return false
+      await client.query(
+        `DELETE FROM delivery_attempts WHERE event_id IN (SELECT id FROM webhook_events WHERE endpoint_id = $1)`,
+        [endpointId],
+      )
+      await client.query(`DELETE FROM webhook_events WHERE endpoint_id = $1`, [endpointId])
+      await client.query(`DELETE FROM healing_rules WHERE endpoint_id = $1`, [endpointId])
+      const res = await client.query(
+        `DELETE FROM endpoints WHERE id = $1 AND owner_id = $2`,
+        [endpointId, ownerId],
+      )
+      return Boolean(res.rowCount)
+    })
+  }
+
   async saveEvent(event: NewWebhookEvent): Promise<{ outcome: 'stored' | 'duplicate'; eventId: string }> {
     const id = randomUUID()
     const inserted = await this.pool.query(
@@ -537,6 +559,15 @@ export class PostgresStore implements DriftHealStore {
     const { rows } = await this.pool.query(
       `SELECT * FROM healing_rules WHERE id = $1 AND owner_id = $2 LIMIT 1`,
       [ruleId, ownerId],
+    )
+    return rows[0] ? mapRule(rows[0]) : null
+  }
+
+  async findHealingRuleById(ruleId: string): Promise<HealingRuleRecord | null> {
+    if (!isUuid(ruleId)) return null
+    const { rows } = await this.pool.query(
+      `SELECT * FROM healing_rules WHERE id = $1 LIMIT 1`,
+      [ruleId],
     )
     return rows[0] ? mapRule(rows[0]) : null
   }

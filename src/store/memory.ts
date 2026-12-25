@@ -123,6 +123,29 @@ export class MemoryStore implements DriftHealStore {
     return updated
   }
 
+  async deleteEndpoint(endpointId: string, ownerId: string): Promise<boolean> {
+    const existing = this.endpoints.get(endpointId)
+    if (!existing || existing.ownerId !== ownerId) return false
+    for (const [id, ev] of this.events.entries()) {
+      if (ev.endpointId === endpointId) {
+        this.events.delete(id)
+        this.attempts.delete(id)
+      }
+    }
+    for (const [key] of this.idempotencyIndex.entries()) {
+      if (key.startsWith(`${endpointId}:`)) {
+        this.idempotencyIndex.delete(key)
+      }
+    }
+    for (const [id, rule] of this.rules.entries()) {
+      if (rule.endpointId === endpointId) {
+        this.rules.delete(id)
+      }
+    }
+    this.endpoints.delete(endpointId)
+    return true
+  }
+
   async saveEvent(event: NewWebhookEvent): Promise<{ outcome: 'stored' | 'duplicate'; eventId: string }> {
     if (event.idempotencyKey) {
       const key = `${event.endpointId}:${event.idempotencyKey}`
@@ -276,6 +299,10 @@ export class MemoryStore implements DriftHealStore {
   async findHealingRuleForOwner(ruleId: string, ownerId: string): Promise<HealingRuleRecord | null> {
     const rule = this.rules.get(ruleId)
     return rule && rule.ownerId === ownerId ? rule : null
+  }
+
+  async findHealingRuleById(ruleId: string): Promise<HealingRuleRecord | null> {
+    return this.rules.get(ruleId) ?? null
   }
 
   async setHealingRuleStatus(

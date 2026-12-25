@@ -1,5 +1,5 @@
-const SHELL_CACHE = 'driftheal-shell-v2'
-const SHELL_ASSETS = ['/', '/manifest.webmanifest', '/icon.svg']
+const SHELL_CACHE = 'driftheal-shell-v3'
+const SHELL_ASSETS = ['/', '/manifest.webmanifest', '/icon.svg', '/icon-192.png', '/icon-512.png']
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -18,7 +18,12 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url)
   // Never cache API, auth, or webhook payloads in the browser cache.
-  if (event.request.method !== 'GET' || url.pathname.startsWith('/api/') || url.pathname.startsWith('/w/')) {
+  if (
+    event.request.method !== 'GET' ||
+    url.pathname.startsWith('/api/') ||
+    url.pathname.startsWith('/w/') ||
+    url.pathname.startsWith('/webhooks/')
+  ) {
     return
   }
   event.respondWith(
