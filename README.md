@@ -133,4 +133,4 @@ web/                     Mobile-first & desktop-responsive React 19 PWA
 
 ## License
 
-All rights reserved. Choose and add a `LICENSE` file before opening this repository publicly.
+Licensed under the [Apache License 2.0](LICENSE).
