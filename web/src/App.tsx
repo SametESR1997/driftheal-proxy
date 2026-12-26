@@ -9,6 +9,7 @@ import {
   type WebhookEvent,
 } from './api.ts'
 import { TurnstileWidget } from './components/TurnstileWidget.tsx'
+import { validateMaskPathsInput } from './maskPaths.ts'
 
 const GITHUB_REPO_URL = 'https://github.com/SametESR1997/driftheal-proxy'
 
@@ -41,6 +42,67 @@ function DriftDiffList({ items }: { items: DriftItem[] | null | undefined }) {
 }
 
 type AuthMode = 'login' | 'register' | 'forgot' | 'reset'
+
+function MaskPathsEditor({
+  value,
+  onChange,
+}: {
+  value: string[]
+  onChange: (next: string[]) => void
+}) {
+  const idPrefix = useId()
+  const error = validateMaskPathsInput(value)
+
+  return (
+    <div className="field mask-path-editor">
+      <label>Custom mask paths</label>
+      <p className="muted">JSON Pointer paths, for example /customer/nationalId or /users/*/code.</p>
+      {value.map((path, index) => {
+        const inputId = `${idPrefix}-mask-path-${index}`
+        return (
+          <div className="mask-path-row" key={inputId}>
+            <input
+              id={inputId}
+              type="text"
+              value={path}
+              placeholder="/customer/nationalId"
+              aria-label={`Mask path ${index + 1}`}
+              aria-invalid={error === 'invalid_mask_path'}
+              onChange={(event) => {
+                const next = [...value]
+                next[index] = event.target.value
+                onChange(next)
+              }}
+            />
+            <button
+              type="button"
+              className="secondary"
+              aria-label={`Remove mask path ${index + 1}`}
+              onClick={() => onChange(value.filter((_, itemIndex) => itemIndex !== index))}
+            >
+              Remove
+            </button>
+          </div>
+        )
+      })}
+      {error ? (
+        <p className="input-error" role="alert">
+          {error === 'too_many_mask_paths'
+            ? 'Use no more than 50 mask paths.'
+            : 'Each path must be a valid JSON Pointer, up to 200 characters.'}
+        </p>
+      ) : null}
+      <button
+        type="button"
+        className="secondary"
+        disabled={value.length >= 50}
+        onClick={() => onChange([...value, ''])}
+      >
+        Add mask path
+      </button>
+    </div>
+  )
+}
 
 function AuthView({ onAuthenticated }: { onAuthenticated: (user: User) => void }) {
   const [mode, setMode] = useState<AuthMode>('login')
@@ -295,6 +357,7 @@ function EndpointCard({
   const editUrlId = useId()
   const [editing, setEditing] = useState(false)
   const [targetUrlDraft, setTargetUrlDraft] = useState(ep.targetUrl)
+  const [maskPathsDraft, setMaskPathsDraft] = useState(ep.maskPaths ?? [])
   const [confirmDelete, setConfirmDelete] = useState(false)
   const proxyUrl = `${window.location.origin}${ep.proxyPath}`
 
@@ -325,10 +388,11 @@ function EndpointCard({
           className="secondary"
           onClick={() => {
             setTargetUrlDraft(ep.targetUrl)
+            setMaskPathsDraft(ep.maskPaths ?? [])
             setEditing((prev) => !prev)
           }}
         >
-          {editing ? 'Cancel' : 'Edit URL'}
+          {editing ? 'Cancel' : 'Edit settings'}
         </button>
         <button
           type="button"
@@ -389,28 +453,41 @@ function EndpointCard({
       </div>
 
       {editing ? (
-        <div className="field" style={{ marginTop: 10 }}>
-          <label htmlFor={editUrlId}>New Target URL (HTTPS)</label>
-          <input
-            id={editUrlId}
-            type="url"
-            value={targetUrlDraft}
-            onChange={(e) => setTargetUrlDraft(e.target.value)}
-          />
+        <div className="endpoint-settings-editor">
+          <div className="field">
+            <label htmlFor={editUrlId}>Target URL (HTTPS)</label>
+            <input
+              id={editUrlId}
+              type="url"
+              value={targetUrlDraft}
+              onChange={(e) => setTargetUrlDraft(e.target.value)}
+            />
+          </div>
+          <MaskPathsEditor value={maskPathsDraft} onChange={setMaskPathsDraft} />
           <button
             type="button"
             onClick={async () => {
+              const validationError = validateMaskPathsInput(maskPathsDraft)
+              if (validationError) {
+                onMessage(
+                  validationError === 'too_many_mask_paths'
+                    ? 'Use no more than 50 mask paths.'
+                    : 'Each path must be a valid JSON Pointer, up to 200 characters.',
+                  true,
+                )
+                return
+              }
               try {
-                await api.updateEndpointTarget(ep.id, targetUrlDraft)
+                await api.updateEndpointSettings(ep.id, targetUrlDraft, maskPathsDraft)
                 setEditing(false)
                 await onChanged()
-                onMessage('Target URL updated.')
+                onMessage('Endpoint settings updated.')
               } catch (err) {
-                onMessage(err instanceof Error ? err.message : 'Failed to update URL', true)
+                onMessage(err instanceof Error ? err.message : 'Failed to update endpoint settings', true)
               }
             }}
           >
-            Save URL
+            Save settings
           </button>
         </div>
       ) : null}
@@ -418,6 +495,9 @@ function EndpointCard({
       <p className="muted">
         Target: {ep.targetUrl} · Auth: {ep.authConfigured ? ep.authType : 'none'} · Retention:{' '}
         {ep.retentionDays}d
+      </p>
+      <p className="muted">
+        Custom mask paths: {ep.maskPaths?.length ? ep.maskPaths.join(', ') : 'none'}
       </p>
 
       {ep.goldenSchema ? (
@@ -446,6 +526,7 @@ function EndpointsTab({
   const modeId = useId()
   const targetId = useId()
   const secretId = useId()
+  const [newMaskPaths, setNewMaskPaths] = useState<string[]>([])
   const [sampleText, setSampleText] = useState('{"id":"ord_1","totalAmount":42}')
   const [selectedEndpointId, setSelectedEndpointId] = useState<string>('')
   const [suggestedSchema, setSuggestedSchema] = useState<Record<string, unknown> | null>(null)
@@ -457,6 +538,16 @@ function EndpointsTab({
         ? 'auto_heal'
         : 'safe') as Endpoint['mode']
       const secret = String(formData.get('secret') ?? '')
+      const maskPathsError = validateMaskPathsInput(newMaskPaths)
+      if (maskPathsError) {
+        onMessage(
+          maskPathsError === 'too_many_mask_paths'
+            ? 'Use no more than 50 mask paths.'
+            : 'Each path must be a valid JSON Pointer, up to 200 characters.',
+          true,
+        )
+        return null
+      }
       const auth =
         provider === 'shopify'
           ? { type: 'shopify_hmac', secret }
@@ -470,6 +561,7 @@ function EndpointsTab({
           targetUrl: String(formData.get('targetUrl') ?? ''),
           mode,
           auth,
+          maskPaths: newMaskPaths,
         })
         await onChanged()
         onMessage(
@@ -551,6 +643,7 @@ function EndpointsTab({
               <label htmlFor={secretId}>Verification secret (never shown again after saving)</label>
               <input id={secretId} name="secret" type="password" required />
             </div>
+            <MaskPathsEditor value={newMaskPaths} onChange={setNewMaskPaths} />
             <button type="submit" disabled={creating}>
               {creating ? 'Saving...' : 'Create endpoint'}
             </button>

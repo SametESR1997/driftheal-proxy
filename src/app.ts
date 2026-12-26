@@ -968,6 +968,10 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
       payload: body.sample,
       goldenSchema: endpoint.goldenSchema,
     })
+    if (!result.ok && result.reason === 'pool_saturated') {
+      c.header('Retry-After', '1')
+      return c.json({ error: 'transform_busy' }, 503)
+    }
     return result.ok
       ? c.json({
           ok: true,

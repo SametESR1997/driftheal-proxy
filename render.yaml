@@ -36,6 +36,8 @@ services:
         value: "0"
       - key: WORKER_LEASE_MS
         value: "60000"
+      - key: JSONATA_WORKER_POOL_SIZE
+        value: "2"
       - key: TRUSTED_PROXY_HOPS
         value: "1"
       - key: LOG_LEVEL

@@ -4,6 +4,19 @@ All notable changes to DriftHeal Proxy are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-27
+
+### Added
+
+- Dashboard controls to configure endpoint-level JSON Pointer `maskPaths` with `*` wildcards during endpoint creation and settings updates, using the same validation rules as the API.
+- A persistent JSONata `worker_threads` pool configurable with `JSONATA_WORKER_POOL_SIZE` (`1`–`4`, default `2`), with a 32-job bounded queue, per-worker memory limits, job timeouts, worker replacement after failures, and graceful shutdown.
+- Tests for mask path input validation, worker pool ordering, queue saturation, shutdown, and pool-size configuration.
+
+### Changed
+
+- Moved `stripe` to development dependencies because it is only used in tests, and removed unused `@neon/config` and `@neon/env` runtime dependencies.
+- Updated deployment and load-testing documentation for the JSONata pool and endpoint mask controls.
+
 ## [0.2.1] - 2026-12-27
 
 ### Added

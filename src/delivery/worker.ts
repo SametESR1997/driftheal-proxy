@@ -156,6 +156,9 @@ export async function processSingleEvent(
               payload: parsedPayload,
               goldenSchema: endpoint.goldenSchema,
             })
+            if (!sandboxCheck.ok && sandboxCheck.reason === 'pool_saturated') {
+              throw new Error('jsonata_pool_saturated')
+            }
             if (sandboxCheck.ok) {
               const autoRule = await store.createHealingRule({
                 endpointId: endpoint.id,
@@ -312,6 +315,9 @@ export async function processSingleEvent(
           payload: parsedPayload,
           goldenSchema: endpoint.goldenSchema,
         })
+        if (!transform.ok && transform.reason === 'pool_saturated') {
+          throw new Error('jsonata_pool_saturated')
+        }
         if (!transform.ok) {
           metrics.incCounter('driftheal_transform_errors_total', {
             provider: event.provider,
@@ -537,23 +543,28 @@ export async function processDueEvents(
         if (outcome === 'retrying') retrying += 1
       } catch (err) {
         // Isolate poison events so one unexpected error never stalls other events or tenants.
-        const errCode = sanitizeErrorCode(err)
-        logger.error({
+        const transformBusy = err instanceof Error && err.message === 'jsonata_pool_saturated'
+        const errCode = transformBusy ? 'transform_busy' : sanitizeErrorCode(err)
+        const logEntry = {
           component: 'worker',
           operation: 'process_event',
           eventId: event.id,
-          outcome: 'error',
+          outcome: transformBusy ? 'retrying' : 'error',
           errorCode: errCode,
           meta: { provider: event.provider },
-        })
-        metrics.incCounter('driftheal_deliveries_failed_total', {
-          provider: event.provider,
-          error_code: 'worker_exception',
-        })
+        }
+        if (transformBusy) logger.warn(logEntry)
+        else logger.error(logEntry)
+        if (!transformBusy) {
+          metrics.incCounter('driftheal_deliveries_failed_total', {
+            provider: event.provider,
+            error_code: 'worker_exception',
+          })
+        }
         const errNowMs = getNowMs()
-        const attemptNumber = event.attemptCount + 1
+        const attemptNumber = event.attemptCount + (transformBusy ? 0 : 1)
         try {
-          if (attemptNumber >= maxAttempts) {
+          if (!transformBusy && attemptNumber >= maxAttempts) {
             await options.store.updateEvent(event.id, {
               status: 'dlq',
               attemptCount: attemptNumber,
@@ -568,7 +579,7 @@ export async function processDueEvents(
             })
           } else {
             const nextAttemptAtIso = new Date(
-              errNowMs + computeBackoffMs(attemptNumber, baseDelay),
+              errNowMs + computeBackoffMs(Math.max(1, attemptNumber), baseDelay),
             ).toISOString()
             await options.store.updateEvent(event.id, {
               status: 'retrying',
@@ -576,7 +587,7 @@ export async function processDueEvents(
               nextAttemptAtIso,
               leaseExpiresAtIso: null,
               leaseOwner: null,
-              lastError: `worker_error:${errCode}`,
+              lastError: transformBusy ? errCode : `worker_error:${errCode}`,
             })
             retrying += 1
           }
