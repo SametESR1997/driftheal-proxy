@@ -14,8 +14,79 @@ export interface DeliveryResponse {
   durationMs: number
 }
 
-const MAX_RESPONSE_BYTES = 16 * 1024
+export const MAX_RESPONSE_BYTES = 16 * 1024
 const DEFAULT_TIMEOUT_MS = 5000
+
+export type FinishDeliveryFn = (
+  statusCode: number | null,
+  errorCode: string | null,
+  completedCleanly?: boolean,
+) => void
+
+export function consumeDeliveryResponse(
+  res: http.IncomingMessage,
+  req: http.ClientRequest,
+  maxResponseBytes: number,
+  finish: FinishDeliveryFn,
+): void {
+  const statusCode = res.statusCode ?? 500
+  let received = 0
+  let ended = false
+  let aborted = false
+  let failed = false
+
+  res.on('data', (chunk: Buffer) => {
+    if (failed) return
+    received += chunk.byteLength
+    if (received > maxResponseBytes) {
+      failed = true
+      finish(statusCode, 'response_too_large', false)
+      res.destroy()
+      req.destroy()
+    }
+  })
+
+  res.on('aborted', () => {
+    aborted = true
+    if (!failed) {
+      failed = true
+      finish(statusCode, 'response_aborted', false)
+    }
+  })
+
+  res.on('error', () => {
+    if (!failed) {
+      failed = true
+      finish(statusCode, 'response_error', false)
+    }
+  })
+
+  res.on('end', () => {
+    ended = true
+    if (failed) return
+    if (aborted || res.complete === false) {
+      failed = true
+      finish(statusCode, aborted ? 'response_aborted' : 'response_incomplete', false)
+      return
+    }
+    if (statusCode >= 300 && statusCode < 400) {
+      finish(statusCode, 'redirect_blocked', false)
+      return
+    }
+    if (statusCode >= 200 && statusCode < 300) {
+      finish(statusCode, null, true)
+      return
+    }
+    finish(statusCode, `http_${statusCode}`, false)
+  })
+
+  res.on('close', () => {
+    if (!ended && !failed) {
+      failed = true
+      finish(statusCode, 'response_closed_early', false)
+    }
+  })
+}
 
 function expandIpv6(address: string): number[] | null {
   let normalized = address.toLowerCase()
@@ -196,10 +267,15 @@ export async function deliverWebhookSafely(input: {
 
   return new Promise<DeliveryResponse>((resolve) => {
     let settled = false
-    const finish = (statusCode: number | null, errorCode: string | null) => {
+    const finish: FinishDeliveryFn = (statusCode, errorCode, completedCleanly = false) => {
       if (settled) return
       settled = true
-      const ok = statusCode !== null && statusCode >= 200 && statusCode < 300
+      const ok =
+        completedCleanly &&
+        errorCode === null &&
+        statusCode !== null &&
+        statusCode >= 200 &&
+        statusCode < 300
       resolve({ ok, statusCode, errorCode, durationMs: Date.now() - start })
     }
 
@@ -222,30 +298,16 @@ export async function deliverWebhookSafely(input: {
         },
       },
       (res) => {
-        const statusCode = res.statusCode ?? 500
-        let received = 0
-        res.on('data', (chunk: Buffer) => {
-          received += chunk.byteLength
-          if (received > MAX_RESPONSE_BYTES) {
-            res.destroy()
-          }
-        })
-        res.on('end', () => {
-          if (statusCode >= 300 && statusCode < 400) {
-            finish(statusCode, 'redirect_blocked')
-            return
-          }
-          finish(statusCode, statusCode >= 200 && statusCode < 300 ? null : `http_${statusCode}`)
-        })
-        res.on('error', () => finish(statusCode, 'response_error'))
+        consumeDeliveryResponse(res, req, MAX_RESPONSE_BYTES, finish)
       },
     )
 
     req.on('timeout', () => {
+      finish(null, 'timeout', false)
       req.destroy()
-      finish(null, 'timeout')
     })
-    req.on('error', () => finish(null, 'network_error'))
+    req.on('error', () => finish(null, 'network_error', false))
+    req.on('abort', () => finish(null, 'request_aborted', false))
     req.write(input.body)
     req.end()
   })

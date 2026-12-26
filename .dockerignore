@@ -5,4 +5,12 @@ dist
 !.env.example
 .neon
 .git
+.github
 *.log
+*.md
+docs
+scripts
+render.yaml
+eslint.config.*
+src/**/*.test.ts
+**/*.test.ts

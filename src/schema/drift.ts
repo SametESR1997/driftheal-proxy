@@ -268,3 +268,141 @@ export function suggestSimpleRenameRule(
 function safeFieldRef(key: string): string {
   return /^[A-Za-z_][A-Za-z0-9_]*$/.test(key) ? key : `\`${key.replace(/`/g, '')}\``
 }
+
+export interface AutoHealEvaluation {
+  eligible: boolean
+  expression?: string
+  explanation?: string
+  reason: string
+  checks: string[]
+}
+
+function schemaAllowsValueType(propSchema: JsonSchema | undefined, value: unknown): boolean {
+  if (!propSchema || !propSchema.type) return true
+  const allowed = Array.isArray(propSchema.type)
+    ? propSchema.type.map(String)
+    : [String(propSchema.type)]
+  const actual = jsonTypeOf(value)
+  if (allowed.includes(actual)) return true
+  if (actual === 'integer' && allowed.includes('number')) return true
+  return false
+}
+
+export function evaluateDeterministicAutoHeal(
+  schema: JsonSchema,
+  payload: unknown,
+): AutoHealEvaluation {
+  const checks: string[] = []
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return { eligible: false, reason: 'payload_not_object', checks }
+  }
+  const properties = schema.properties as Record<string, JsonSchema> | undefined
+  if (!properties || Object.keys(properties).length === 0) {
+    return { eligible: false, reason: 'schema_has_no_properties', checks }
+  }
+  const incoming = payload as Record<string, unknown>
+  const expectedKeys = Object.keys(properties)
+  const incomingKeys = Object.keys(incoming)
+  const required = (schema.required as string[] | undefined) ?? []
+  const extra = incomingKeys.filter((k) => !(k in properties))
+  const missingExpected = expectedKeys.filter((k) => !(k in incoming))
+
+  if (extra.length === 0 && missingExpected.length === 0) {
+    return { eligible: false, reason: 'not_a_field_rename', checks }
+  }
+
+  // Group normalized keys to reject ambiguous or colliding field mappings immediately.
+  const normalize = (key: string) => key.toLowerCase().replace(/[^a-z0-9]/g, '')
+  const extraByNorm = new Map<string, string[]>()
+  for (const key of extra) {
+    const norm = normalize(key)
+    const bucket = extraByNorm.get(norm) ?? []
+    bucket.push(key)
+    extraByNorm.set(norm, bucket)
+  }
+  const expectedByNorm = new Map<string, string[]>()
+  for (const key of missingExpected) {
+    const norm = normalize(key)
+    const bucket = expectedByNorm.get(norm) ?? []
+    bucket.push(key)
+    expectedByNorm.set(norm, bucket)
+  }
+
+  const mapping: Record<string, string> = {}
+  const renames: string[] = []
+  const matchedExtras = new Set<string>()
+
+  for (const expectedKey of expectedKeys) {
+    if (expectedKey in incoming) {
+      if (!schemaAllowsValueType(properties[expectedKey], incoming[expectedKey])) {
+        return {
+          eligible: false,
+          reason: `type_mismatch:${expectedKey}`,
+          checks,
+        }
+      }
+      mapping[expectedKey] = safeFieldRef(expectedKey)
+      continue
+    }
+
+    const norm = normalize(expectedKey)
+    const expectedMatches = expectedByNorm.get(norm) ?? []
+    const extraMatches = extraByNorm.get(norm) ?? []
+
+    if (expectedMatches.length > 1 || extraMatches.length > 1) {
+      return { eligible: false, reason: `ambiguous_mapping:${expectedKey}`, checks }
+    }
+    if (extraMatches.length === 0) {
+      if (required.includes(expectedKey)) {
+        return { eligible: false, reason: `missing_required_unmapped:${expectedKey}`, checks }
+      }
+      continue
+    }
+
+    const sourceKey = extraMatches[0]
+    if (matchedExtras.has(sourceKey)) {
+      return { eligible: false, reason: `mapping_collision:${sourceKey}`, checks }
+    }
+    if (!schemaAllowsValueType(properties[expectedKey], incoming[sourceKey])) {
+      return {
+        eligible: false,
+        reason: `type_mismatch:${sourceKey}->${expectedKey}`,
+        checks,
+      }
+    }
+    matchedExtras.add(sourceKey)
+    mapping[expectedKey] = safeFieldRef(sourceKey)
+    renames.push(`${sourceKey} -> ${expectedKey}`)
+  }
+
+  if (renames.length === 0) {
+    return { eligible: false, reason: 'no_safe_rename_found', checks }
+  }
+
+  // Never silently drop unmapped incoming fields during automatic healing.
+  const unmappedExtras = extra.filter((k) => !matchedExtras.has(k))
+  if (unmappedExtras.length > 0) {
+    return {
+      eligible: false,
+      reason: `unmapped_extra_fields:${unmappedExtras.join(',')}`,
+      checks,
+    }
+  }
+
+  checks.push('unambiguous_1to1_rename')
+  checks.push('no_mapping_collisions')
+  checks.push('types_compatible')
+  checks.push('no_fields_dropped')
+  checks.push('no_values_invented')
+
+  const body = Object.entries(mapping)
+    .map(([target, source]) => `${JSON.stringify(target)}: ${source}`)
+    .join(', ')
+  return {
+    eligible: true,
+    expression: `{ ${body} }`,
+    explanation: `Auto-healed deterministic field rename (${renames.join(', ')}).`,
+    reason: 'deterministic_rename_verified',
+    checks,
+  }
+}

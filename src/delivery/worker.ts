@@ -1,12 +1,15 @@
 import type { RuleSuggester } from '../ai/suggest.ts'
-import { decryptSecret } from '../crypto/secrets.ts'
+import { decryptSecret, sha256Hex } from '../crypto/secrets.ts'
+import { defaultLogger, type Logger } from '../observability/logger.ts'
+import { defaultMetrics, type MetricsRegistry } from '../observability/metrics.ts'
 import type { DriftNotifier } from '../notify/telegram.ts'
 import {
+  evaluateDeterministicAutoHeal,
   schemaFingerprint,
   suggestSimpleRenameRule,
   validateAgainstGoldenSchema,
 } from '../schema/drift.ts'
-import type { DriftHealStore, WebhookEventRecord } from '../store/types.ts'
+import type { DriftHealStore, HealDecision, WebhookEventRecord } from '../store/types.ts'
 import { runSafeJsonataTransform } from '../transform/jsonata.ts'
 import { deliverWebhookSafely, type DeliveryResponse, type TargetUrlPolicy } from './ssrf.ts'
 
@@ -24,16 +27,21 @@ export interface WorkerOptions {
   masterKey: Buffer
   maxAttempts?: number
   baseRetryDelayMs?: number
+  leaseMs?: number
+  leaseOwner?: string
   deliver?: DeliverFn
   urlPolicy?: TargetUrlPolicy
   suggestRule?: RuleSuggester
   notifyDrift?: DriftNotifier
   nowMs?: () => number
+  metrics?: MetricsRegistry
+  logger?: Logger
 }
 
 const DEFAULT_MAX_ATTEMPTS = 5
 const DEFAULT_BASE_RETRY_DELAY_MS = 1000
 const MAX_RETRY_DELAY_MS = 3_600_000
+const DEFAULT_LEASE_MS = 60_000
 
 export function computeBackoffMs(attempt: number, baseMs = DEFAULT_BASE_RETRY_DELAY_MS): number {
   return Math.min(baseMs * Math.pow(2, Math.max(attempt - 1, 0)), MAX_RETRY_DELAY_MS)
@@ -49,175 +57,384 @@ export async function processSingleEvent(
   const { store, masterKey } = options
   const maxAttempts = options.maxAttempts ?? DEFAULT_MAX_ATTEMPTS
   const baseDelay = options.baseRetryDelayMs ?? DEFAULT_BASE_RETRY_DELAY_MS
-  const nowMs = (options.nowMs ?? Date.now)()
+  const leaseMs = options.leaseMs ?? DEFAULT_LEASE_MS
+  const getNowMs = options.nowMs ?? Date.now
+  const nowMs = getNowMs()
   const nowIso = new Date(nowMs).toISOString()
   const deliver = options.deliver ?? deliverWebhookSafely
+  const metrics = options.metrics ?? defaultMetrics
+  const logger = options.logger ?? defaultLogger
+  const workerStart = Date.now()
 
-  const endpoint = await store.findEndpointById(event.endpointId)
-  if (!endpoint || !endpoint.active) {
-    await store.updateEvent(event.id, {
-      status: 'dlq',
-      nextAttemptAtIso: null,
-      lastError: 'endpoint_inactive',
-    })
-    return 'dlq'
+  const clearedLease = { leaseExpiresAtIso: null, leaseOwner: null } as const
+
+  // Renew the lease periodically while a long-running transformation or HTTP call is in flight.
+  let heartbeat: NodeJS.Timeout | null = null
+  if (event.leaseOwner) {
+    const owner = event.leaseOwner
+    const renewEveryMs = Math.max(500, Math.floor(leaseMs / 3))
+    heartbeat = setInterval(() => {
+      void store.renewEventLease(event.id, owner, new Date(getNowMs()).toISOString(), leaseMs).catch(() => {})
+    }, renewEveryMs)
+    heartbeat.unref()
   }
 
-  let parsedPayload: unknown
   try {
-    parsedPayload = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(event.rawBody))
-  } catch {
-    await store.updateEvent(event.id, {
-      status: 'dlq',
-      nextAttemptAtIso: null,
-      lastError: 'invalid_json',
-    })
-    return 'dlq'
-  }
+    const endpoint = await store.findEndpointById(event.endpointId)
+    if (!endpoint || !endpoint.active) {
+      await store.updateEvent(event.id, {
+        status: 'dlq',
+        nextAttemptAtIso: null,
+        ...clearedLease,
+        lastError: 'endpoint_inactive',
+      })
+      return 'dlq'
+    }
 
-  let outgoingBytes = event.rawBody
-  let appliedRuleId: string | null = event.ruleId
-  let transformedBody: unknown | null = event.transformedBody
-  let fingerprint = schemaFingerprint(parsedPayload)
+    let parsedPayload: unknown
+    try {
+      parsedPayload = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(event.rawBody))
+    } catch {
+      await store.updateEvent(event.id, {
+        status: 'dlq',
+        nextAttemptAtIso: null,
+        ...clearedLease,
+        lastError: 'invalid_json',
+      })
+      return 'dlq'
+    }
 
-  if (endpoint.goldenSchema) {
-    const check = validateAgainstGoldenSchema(endpoint.goldenSchema, parsedPayload)
-    fingerprint = check.fingerprint
-    if (!check.valid) {
-      const approvedRule = await store.findApprovedRule(endpoint.id, fingerprint)
-      if (!approvedRule) {
-        const pending = await store.findPendingRuleByFingerprint(endpoint.id, fingerprint)
-        if (!pending) {
-          const aiSuggestion = options.suggestRule
-            ? await options.suggestRule({
-                goldenSchema: endpoint.goldenSchema,
-                payload: parsedPayload,
-                driftErrors: check.errors,
-              })
-            : null
-          const fallback = !aiSuggestion
-            ? suggestSimpleRenameRule(endpoint.goldenSchema, parsedPayload)
-            : null
-          const suggestion =
-            aiSuggestion ??
-            (fallback
-              ? { ...fallback, source: 'deterministic' as const }
-              : null)
-          if (suggestion) {
-            const rule = await store.createHealingRule({
-              endpointId: endpoint.id,
-              ownerId: endpoint.ownerId,
-              schemaFingerprint: fingerprint,
-              jsonataExpression: suggestion.expression,
-              explanation: suggestion.explanation,
-              sampleDiffMasked: check.errors,
-              status: 'proposed',
+    let outgoingBytes = event.rawBody
+    let appliedRuleId: string | null = event.ruleId
+    let transformedBody: unknown | null = event.transformedBody
+    let healDecision: HealDecision | null = event.healDecision
+    let fingerprint = schemaFingerprint(parsedPayload)
+
+    if (endpoint.goldenSchema) {
+      const check = validateAgainstGoldenSchema(endpoint.goldenSchema, parsedPayload)
+      fingerprint = check.fingerprint
+      if (!check.valid) {
+        let approvedRule = await store.findApprovedRule(endpoint.id, fingerprint)
+        let ruleOrigin: HealDecision['origin'] = approvedRule ? 'approved_rule' : 'none'
+
+        // Never auto-apply AI rules even in auto_heal mode; only deterministic, verified renames qualify.
+        if (!approvedRule && endpoint.mode === 'auto_heal') {
+          const evalResult = evaluateDeterministicAutoHeal(endpoint.goldenSchema, parsedPayload)
+          if (evalResult.eligible && evalResult.expression && evalResult.explanation) {
+            const sandboxCheck = await runSafeJsonataTransform({
+              expression: evalResult.expression,
+              payload: parsedPayload,
+              goldenSchema: endpoint.goldenSchema,
             })
-            if (options.notifyDrift) {
-              await options.notifyDrift({
-                endpointName: endpoint.name,
-                provider: endpoint.provider,
-                rule,
-                driftErrors: check.errors,
+            if (sandboxCheck.ok) {
+              const autoRule = await store.createHealingRule({
+                endpointId: endpoint.id,
+                ownerId: endpoint.ownerId,
+                schemaFingerprint: fingerprint,
+                jsonataExpression: evalResult.expression,
+                explanation: evalResult.explanation,
+                sampleDiffMasked: check.errors,
+                status: 'approved',
+                source: 'deterministic',
               })
+              approvedRule = autoRule
+              ruleOrigin = 'deterministic'
+              healDecision = {
+                mode: 'auto_heal',
+                applied: true,
+                origin: 'deterministic',
+                ruleId: autoRule.id,
+                reason: evalResult.reason,
+                checks: [...evalResult.checks, 'sandbox_and_golden_schema_passed'],
+                decidedAtIso: nowIso,
+              }
+              await store.recordAudit({
+                userRef: sha256Hex(endpoint.ownerId),
+                action: 'rule.auto_healed',
+                resourceType: 'healing_rule',
+                resourceId: autoRule.id,
+              })
+            } else {
+              healDecision = {
+                mode: 'auto_heal',
+                applied: false,
+                origin: 'deterministic',
+                ruleId: null,
+                reason: `sandbox_validation_failed:${sandboxCheck.reason}`,
+                checks: evalResult.checks,
+                decidedAtIso: nowIso,
+              }
+            }
+          } else {
+            healDecision = {
+              mode: 'auto_heal',
+              applied: false,
+              origin: 'none',
+              ruleId: null,
+              reason: evalResult.reason,
+              checks: evalResult.checks,
+              decidedAtIso: nowIso,
             }
           }
         }
-        await store.updateEvent(event.id, {
-          status: 'drift_detected',
-          schemaFingerprint: fingerprint,
-          driftSummary: check.errors,
-          nextAttemptAtIso: null,
-          lastError: 'schema_drift',
-        })
-        return 'drift_detected'
-      }
 
-      const transform = await runSafeJsonataTransform({
-        expression: approvedRule.jsonataExpression,
-        payload: parsedPayload,
-        goldenSchema: endpoint.goldenSchema,
-      })
-      if (!transform.ok) {
-        await store.updateEvent(event.id, {
-          status: 'drift_detected',
-          schemaFingerprint: fingerprint,
-          driftSummary: check.errors,
-          ruleId: approvedRule.id,
-          nextAttemptAtIso: null,
-          lastError: `rule_failed:${transform.reason}`,
+        if (!approvedRule) {
+          const pending = await store.findPendingRuleByFingerprint(endpoint.id, fingerprint)
+          if (!pending) {
+            const aiSuggestion = options.suggestRule
+              ? await options.suggestRule({
+                  goldenSchema: endpoint.goldenSchema,
+                  payload: parsedPayload,
+                  driftErrors: check.errors,
+                  maskPaths: endpoint.maskPaths,
+                })
+              : null
+            const fallback = !aiSuggestion
+              ? suggestSimpleRenameRule(endpoint.goldenSchema, parsedPayload)
+              : null
+            const suggestion =
+              aiSuggestion ??
+              (fallback
+                ? { ...fallback, source: 'deterministic' as const }
+                : null)
+            if (suggestion) {
+              const rule = await store.createHealingRule({
+                endpointId: endpoint.id,
+                ownerId: endpoint.ownerId,
+                schemaFingerprint: fingerprint,
+                jsonataExpression: suggestion.expression,
+                explanation: suggestion.explanation,
+                sampleDiffMasked: check.errors,
+                status: 'proposed',
+                source: suggestion.source,
+              })
+              if (endpoint.mode === 'auto_heal' && suggestion.source === 'ai') {
+                healDecision = {
+                  mode: 'auto_heal',
+                  applied: false,
+                  origin: 'ai',
+                  ruleId: rule.id,
+                  reason: 'ai_rules_require_manual_approval',
+                  checks: healDecision?.checks ?? [],
+                  decidedAtIso: nowIso,
+                }
+              }
+              if (options.notifyDrift) {
+                await options.notifyDrift({
+                  endpointName: endpoint.name,
+                  provider: endpoint.provider,
+                  rule,
+                  driftErrors: check.errors,
+                })
+              }
+            }
+          } else if (endpoint.mode === 'auto_heal' && pending.source === 'ai') {
+            healDecision = {
+              mode: 'auto_heal',
+              applied: false,
+              origin: 'ai',
+              ruleId: pending.id,
+              reason: 'ai_rules_require_manual_approval',
+              checks: healDecision?.checks ?? [],
+              decidedAtIso: nowIso,
+            }
+          }
+          await store.updateEvent(event.id, {
+            status: 'drift_detected',
+            schemaFingerprint: fingerprint,
+            driftSummary: check.errors,
+            healDecision:
+              healDecision ??
+              (endpoint.mode === 'safe'
+                ? {
+                    mode: 'safe',
+                    applied: false,
+                    origin: 'none',
+                    ruleId: null,
+                    reason: 'safe_mode_requires_approval',
+                    checks: [],
+                    decidedAtIso: nowIso,
+                  }
+                : null),
+            nextAttemptAtIso: null,
+            ...clearedLease,
+            lastError: 'schema_drift',
+          })
+          metrics.incCounter('driftheal_schema_drift_total', {
+            provider: event.provider,
+            mode: endpoint.mode,
+          })
+          metrics.observeDuration('driftheal_worker_processing_duration_ms', Date.now() - workerStart)
+          logger.info({
+            component: 'worker',
+            operation: 'process_event',
+            eventId: event.id,
+            outcome: 'drift_detected',
+            durationMs: Date.now() - workerStart,
+            meta: { provider: event.provider, mode: endpoint.mode },
+          })
+          return 'drift_detected'
+        }
+
+        const transform = await runSafeJsonataTransform({
+          expression: approvedRule.jsonataExpression,
+          payload: parsedPayload,
+          goldenSchema: endpoint.goldenSchema,
         })
-        return 'drift_detected'
+        if (!transform.ok) {
+          metrics.incCounter('driftheal_transform_errors_total', {
+            provider: event.provider,
+            error_code: transform.reason,
+          })
+          await store.updateEvent(event.id, {
+            status: 'drift_detected',
+            schemaFingerprint: fingerprint,
+            driftSummary: check.errors,
+            ruleId: approvedRule.id,
+            healDecision: {
+              mode: endpoint.mode,
+              applied: false,
+              origin: ruleOrigin,
+              ruleId: approvedRule.id,
+              reason: `rule_failed:${transform.reason}`,
+              checks: healDecision?.checks ?? [],
+              decidedAtIso: nowIso,
+            },
+            nextAttemptAtIso: null,
+            ...clearedLease,
+            lastError: `rule_failed:${transform.reason}`,
+          })
+          return 'drift_detected'
+        }
+        transformedBody = transform.value
+        appliedRuleId = approvedRule.id
+        if (!healDecision) {
+          healDecision = {
+            mode: endpoint.mode,
+            applied: true,
+            origin: approvedRule.source === 'deterministic' && approvedRule.approvedBy === null
+              ? 'deterministic'
+              : 'approved_rule',
+            ruleId: approvedRule.id,
+            reason: 'approved_rule_applied',
+            checks: ['sandbox_and_golden_schema_passed'],
+            decidedAtIso: nowIso,
+          }
+        }
+        outgoingBytes = new TextEncoder().encode(JSON.stringify(transform.value))
+        await store.incrementRuleUsage(approvedRule.id)
       }
-      transformedBody = transform.value
-      appliedRuleId = approvedRule.id
-      outgoingBytes = new TextEncoder().encode(JSON.stringify(transform.value))
-      await store.incrementRuleUsage(approvedRule.id)
     }
-  }
 
-  let targetSecret: string | undefined
-  if (endpoint.targetSecretEncrypted) {
-    targetSecret = decryptSecret(endpoint.targetSecretEncrypted, masterKey)
-  }
+    let targetSecret: string | undefined
+    if (endpoint.targetSecretEncrypted) {
+      targetSecret = decryptSecret(endpoint.targetSecretEncrypted, masterKey)
+    }
 
-  const attemptNumber = event.attemptCount + 1
-  const delivery = await deliver({
-    targetUrl: endpoint.targetUrl,
-    body: outgoingBytes,
-    contentType: event.contentType ?? 'application/json',
-    eventId: event.id,
-    targetSecret,
-    policy: options.urlPolicy,
-  })
-
-  await store.recordDeliveryAttempt({
-    eventId: event.id,
-    attemptNumber,
-    statusCode: delivery.statusCode,
-    errorCode: delivery.errorCode,
-    durationMs: delivery.durationMs,
-    attemptedAtIso: nowIso,
-  })
-
-  if (delivery.ok) {
-    await store.updateEvent(event.id, {
-      status: 'delivered',
-      transformedBody,
-      schemaFingerprint: fingerprint,
-      driftSummary: null,
-      ruleId: appliedRuleId,
-      attemptCount: attemptNumber,
-      nextAttemptAtIso: null,
-      lastError: null,
+    const attemptNumber = event.attemptCount + 1
+    const delivery = await deliver({
+      targetUrl: endpoint.targetUrl,
+      body: outgoingBytes,
+      contentType: event.contentType ?? 'application/json',
+      eventId: event.id,
+      targetSecret,
+      policy: options.urlPolicy,
     })
-    return 'delivered'
-  }
+    metrics.observeDuration('driftheal_delivery_duration_ms', delivery.durationMs)
 
-  if (attemptNumber >= maxAttempts) {
+    await store.recordDeliveryAttempt({
+      eventId: event.id,
+      attemptNumber,
+      statusCode: delivery.statusCode,
+      errorCode: delivery.errorCode,
+      durationMs: delivery.durationMs,
+      attemptedAtIso: nowIso,
+    })
+
+    if (delivery.ok) {
+      await store.updateEvent(event.id, {
+        status: 'delivered',
+        transformedBody,
+        schemaFingerprint: fingerprint,
+        driftSummary: null,
+        ruleId: appliedRuleId,
+        healDecision,
+        attemptCount: attemptNumber,
+        nextAttemptAtIso: null,
+        ...clearedLease,
+        lastError: null,
+      })
+      metrics.incCounter('driftheal_deliveries_succeeded_total', {
+        provider: event.provider,
+        mode: endpoint.mode,
+      })
+      metrics.observeDuration('driftheal_worker_processing_duration_ms', Date.now() - workerStart)
+      logger.info({
+        component: 'worker',
+        operation: 'process_event',
+        eventId: event.id,
+        outcome: 'delivered',
+        durationMs: Date.now() - workerStart,
+        meta: { provider: event.provider, attemptNumber },
+      })
+      return 'delivered'
+    }
+
+    metrics.incCounter('driftheal_deliveries_failed_total', {
+      provider: event.provider,
+      error_code: delivery.errorCode ?? 'delivery_failed',
+    })
+
+    if (attemptNumber >= maxAttempts) {
+      await store.updateEvent(event.id, {
+        status: 'dlq',
+        transformedBody,
+        schemaFingerprint: fingerprint,
+        ruleId: appliedRuleId,
+        healDecision,
+        attemptCount: attemptNumber,
+        nextAttemptAtIso: null,
+        ...clearedLease,
+        lastError: delivery.errorCode ?? 'delivery_failed',
+      })
+      metrics.incCounter('driftheal_dlq_total', {
+        provider: event.provider,
+        error_code: delivery.errorCode ?? 'delivery_failed',
+      })
+      metrics.observeDuration('driftheal_worker_processing_duration_ms', Date.now() - workerStart)
+      logger.warn({
+        component: 'worker',
+        operation: 'process_event',
+        eventId: event.id,
+        outcome: 'dlq',
+        durationMs: Date.now() - workerStart,
+        errorCode: delivery.errorCode ?? 'delivery_failed',
+        meta: { provider: event.provider, attemptNumber },
+      })
+      return 'dlq'
+    }
+
+    const nextAttemptAtIso = new Date(nowMs + computeBackoffMs(attemptNumber, baseDelay)).toISOString()
     await store.updateEvent(event.id, {
-      status: 'dlq',
+      status: 'retrying',
       transformedBody,
       schemaFingerprint: fingerprint,
       ruleId: appliedRuleId,
+      healDecision,
       attemptCount: attemptNumber,
-      nextAttemptAtIso: null,
+      nextAttemptAtIso,
+      ...clearedLease,
       lastError: delivery.errorCode ?? 'delivery_failed',
     })
-    return 'dlq'
+    metrics.incCounter('driftheal_retries_total', {
+      provider: event.provider,
+      error_code: delivery.errorCode ?? 'delivery_failed',
+    })
+    metrics.observeDuration('driftheal_worker_processing_duration_ms', Date.now() - workerStart)
+    return 'retrying'
+  } finally {
+    if (heartbeat) clearInterval(heartbeat)
   }
-
-  const nextAttemptAtIso = new Date(nowMs + computeBackoffMs(attemptNumber, baseDelay)).toISOString()
-  await store.updateEvent(event.id, {
-    status: 'retrying',
-    transformedBody,
-    schemaFingerprint: fingerprint,
-    ruleId: appliedRuleId,
-    attemptCount: attemptNumber,
-    nextAttemptAtIso,
-    lastError: delivery.errorCode ?? 'delivery_failed',
-  })
-  return 'retrying'
 }
 
 export async function processDueEvents(
@@ -225,7 +442,8 @@ export async function processDueEvents(
   limit = 25,
 ): Promise<{ processed: number; retrying: number }> {
   const nowIso = new Date((options.nowMs ?? Date.now)()).toISOString()
-  const due = await options.store.listDueEvents(nowIso, limit)
+  const leaseMs = options.leaseMs ?? DEFAULT_LEASE_MS
+  const due = await options.store.listDueEvents(nowIso, limit, leaseMs, options.leaseOwner)
   let retrying = 0
   for (const event of due) {
     const outcome = await processSingleEvent(event, options)
@@ -234,28 +452,25 @@ export async function processDueEvents(
   return { processed: due.length, retrying }
 }
 
-const IN_FLIGHT_LEASE_MS = 60_000
-
 export async function replayEvent(
   eventId: string,
   ownerId: string,
   options: WorkerOptions,
-): Promise<{ ok: true; outcome: string } | { ok: false; reason: 'not_found' | 'erased' }> {
-  const event = await options.store.findEventForOwner(eventId, ownerId)
-  if (!event) return { ok: false, reason: 'not_found' }
-  if (event.status === 'erased' || event.rawBody.byteLength === 0) {
-    return { ok: false, reason: 'erased' }
-  }
+): Promise<{ ok: true; outcome: string } | { ok: false; reason: 'not_found' | 'erased' | 'busy' }> {
   const nowMs = (options.nowMs ?? Date.now)()
-  // Hold a short lease via nextAttemptAtIso so the background poller doesn't double-deliver.
-  const leaseUntilIso = new Date(nowMs + IN_FLIGHT_LEASE_MS).toISOString()
-  await options.store.updateEvent(event.id, {
-    status: 'accepted',
-    nextAttemptAtIso: leaseUntilIso,
-    lastError: null,
-  })
-  const refreshed = await options.store.findEventById(event.id)
-  if (!refreshed) return { ok: false, reason: 'not_found' }
-  const outcome = await processSingleEvent(refreshed, options)
+  const nowIso = new Date(nowMs).toISOString()
+  const leaseMs = options.leaseMs ?? DEFAULT_LEASE_MS
+  // Atomically claim the event so concurrent replay requests and workers cannot double-process it.
+  const claim = await options.store.claimEventForReplay(
+    eventId,
+    ownerId,
+    nowIso,
+    leaseMs,
+    options.leaseOwner,
+  )
+  if (claim.outcome !== 'claimed') {
+    return { ok: false, reason: claim.outcome }
+  }
+  const outcome = await processSingleEvent(claim.event, options)
   return { ok: true, outcome }
 }

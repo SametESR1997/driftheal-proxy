@@ -345,6 +345,26 @@ function EndpointCard({
         >
           {ep.active ? 'Pause' : 'Activate'}
         </button>
+        <button
+          type="button"
+          className="secondary"
+          onClick={async () => {
+            const nextMode: Endpoint['mode'] = ep.mode === 'safe' ? 'auto_heal' : 'safe'
+            try {
+              await api.setEndpointMode(ep.id, nextMode)
+              await onChanged()
+              onMessage(
+                nextMode === 'auto_heal'
+                  ? 'Switched to Auto Heal mode (deterministic renames only; AI rules still require approval).'
+                  : 'Switched to Safe mode (all new rules require manual approval).',
+              )
+            } catch (err) {
+              onMessage(err instanceof Error ? err.message : 'Failed to update mode', true)
+            }
+          }}
+        >
+          {ep.mode === 'safe' ? 'Enable Auto Heal' : 'Switch to Safe Mode'}
+        </button>
         {!confirmDelete ? (
           <button type="button" className="danger" onClick={() => setConfirmDelete(true)}>
             Delete
@@ -423,6 +443,7 @@ function EndpointsTab({
 }) {
   const nameId = useId()
   const providerId = useId()
+  const modeId = useId()
   const targetId = useId()
   const secretId = useId()
   const [sampleText, setSampleText] = useState('{"id":"ord_1","totalAmount":42}')
@@ -432,6 +453,9 @@ function EndpointsTab({
   const [, createAction, creating] = useActionState(
     async (_prev: null, formData: FormData) => {
       const provider = String(formData.get('provider')) as Endpoint['provider']
+      const mode = (String(formData.get('mode') ?? 'safe') === 'auto_heal'
+        ? 'auto_heal'
+        : 'safe') as Endpoint['mode']
       const secret = String(formData.get('secret') ?? '')
       const auth =
         provider === 'shopify'
@@ -444,11 +468,13 @@ function EndpointsTab({
           name: String(formData.get('name') ?? ''),
           provider,
           targetUrl: String(formData.get('targetUrl') ?? ''),
-          mode: 'safe',
+          mode,
           auth,
         })
         await onChanged()
-        onMessage('Endpoint created in Safe Mode. Secret encrypted on the server.')
+        onMessage(
+          `Endpoint created in ${mode === 'auto_heal' ? 'Auto Heal' : 'Safe'} Mode. Secret encrypted on the server.`,
+        )
       } catch (err) {
         onMessage(err instanceof Error ? err.message : 'Failed to create endpoint', true)
       }
@@ -487,7 +513,7 @@ function EndpointsTab({
     <>
       <div className={endpoints.length > 0 ? 'section-grid two-col' : 'section-grid'}>
         <section className="card">
-          <h2>New Endpoint (Safe Mode)</h2>
+          <h2>New Endpoint</h2>
           <form action={createAction}>
             <div className="field">
               <label htmlFor={nameId}>Name</label>
@@ -502,6 +528,13 @@ function EndpointsTab({
                 <option value="zapier">Zapier</option>
                 <option value="shopify">Shopify</option>
                 <option value="stripe">Stripe</option>
+              </select>
+            </div>
+            <div className="field">
+              <label htmlFor={modeId}>Healing mode</label>
+              <select id={modeId} name="mode" defaultValue="safe">
+                <option value="safe">Safe Mode (manual approval required for new rules)</option>
+                <option value="auto_heal">Auto Heal (verified deterministic renames only; AI still manual)</option>
               </select>
             </div>
             <div className="field">
@@ -611,6 +644,13 @@ function EventCard({
         {new Date(ev.receivedAtIso).toLocaleString()} · Attempts: {ev.attemptCount}
         {ev.lastError ? ` · Error: ${ev.lastError}` : ''}
       </p>
+      {ev.healDecision ? (
+        <p className="muted">
+          Healing: {ev.healDecision.mode} ·{' '}
+          {ev.healDecision.applied ? `applied (${ev.healDecision.origin})` : `declined`} ·{' '}
+          {ev.healDecision.reason}
+        </p>
+      ) : null}
       <DriftDiffList items={ev.driftSummary} />
       <pre className="code-block">{JSON.stringify(ev.maskedPayload, null, 2)}</pre>
       {ev.maskedTransformedBody !== null ? (
@@ -732,7 +772,10 @@ function RuleCard({
     <section className="card">
       <div className="row" style={{ justifyContent: 'space-between' }}>
         <strong>Version v{rule.version}</strong>
-        <span className={`badge ${rule.status}`}>{rule.status}</span>
+        <span className={`badge ${rule.status}`}>
+          {rule.status}
+          {rule.source ? ` · ${rule.source}` : ''}
+        </span>
       </div>
       <p className="muted">
         {rule.explanation} · Uses: {rule.usageCount}

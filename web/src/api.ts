@@ -19,6 +19,16 @@ export interface Endpoint {
   retentionDays: number
 }
 
+export interface HealDecision {
+  mode: 'safe' | 'auto_heal'
+  applied: boolean
+  origin: 'manual' | 'deterministic' | 'ai' | 'approved_rule' | 'none'
+  ruleId: string | null
+  reason: string
+  checks: string[]
+  decidedAtIso: string
+}
+
 export interface WebhookEvent {
   id: string
   endpointId: string
@@ -28,6 +38,7 @@ export interface WebhookEvent {
   idempotencyKey: string | null
   schemaFingerprint: string | null
   driftSummary: Array<{ path: string; kind: string; expected?: string; actual?: string }> | null
+  healDecision?: HealDecision | null
   attemptCount: number
   lastError: string | null
   receivedAtIso: string
@@ -53,6 +64,7 @@ export interface HealingRule {
   explanation: string
   sampleDiffMasked: Array<{ path: string; kind: string; expected?: string; actual?: string }> | null
   status: 'proposed' | 'approved' | 'rejected' | 'superseded'
+  source?: 'manual' | 'deterministic' | 'ai'
   version: number
   usageCount: number
 }
@@ -130,6 +142,11 @@ export const api = {
     request<{ endpoint: Endpoint }>(`/api/endpoints/${endpointId}`, {
       method: 'PATCH',
       body: JSON.stringify({ active }),
+    }),
+  setEndpointMode: (endpointId: string, mode: Endpoint['mode']) =>
+    request<{ endpoint: Endpoint }>(`/api/endpoints/${endpointId}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ mode }),
     }),
   updateEndpointTarget: (endpointId: string, targetUrl: string) =>
     request<{ endpoint: Endpoint }>(`/api/endpoints/${endpointId}`, {

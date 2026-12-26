@@ -1,0 +1,210 @@
+import assert from 'node:assert/strict'
+import { describe, it } from 'node:test'
+import { encryptSecret, generateMasterKey, sha256Hex } from '../crypto/secrets.ts'
+import { MemoryStore } from '../store/memory.ts'
+import { processDueEvents, processSingleEvent, replayEvent } from './worker.ts'
+
+async function setupFixture(opts?: { goldenSchema?: Record<string, unknown> | null }) {
+  const store = new MemoryStore()
+  const masterKey = generateMasterKey()
+  const userA = await store.createUser({ email: 'a@example.com', name: 'A', passwordHash: 'x:y' })
+  const userB = await store.createUser({ email: 'b@example.com', name: 'B', passwordHash: 'x:y' })
+  const endpoint = await store.createEndpoint({
+    ownerId: userA.id,
+    name: 'EP',
+    provider: 'custom',
+    targetUrl: 'https://hooks.example.com/receive',
+    authType: 'shared_secret',
+    authConfigEncrypted: encryptSecret(
+      JSON.stringify({ type: 'shared_secret', headerName: 'x-webhook-secret', secret: 's' }),
+      masterKey,
+    ),
+    targetSecretEncrypted: null,
+    mode: 'safe',
+    goldenSchema: opts?.goldenSchema ?? null,
+    retentionDays: 30,
+    maxBodyBytes: 1024 * 1024,
+  })
+  const raw = new TextEncoder().encode('{"id":"evt_1","totalAmount":42}')
+  const saved = await store.saveEvent({
+    endpointId: endpoint.id,
+    ownerId: userA.id,
+    provider: 'custom',
+    idempotencyKey: 'k1',
+    contentType: 'application/json',
+    safeHeaders: {},
+    rawBody: raw,
+    rawBodySha256: sha256Hex(raw),
+    authMethod: 'shared_secret',
+    receivedAtIso: '2026-12-26T10:00:00.000Z',
+  })
+  return { store, masterKey, userA, userB, endpoint, eventId: saved.eventId }
+}
+
+describe('replay atomicity and race conditions', () => {
+  it('allows only one of two concurrent replay requests to claim an event', async () => {
+    const { store, masterKey, userA, eventId } = await setupFixture()
+    await store.updateEvent(eventId, { status: 'dlq', nextAttemptAtIso: null, leaseExpiresAtIso: null, leaseOwner: null })
+
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const deliverIds: string[] = []
+    const deliver = async (input: { eventId: string }) => {
+      deliverIds.push(input.eventId)
+      await gate
+      return { ok: true, statusCode: 200, errorCode: null, durationMs: 5 }
+    }
+
+    const r1 = replayEvent(eventId, userA.id, { store, masterKey, deliver, nowMs: () => Date.parse('2026-12-26T10:01:00.000Z') })
+    const r2 = replayEvent(eventId, userA.id, { store, masterKey, deliver, nowMs: () => Date.parse('2026-12-26T10:01:00.000Z') })
+    // Let both reach claim/deliver before releasing.
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    release()
+    const [res1, res2] = await Promise.all([r1, r2])
+
+    const successes = [res1, res2].filter((r) => r.ok)
+    const busy = [res1, res2].filter((r) => !r.ok && r.reason === 'busy')
+    assert.equal(successes.length, 1)
+    assert.equal(busy.length, 1)
+    assert.deepEqual(deliverIds, [eventId])
+  })
+
+  it('rejects replay on worker-leased event and allows reclaim after lease expires', async () => {
+    const { store, masterKey, userA, eventId } = await setupFixture()
+    const t0 = '2026-12-26T10:00:00.000Z'
+    const claimed = await store.listDueEvents(t0, 10, 30_000, 'worker-1')
+    assert.equal(claimed.length, 1)
+    assert.equal(claimed[0].leaseOwner, 'worker-1')
+    assert.equal(claimed[0].nextAttemptAtIso, t0)
+
+    const busyRes = await replayEvent(eventId, userA.id, {
+      store,
+      masterKey,
+      deliver: async () => ({ ok: true, statusCode: 200, errorCode: null, durationMs: 1 }),
+      nowMs: () => Date.parse('2026-12-26T10:00:10.000Z'),
+    })
+    assert.deepEqual(busyRes, { ok: false, reason: 'busy' })
+
+    // After lease expires, replay can claim and deliver using the exact same event ID.
+    let seenEventId = ''
+    const reclaimed = await replayEvent(eventId, userA.id, {
+      store,
+      masterKey,
+      deliver: async (input) => {
+        seenEventId = input.eventId
+        return { ok: true, statusCode: 200, errorCode: null, durationMs: 1 }
+      },
+      nowMs: () => Date.parse('2026-12-26T10:00:31.000Z'),
+    })
+    assert.deepEqual(reclaimed, { ok: true, outcome: 'delivered' })
+    assert.equal(seenEventId, eventId)
+  })
+
+  it('supports replay of DLQ, drift_detected, failed-then-success, and blocks cross-tenant replay', async () => {
+    const { store, masterKey, userA, userB, eventId } = await setupFixture({
+      goldenSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['id', 'totalAmount'],
+        properties: { id: { type: 'string' }, totalAmount: { type: 'number' } },
+      },
+    })
+
+    // Cross-tenant replay returns not_found.
+    assert.deepEqual(
+      await replayEvent(eventId, userB.id, { store, masterKey }),
+      { ok: false, reason: 'not_found' },
+    )
+
+    // Drift-detected replay succeeds once status is drift_detected (re-checks schema).
+    await store.updateEvent(eventId, { status: 'drift_detected', leaseExpiresAtIso: null, leaseOwner: null })
+    const driftReplay = await replayEvent(eventId, userA.id, {
+      store,
+      masterKey,
+      deliver: async () => ({ ok: false, statusCode: 502, errorCode: 'http_502', durationMs: 5 }),
+      nowMs: () => Date.parse('2026-12-26T10:05:00.000Z'),
+    })
+    assert.deepEqual(driftReplay, { ok: true, outcome: 'retrying' })
+
+    // Failed delivery moves to DLQ on max attempts, then successful replay delivers with same event ID.
+    const ev = (await store.findEventById(eventId))!
+    assert.equal(
+      await processSingleEvent(ev, {
+        store,
+        masterKey,
+        maxAttempts: 2,
+        deliver: async () => ({ ok: false, statusCode: 500, errorCode: 'http_500', durationMs: 5 }),
+        nowMs: () => Date.parse('2026-12-26T10:06:00.000Z'),
+      }),
+      'dlq',
+    )
+
+    const seenIds: string[] = []
+    const dlqReplay = await replayEvent(eventId, userA.id, {
+      store,
+      masterKey,
+      deliver: async (input) => {
+        seenIds.push(input.eventId)
+        return { ok: true, statusCode: 200, errorCode: null, durationMs: 3 }
+      },
+      nowMs: () => Date.parse('2026-12-26T10:07:00.000Z'),
+    })
+    assert.deepEqual(dlqReplay, { ok: true, outcome: 'delivered' })
+    assert.deepEqual(seenIds, [eventId])
+    const finalEv = await store.findEventById(eventId)
+    assert.equal(finalEv?.leaseExpiresAtIso, null)
+    assert.equal(finalEv?.leaseOwner, null)
+  })
+})
+
+describe('worker lease separation and crash recovery', () => {
+  it('keeps next_attempt_at separate from lease_expires_at and recovers crashed worker leases', async () => {
+    const { store, masterKey, eventId } = await setupFixture()
+    const t0 = '2026-12-26T10:00:00.000Z'
+
+    // Worker 1 claims the event and "crashes" without updating status.
+    const w1 = await store.listDueEvents(t0, 10, 30_000, 'worker-1')
+    assert.equal(w1.length, 1)
+    assert.equal(w1[0].nextAttemptAtIso, t0)
+    assert.equal(w1[0].leaseExpiresAtIso, '2026-12-26T10:00:30.000Z')
+
+    // Worker 2 cannot claim while lease is active (simulates restart with active lease).
+    const recoveredEarly = await store.recoverExpiredLeases('2026-12-26T10:00:15.000Z')
+    assert.equal(recoveredEarly, 0)
+    const w2Early = await store.listDueEvents('2026-12-26T10:00:15.000Z', 10, 30_000, 'worker-2')
+    assert.equal(w2Early.length, 0)
+
+    // Lease renewal by active owner succeeds; wrong owner fails.
+    assert.equal(await store.renewEventLease(eventId, 'wrong-owner', '2026-12-26T10:00:20.000Z', 30_000), false)
+    assert.equal(await store.renewEventLease(eventId, 'worker-1', '2026-12-26T10:00:20.000Z', 30_000), true)
+    assert.equal((await store.findEventById(eventId))?.leaseExpiresAtIso, '2026-12-26T10:00:50.000Z')
+
+    // Still active at +35s because of renewal.
+    assert.equal((await store.listDueEvents('2026-12-26T10:00:35.000Z', 10, 30_000, 'worker-2')).length, 0)
+
+    // After renewed lease expires (+51s), startup recovery clears lease and worker 2 completes delivery.
+    const recovered = await store.recoverExpiredLeases('2026-12-26T10:00:51.000Z')
+    assert.equal(recovered, 1)
+    const result = await processDueEvents({
+      store,
+      masterKey,
+      leaseOwner: 'worker-2',
+      deliver: async () => ({ ok: true, statusCode: 200, errorCode: null, durationMs: 4 }),
+      nowMs: () => Date.parse('2026-12-26T10:00:51.000Z'),
+    })
+    assert.equal(result.processed, 1)
+    const after = await store.findEventById(eventId)
+    assert.equal(after?.status, 'delivered')
+    assert.equal(after?.leaseExpiresAtIso, null)
+    assert.equal(after?.leaseOwner, null)
+  })
+
+  it('prevents concurrent workers from claiming the same due event', async () => {
+    const { store } = await setupFixture()
+    const [a, b] = await Promise.all([
+      store.listDueEvents('2026-12-26T10:00:00.000Z', 10, 30_000, 'w-a'),
+      store.listDueEvents('2026-12-26T10:00:00.000Z', 10, 30_000, 'w-b'),
+    ])
+    assert.equal(a.length + b.length, 1)
+  })
+})

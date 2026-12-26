@@ -85,4 +85,48 @@ describe('AI rule suggester', () => {
       null,
     )
   })
+
+  it('applies endpoint custom maskPaths before sending payloads to AI', async () => {
+    let sentBody = ''
+    const suggester = createAiRuleSuggester({
+      apiUrl: 'https://llm.example.com/v1/chat/completions',
+      apiKey: 'test-key',
+      model: 'test-model',
+      fetchImpl: async (_url, init) => {
+        sentBody = String(init?.body ?? '')
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    jsonataExpression: '{ "id": id, "totalAmount": order_total, "email": email }',
+                    explanation: 'Maps order_total.',
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      },
+    })
+
+    await suggester({
+      goldenSchema,
+      payload: {
+        id: 'ord_1',
+        order_total: 55,
+        email: 'user@example.com',
+        customSecretCode: 'ULTRA_SENSITIVE_XYZ',
+        users: [{ opaqueId: 'PERS-998877' }],
+      },
+      driftErrors: [],
+      maskPaths: ['/customSecretCode', '/users/*/opaqueId'],
+    })
+
+    assert.ok(!sentBody.includes('ULTRA_SENSITIVE_XYZ'))
+    assert.ok(!sentBody.includes('PERS-998877'))
+    assert.ok(!sentBody.includes('user@example.com'))
+  })
 })

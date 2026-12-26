@@ -1,15 +1,18 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
+import { createPayloadKeyRing, decryptPayloadBytes } from '../crypto/payload.ts'
+import { generateMasterKey } from '../crypto/secrets.ts'
 import { PostgresStore, type PgQueryable } from './postgres.ts'
 
 describe('PostgresStore SQL contract', () => {
-  it('uses parameterized BYTEA inserts, ON CONFLICT idempotency, and erasure NULL updates', async () => {
+  it('encrypts raw payloads with AES-256-GCM AAD, uses ON CONFLICT idempotency, and clears both legacy and encrypted columns on erasure', async () => {
+    const keyRing = createPayloadKeyRing(generateMasterKey())
     const calls: Array<{ text: string; values: unknown[] }> = []
     const fakePool: PgQueryable = {
       async query(text, values = []) {
         calls.push({ text, values })
         if (text.includes('INSERT INTO webhook_events')) {
-          return { rows: [{ id: 'evt-pg-1' }], rowCount: 1 }
+          return { rows: [{ id: String(values[0]) }], rowCount: 1 }
         }
         if (text.includes('UPDATE users')) {
           return { rows: [], rowCount: 1 }
@@ -18,7 +21,7 @@ describe('PostgresStore SQL contract', () => {
       },
     }
 
-    const store = new PostgresStore(fakePool)
+    const store = new PostgresStore(fakePool, keyRing)
     const raw = new Uint8Array([123, 34, 97, 34, 58, 49, 125])
     const saved = await store.saveEvent({
       endpointId: 'ep-1',
@@ -33,10 +36,15 @@ describe('PostgresStore SQL contract', () => {
       receivedAtIso: '2026-12-25T00:00:00.000Z',
     })
 
-    assert.deepEqual(saved, { outcome: 'stored', eventId: 'evt-pg-1' })
+    assert.equal(saved.outcome, 'stored')
     assert.ok(calls[0].text.includes('ON CONFLICT (endpoint_id, idempotency_key)'))
-    assert.ok(Buffer.isBuffer(calls[0].values[7]))
-    assert.deepEqual(new Uint8Array(calls[0].values[7] as Buffer), raw)
+    assert.ok(calls[0].text.includes('raw_body_encrypted'))
+    const encrypted = String(calls[0].values[7])
+    assert.ok(encrypted.startsWith('v2:'))
+    assert.deepEqual(
+      decryptPayloadBytes(encrypted, { eventId: saved.eventId, ownerId: 'usr-1', kind: 'raw_body' }, keyRing),
+      raw,
+    )
 
     calls.length = 0
     const erased = await store.eraseUserAccount(
@@ -46,7 +54,15 @@ describe('PostgresStore SQL contract', () => {
     )
     assert.equal(erased, true)
     assert.ok(calls.some((c) => c.text.includes('email = NULL') && c.text.includes('name = NULL')))
-    assert.ok(calls.some((c) => c.text.includes('raw_body = NULL')))
+    assert.ok(
+      calls.some(
+        (c) =>
+          c.text.includes('raw_body = NULL') &&
+          c.text.includes('raw_body_encrypted = NULL') &&
+          c.text.includes('transformed_body = NULL') &&
+          c.text.includes('transformed_body_encrypted = NULL'),
+      ),
+    )
     const audits = calls.some((c) => c.text.includes('INSERT INTO audit_logs'))
     assert.ok(audits)
   })
@@ -58,7 +74,7 @@ describe('PostgresStore SQL contract', () => {
         throw err
       },
     }
-    const store = new PostgresStore(fakePool)
+    const store = new PostgresStore(fakePool, createPayloadKeyRing(generateMasterKey()))
     await assert.rejects(
       () => store.createUser({ email: 'dup@example.com', name: 'Dup', passwordHash: 'a:b' }),
       /email_already_exists/,

@@ -1,0 +1,49 @@
+# Load & Stress Testing
+
+DriftHeal Proxy includes a zero-dependency local load/smoke harness in [`scripts/load-test.ts`](../scripts/load-test.ts).
+
+## Safety Rules
+
+- Run this script **only** against an in-process local instance and local/ephemeral PostgreSQL database.
+- Never target the public Render demo or any third-party webhook destination.
+
+## Running
+
+Smoke test (in-memory store):
+
+```bash
+pnpm run test:load
+```
+
+Smoke test against local PostgreSQL:
+
+```bash
+DATABASE_URL=postgresql://postgres@127.0.0.1:5432/driftheal_test pnpm run test:load
+```
+
+Larger local benchmark:
+
+```bash
+node scripts/load-test.ts --full
+```
+
+## Scenarios Covered
+
+1. **Webhook ingestion (`webhook_ingestion`)**: valid payloads (`202`), invalid secrets (`401`), oversized bodies (`413`), and duplicate idempotency keys (`200`) executed concurrently.
+2. **Delivery worker (`delivery_worker_rounds`)**: batched draining with `200` and `500` responses, exponential backoff retry, and DLQ transition.
+3. **JSONata worker thread runner (`jsonata_sandbox`)**: valid transform, forbidden function rejection (`$eval`), and post-transform schema validation failure.
+4. **Database cleanup**: when `DATABASE_URL` is set, test data is erased via `eraseUserAccount()` after measurements complete.
+
+## Interpreting Results
+
+The script outputs JSON containing:
+
+- `requests`, `ok`, `failed`, `rps`
+- `avgMs`, `p50Ms`, `p95Ms`, `p99Ms`, `elapsedMs`
+- `peakRssMb`, `cpuUserMs`, `cpuSystemMs`
+
+Typical bottlenecks to watch:
+
+- **Worker thread startup overhead** in `jsonata_sandbox`: each transform spawns a short-lived Node.js `worker_threads` worker for memory/timeout isolation (`32 MB` old-gen cap). Under high drift volume, caching compiled expressions or using a bounded worker pool would reduce latency.
+- **PostgreSQL connection pool sizing** under `--full` with high concurrency: adjust `pg.Pool` `max` relative to database plan limits.
+- **Per-event encryption overhead**: AES-256-GCM encryption runs once per insert/update; CPU cost scales linearly with payload size.

@@ -1,6 +1,6 @@
 import type { DriftFieldChange, JsonSchema } from '../schema/drift.ts'
 import { runSafeJsonataTransform } from '../transform/jsonata.ts'
-import { maskForLogOrAi } from '../webhook/mask.ts'
+import { collectSensitiveValues, maskForLogOrAi } from '../webhook/mask.ts'
 
 export interface RuleSuggestion {
   expression: string
@@ -12,6 +12,7 @@ export interface SuggestRuleInput {
   goldenSchema: JsonSchema
   payload: unknown
   driftErrors: DriftFieldChange[]
+  maskPaths?: string[]
 }
 
 export type RuleSuggester = (input: SuggestRuleInput) => Promise<RuleSuggestion | null>
@@ -53,8 +54,35 @@ export function createAiRuleSuggester(config: AiSuggesterConfig): RuleSuggester 
   const timeoutMs = config.timeoutMs ?? DEFAULT_AI_TIMEOUT_MS
 
   return async (input: SuggestRuleInput): Promise<RuleSuggestion | null> => {
-    // Mask all sensitive values before any data leaves the server for an LLM API.
-    const maskedSample = maskForLogOrAi(input.payload)
+    // Mask all built-in and endpoint-custom sensitive values before data leaves the server.
+    const maskedSample = maskForLogOrAi(input.payload, { customPaths: input.maskPaths })
+    const serializedRequest = JSON.stringify({
+      model: config.model,
+      temperature: 0,
+      response_format: { type: 'json_object' },
+      messages: [
+        {
+          role: 'system',
+          content:
+            'You propose safe JSONata transformation expressions that map a drifted webhook JSON payload back to a target JSON Schema. Respond strictly with JSON: {"jsonataExpression":"...","explanation":"..."}. Never use $eval, $function, $map, $sift, $reduce, $each, $single, $assert, or $error. Do not invent missing financial values.',
+        },
+        {
+          role: 'user',
+          content: JSON.stringify({
+            goldenSchema: input.goldenSchema,
+            driftErrors: input.driftErrors,
+            maskedSample,
+          }),
+        },
+      ],
+    })
+
+    // Defense-in-depth: abort if any collected sensitive string survived redaction.
+    const sensitiveValues = collectSensitiveValues(input.payload, input.maskPaths)
+    if (sensitiveValues.some((secret) => serializedRequest.includes(secret))) {
+      return null
+    }
+
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), timeoutMs)
 
@@ -67,26 +95,7 @@ export function createAiRuleSuggester(config: AiSuggesterConfig): RuleSuggester 
           'content-type': 'application/json',
           authorization: `Bearer ${config.apiKey}`,
         },
-        body: JSON.stringify({
-          model: config.model,
-          temperature: 0,
-          response_format: { type: 'json_object' },
-          messages: [
-            {
-              role: 'system',
-              content:
-                'You propose safe JSONata transformation expressions that map a drifted webhook JSON payload back to a target JSON Schema. Respond strictly with JSON: {"jsonataExpression":"...","explanation":"..."}. Never use $eval, $function, $map, $sift, $reduce, $each, $single, $assert, or $error. Do not invent missing financial values.',
-            },
-            {
-              role: 'user',
-              content: JSON.stringify({
-                goldenSchema: input.goldenSchema,
-                driftErrors: input.driftErrors,
-                maskedSample,
-              }),
-            },
-          ],
-        }),
+        body: serializedRequest,
       })
       if (!response.ok) return null
       const body = (await response.json()) as {

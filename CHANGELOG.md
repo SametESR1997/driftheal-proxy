@@ -4,19 +4,32 @@ All notable changes to DriftHeal Proxy are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.2.0] - 2026-12-26
 
 ### Added
 
+- Atomic replay claiming (`claimEventForReplay`) returning `409 busy` when an event is already leased by a worker or concurrent replay (`MemoryStore` and `PostgresStore`).
+- Dedicated worker lease columns (`lease_expires_at`, `lease_owner`, `db/003_worker_lease.sql`) separated from `next_attempt_at`, with heartbeat renewal, startup expired-lease recovery, and configurable bounded polling (`WORKER_POLL_INTERVAL_MS`, `WORKER_LEASE_MS`).
+- AES-256-GCM payload encryption (`src/crypto/payload.ts`, `db/004_payload_encryption.sql`) with fresh 96-bit nonces, versioned `v2` envelopes, AAD bound to `(eventId, ownerId, kind)`, keyring rotation (`DRIFTHEAL_PREVIOUS_MASTER_KEYS`), legacy plaintext read compatibility, and `pnpm run db:encrypt-payloads` (`--dry-run`, `--verify-only`, `--rotate`).
+- Distinct Safe Mode vs Auto Heal behavior (`db/005_auto_heal.sql`, `evaluateDeterministicAutoHeal`), healing decision records (`heal_decision`), rule source tracking (`manual` / `deterministic` / `ai`), audit logs (`rule.auto_healed`), and UI mode selection/switching.
+- Expanded PII masking (`src/webhook/mask.ts`, `db/006_mask_rules.sql`) with casing/separator normalization, free-text redaction (emails, phones, bearer tokens, card numbers, DB URLs, private keys), endpoint-level JSON Pointer `maskPaths` with wildcard `*` support, and outgoing AI leak verification.
+- Structured JSON logging (`src/observability/logger.ts`), bounded-cardinality Prometheus metrics (`src/observability/metrics.ts`), `GET /ready`, and token-protected `GET /metrics` (`METRICS_TOKEN`).
+- PostgreSQL 18 service container and `REQUIRE_LIVE_PG=1` enforcement in GitHub Actions CI, plus a local smoke/load harness (`scripts/load-test.ts`, `docs/load-testing.md`, `pnpm run test:load`).
 - Confirm-password validation on Sign Up and Reset Password flows (client UI and API enforcement in `/api/auth/register` and `/api/auth/reset-password`).
 - Optional Cloudflare Turnstile bot protection (`src/auth/turnstile.ts`, `web/src/components/TurnstileWidget.tsx`, `GET /api/config`) on Sign Up, Sign In, and Forgot Password.
 - Optional Brevo 6-digit email password reset flow (`src/notify/email.ts`, `POST /api/auth/forgot-password`, `POST /api/auth/reset-password`, `db/002_password_reset.sql`) supporting Brevo template IDs with inline HTML/text fallback.
 - Multi-file SQL migration runner in `src/db/migrate.ts` that applies all `db/*.sql` files in sorted order inside a single transaction.
 
+### Fixed
+
+- Hardened HTTP response stream consumption in `src/delivery/ssrf.ts` so responses exceeding 16 KB or encountering stream abort, stream error, incomplete body, or premature close after HTTP `200` never report successful delivery.
+- Separated runtime production dependencies from frontend build dependencies in `Dockerfile` (`deps-prod` / `web-build` / `runtime` multi-stage build) and tightened `.dockerignore`.
+
 ### Security
 
 - Fail-closed server-side Turnstile verification (`403 captcha_failed`) and CSP rules scoped to `https://challenges.cloudflare.com` (`script-src`, `connect-src`, `frame-src`).
 - Password reset codes stored only as SHA-256 hashes (`userId:code`) with constant-time comparison, 10-minute TTL, 5-attempt limit, single-use invalidation, anti-enumeration `200 { status: "ok" }` responses, full session revocation on reset, pseudonymized `password.reset` audit log entries, and cleanup during GDPR account erasure.
+- AI-generated healing rules are never auto-approved, even when Auto Heal mode is enabled.
 
 ## [0.1.0] - 2026-12-26
 

@@ -15,6 +15,17 @@ export type EventStatus =
   | 'erased'
 
 export type HealingRuleStatus = 'proposed' | 'approved' | 'rejected' | 'superseded'
+export type HealingRuleSource = 'manual' | 'deterministic' | 'ai'
+
+export interface HealDecision {
+  mode: EndpointMode
+  applied: boolean
+  origin: HealingRuleSource | 'approved_rule' | 'none'
+  ruleId: string | null
+  reason: string
+  checks: string[]
+  decidedAtIso: string
+}
 
 export interface UserRecord {
   id: string
@@ -53,6 +64,7 @@ export interface EndpointRecord {
   targetSecretEncrypted: string | null
   mode: EndpointMode
   goldenSchema: JsonSchema | null
+  maskPaths?: string[]
   active: boolean
   retentionDays: number
   maxBodyBytes: number
@@ -69,6 +81,7 @@ export interface HealingRuleRecord {
   explanation: string
   sampleDiffMasked: DriftFieldChange[] | null
   status: HealingRuleStatus
+  source: HealingRuleSource
   version: number
   usageCount: number
   approvedBy: string | null
@@ -83,9 +96,12 @@ export interface WebhookEventRecord extends NewWebhookEvent {
   schemaFingerprint: string | null
   driftSummary: DriftFieldChange[] | null
   ruleId: string | null
+  healDecision: HealDecision | null
   status: EventStatus
   attemptCount: number
   nextAttemptAtIso: string | null
+  leaseExpiresAtIso: string | null
+  leaseOwner: string | null
   lastError: string | null
   expiresAtIso: string
   erasedAtIso: string | null
@@ -120,6 +136,7 @@ export interface CreateEndpointInput {
   targetSecretEncrypted: string | null
   mode: EndpointMode
   goldenSchema: JsonSchema | null
+  maskPaths?: string[]
   retentionDays: number
   maxBodyBytes: number
 }
@@ -132,7 +149,12 @@ export interface CreateRuleInput {
   explanation: string
   sampleDiffMasked: DriftFieldChange[] | null
   status: HealingRuleStatus
+  source?: HealingRuleSource
 }
+
+export type ClaimEventResult =
+  | { outcome: 'claimed'; event: WebhookEventRecord }
+  | { outcome: 'not_found' | 'erased' | 'busy' }
 
 export interface DriftHealStore extends WebhookStore {
   createUser(input: { email: string; name: string; passwordHash: string }): Promise<UserRecord>
@@ -162,6 +184,7 @@ export interface DriftHealStore extends WebhookStore {
       targetUrl: string
       mode: EndpointMode
       goldenSchema: JsonSchema | null
+      maskPaths: string[]
       active: boolean
       authType: EndpointAuthConfig['type']
       authConfigEncrypted: string
@@ -174,7 +197,26 @@ export interface DriftHealStore extends WebhookStore {
   listEventsForOwner(ownerId: string, filter?: { endpointId?: string; status?: EventStatus; limit?: number }): Promise<WebhookEventRecord[]>
   findEventForOwner(eventId: string, ownerId: string): Promise<WebhookEventRecord | null>
   findEventById(eventId: string): Promise<WebhookEventRecord | null>
-  listDueEvents(nowIso: string, limit: number): Promise<WebhookEventRecord[]>
+  listDueEvents(
+    nowIso: string,
+    limit: number,
+    leaseMs?: number,
+    leaseOwner?: string,
+  ): Promise<WebhookEventRecord[]>
+  claimEventForReplay(
+    eventId: string,
+    ownerId: string,
+    nowIso: string,
+    leaseMs?: number,
+    leaseOwner?: string,
+  ): Promise<ClaimEventResult>
+  renewEventLease(
+    eventId: string,
+    leaseOwner: string,
+    nowIso: string,
+    leaseMs: number,
+  ): Promise<boolean>
+  recoverExpiredLeases(nowIso: string): Promise<number>
   updateEvent(
     eventId: string,
     patch: Partial<{
@@ -183,8 +225,11 @@ export interface DriftHealStore extends WebhookStore {
       schemaFingerprint: string | null
       driftSummary: DriftFieldChange[] | null
       ruleId: string | null
+      healDecision: HealDecision | null
       attemptCount: number
       nextAttemptAtIso: string | null
+      leaseExpiresAtIso: string | null
+      leaseOwner: string | null
       lastError: string | null
     }>,
   ): Promise<void>

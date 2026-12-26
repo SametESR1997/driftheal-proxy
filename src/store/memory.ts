@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import type { NewWebhookEvent } from '../webhook/ingest.ts'
 import type {
   AuditLogRecord,
+  ClaimEventResult,
   CreateEndpointInput,
   CreateRuleInput,
   DeliveryAttemptRecord,
@@ -145,6 +146,7 @@ export class MemoryStore implements DriftHealStore {
     const record: EndpointRecord = {
       id: randomUUID(),
       ...input,
+      maskPaths: input.maskPaths ? [...input.maskPaths] : [],
       active: true,
       createdAtIso: now,
       updatedAtIso: now,
@@ -237,9 +239,12 @@ export class MemoryStore implements DriftHealStore {
       schemaFingerprint: null,
       driftSummary: null,
       ruleId: null,
+      healDecision: null,
       status: 'accepted',
       attemptCount: 0,
       nextAttemptAtIso: event.receivedAtIso,
+      leaseExpiresAtIso: null,
+      leaseOwner: null,
       lastError: null,
       expiresAtIso,
       erasedAtIso: null,
@@ -268,21 +273,105 @@ export class MemoryStore implements DriftHealStore {
     return this.events.get(eventId) ?? null
   }
 
-  async listDueEvents(nowIso: string, limit: number): Promise<WebhookEventRecord[]> {
-    const leaseUntilIso = new Date(Date.parse(nowIso) + 60_000).toISOString()
+  async listDueEvents(
+    nowIso: string,
+    limit: number,
+    leaseMs = 60_000,
+    leaseOwner: string = randomUUID(),
+  ): Promise<WebhookEventRecord[]> {
+    const leaseUntilIso = new Date(Date.parse(nowIso) + leaseMs).toISOString()
     const due = Array.from(this.events.values())
       .filter(
         (ev) =>
           (ev.status === 'accepted' || ev.status === 'retrying') &&
-          ev.nextAttemptAtIso !== null &&
-          ev.nextAttemptAtIso <= nowIso,
+          (ev.nextAttemptAtIso === null || ev.nextAttemptAtIso <= nowIso) &&
+          (ev.leaseExpiresAtIso === null || ev.leaseExpiresAtIso <= nowIso),
       )
       .sort((a, b) => (a.nextAttemptAtIso ?? '').localeCompare(b.nextAttemptAtIso ?? ''))
       .slice(0, limit)
+    const claimed: WebhookEventRecord[] = []
     for (const ev of due) {
-      this.events.set(ev.id, { ...ev, nextAttemptAtIso: leaseUntilIso })
+      const next: WebhookEventRecord = {
+        ...ev,
+        leaseExpiresAtIso: leaseUntilIso,
+        leaseOwner,
+      }
+      this.events.set(ev.id, next)
+      claimed.push(next)
     }
-    return due
+    return claimed
+  }
+
+  async claimEventForReplay(
+    eventId: string,
+    ownerId: string,
+    nowIso: string,
+    leaseMs = 60_000,
+    leaseOwner: string = randomUUID(),
+  ): Promise<ClaimEventResult> {
+    const existing = this.events.get(eventId)
+    if (!existing || existing.ownerId !== ownerId) {
+      return { outcome: 'not_found' }
+    }
+    if (existing.status === 'erased' || existing.rawBody.byteLength === 0) {
+      return { outcome: 'erased' }
+    }
+    const hasActiveLease = existing.leaseExpiresAtIso !== null && existing.leaseExpiresAtIso > nowIso
+    if (hasActiveLease) {
+      return { outcome: 'busy' }
+    }
+    const leaseUntilIso = new Date(Date.parse(nowIso) + leaseMs).toISOString()
+    const claimed: WebhookEventRecord = {
+      ...existing,
+      status: 'accepted',
+      nextAttemptAtIso: nowIso,
+      leaseExpiresAtIso: leaseUntilIso,
+      leaseOwner,
+      lastError: null,
+    }
+    this.events.set(eventId, claimed)
+    return { outcome: 'claimed', event: claimed }
+  }
+
+  async renewEventLease(
+    eventId: string,
+    leaseOwner: string,
+    nowIso: string,
+    leaseMs: number,
+  ): Promise<boolean> {
+    const existing = this.events.get(eventId)
+    if (
+      !existing ||
+      existing.leaseOwner !== leaseOwner ||
+      (existing.status !== 'accepted' && existing.status !== 'retrying')
+    ) {
+      return false
+    }
+    this.events.set(eventId, {
+      ...existing,
+      leaseExpiresAtIso: new Date(Date.parse(nowIso) + leaseMs).toISOString(),
+    })
+    return true
+  }
+
+  async recoverExpiredLeases(nowIso: string): Promise<number> {
+    let recovered = 0
+    for (const [id, ev] of this.events.entries()) {
+      if (
+        (ev.status === 'accepted' || ev.status === 'retrying') &&
+        ev.leaseExpiresAtIso !== null &&
+        ev.leaseExpiresAtIso <= nowIso
+      ) {
+        this.events.set(id, {
+          ...ev,
+          leaseExpiresAtIso: null,
+          leaseOwner: null,
+          nextAttemptAtIso: ev.nextAttemptAtIso ?? nowIso,
+        })
+        recovered += 1
+      }
+    }
+    return recovered
   }
 
   async updateEvent(eventId: string, patch: Parameters<DriftHealStore['updateEvent']>[1]): Promise<void> {
@@ -314,6 +403,7 @@ export class MemoryStore implements DriftHealStore {
     const record: HealingRuleRecord = {
       id: randomUUID(),
       ...input,
+      source: input.source ?? 'manual',
       version: maxVersion + 1,
       usageCount: 0,
       approvedBy: null,
@@ -427,6 +517,8 @@ export class MemoryStore implements DriftHealStore {
           driftSummary: null,
           status: 'erased',
           nextAttemptAtIso: null,
+          leaseExpiresAtIso: null,
+          leaseOwner: null,
           erasedAtIso: nowIso,
         })
         erased += 1
@@ -481,6 +573,8 @@ export class MemoryStore implements DriftHealStore {
           driftSummary: null,
           status: 'erased',
           nextAttemptAtIso: null,
+          leaseExpiresAtIso: null,
+          leaseOwner: null,
           erasedAtIso: nowIso,
         })
       }
