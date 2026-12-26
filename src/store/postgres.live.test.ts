@@ -1,16 +1,18 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import pg from 'pg'
+import { createPayloadKeyRing } from '../crypto/payload.ts'
 import { encryptSecret, generateMasterKey, sha256Hex } from '../crypto/secrets.ts'
 import { PostgresStore } from './postgres.ts'
 
 const databaseUrl = process.env.DATABASE_URL
 
 describe('PostgresStore live integration', { skip: !databaseUrl }, () => {
-  it('supports BYTEA raw bodies, concurrent idempotency, rule versioning, tenant isolation, retention purge, and GDPR erasure', async () => {
+  it('supports encrypted payloads, atomic replay/lease concurrency, idempotency, rule versioning, tenant isolation, retention purge, and GDPR erasure', async () => {
     const pool = new pg.Pool({ connectionString: databaseUrl })
-    const store = new PostgresStore(pool)
     const masterKey = generateMasterKey()
+    const keyRing = createPayloadKeyRing(masterKey)
+    const store = new PostgresStore(pool, keyRing)
     const suffix = Date.now().toString(36)
 
     try {
@@ -96,10 +98,46 @@ describe('PostgresStore live integration', { skip: !databaseUrl }, () => {
       const eventId = stored[0].eventId
       assert.ok(raceResults.every((r) => r.eventId === eventId))
 
+      // Verify PostgreSQL holds ciphertext only, never plaintext.
+      const rawDbRow = await pool.query(
+        `SELECT raw_body, raw_body_encrypted FROM webhook_events WHERE id = $1`,
+        [eventId],
+      )
+      assert.equal(rawDbRow.rows[0].raw_body, null)
+      assert.ok(String(rawDbRow.rows[0].raw_body_encrypted).startsWith('v2:'))
+      assert.ok(!String(rawDbRow.rows[0].raw_body_encrypted).includes('evt_race_1'))
+
       const persisted = await store.findEventForOwner(eventId, userA.id)
       assert.ok(persisted)
       assert.deepEqual(persisted.rawBody, raw)
       assert.equal(await store.findEventForOwner(eventId, userB.id), null)
+
+      // Concurrent worker claims on the same event must succeed for exactly one worker.
+      const claimNowIso = new Date(Date.now() + 1000).toISOString()
+      const [w1, w2] = await Promise.all([
+        store.listDueEvents(claimNowIso, 10, 30_000, 'pg-worker-1'),
+        store.listDueEvents(claimNowIso, 10, 30_000, 'pg-worker-2'),
+      ])
+      assert.equal(w1.length + w2.length, 1)
+      const activeOwner = (w1[0] ?? w2[0]).leaseOwner!
+
+      // Renewal works only for the active lease owner.
+      assert.equal(await store.renewEventLease(eventId, 'wrong-owner', claimNowIso, 30_000), false)
+      assert.equal(await store.renewEventLease(eventId, activeOwner, claimNowIso, 30_000), true)
+
+      // Replay while leased must return busy.
+      const busyReplay = await store.claimEventForReplay(eventId, userA.id, claimNowIso, 30_000, 'replay-1')
+      assert.deepEqual(busyReplay, { outcome: 'busy' })
+
+      // Recover after lease expires, then race two concurrent replays: only one wins.
+      const afterLeaseIso = new Date(Date.parse(claimNowIso) + 60_000).toISOString()
+      assert.ok((await store.recoverExpiredLeases(afterLeaseIso)) >= 1)
+      const [r1, r2] = await Promise.all([
+        store.claimEventForReplay(eventId, userA.id, afterLeaseIso, 30_000, 'replay-a'),
+        store.claimEventForReplay(eventId, userA.id, afterLeaseIso, 30_000, 'replay-b'),
+      ])
+      assert.equal([r1, r2].filter((r) => r.outcome === 'claimed').length, 1)
+      assert.equal([r1, r2].filter((r) => r.outcome === 'busy').length, 1)
 
       const ruleV1 = await store.createHealingRule({
         endpointId: endpoint.id,
@@ -150,7 +188,44 @@ describe('PostgresStore live integration', { skip: !databaseUrl }, () => {
         ruleId: ruleV2.id,
         attemptCount: 1,
         nextAttemptAtIso: null,
+        leaseExpiresAtIso: null,
+        leaseOwner: null,
       })
+
+      // Verify transformed_body is encrypted at rest and decrypted on read.
+      const transformedDbRow = await pool.query(
+        `SELECT transformed_body, transformed_body_encrypted FROM webhook_events WHERE id = $1`,
+        [eventId],
+      )
+      assert.equal(transformedDbRow.rows[0].transformed_body, null)
+      assert.ok(String(transformedDbRow.rows[0].transformed_body_encrypted).startsWith('v2:'))
+      assert.deepEqual(
+        (await store.findEventForOwner(eventId, userA.id))?.transformedBody,
+        { id: 'evt_race_1', totalAmount: 42 },
+      )
+
+      // Legacy plaintext row compatibility check.
+      const legacyRow = await pool.query(
+        `INSERT INTO webhook_events (
+           id, endpoint_id, owner_id, provider, content_type, safe_headers,
+           raw_body, raw_body_sha256, transformed_body, auth_method, status,
+           received_at, expires_at
+         ) VALUES (
+           gen_random_uuid(), $1, $2, 'stripe', 'application/json', '{}'::jsonb,
+           $3, $4, $5::jsonb, 'shared_secret', 'delivered',
+           now(), now() + interval '7 days'
+         ) RETURNING id`,
+        [
+          endpoint.id,
+          userA.id,
+          Buffer.from(raw),
+          sha256Hex(raw),
+          JSON.stringify({ id: 'evt_legacy', totalAmount: 42 }),
+        ],
+      )
+      const legacyEvent = await store.findEventById(String(legacyRow.rows[0].id))
+      assert.deepEqual(legacyEvent?.rawBody, raw)
+      assert.deepEqual(legacyEvent?.transformedBody, { id: 'evt_legacy', totalAmount: 42 })
 
       const expiredEv = await store.saveEvent({
         endpointId: endpoint.id,
@@ -166,9 +241,15 @@ describe('PostgresStore live integration', { skip: !databaseUrl }, () => {
       })
       const purged = await store.purgeExpiredEvents(new Date().toISOString())
       assert.ok(purged >= 1)
-      const purgedRow = await store.findEventById(expiredEv.eventId)
-      assert.equal(purgedRow?.status, 'erased')
-      assert.equal(purgedRow?.rawBody.byteLength, 0)
+      const purgedRaw = await pool.query(
+        `SELECT raw_body, raw_body_encrypted, transformed_body, transformed_body_encrypted
+         FROM webhook_events WHERE id = $1`,
+        [expiredEv.eventId],
+      )
+      assert.equal(purgedRaw.rows[0].raw_body, null)
+      assert.equal(purgedRaw.rows[0].raw_body_encrypted, null)
+      assert.equal(purgedRaw.rows[0].transformed_body, null)
+      assert.equal(purgedRaw.rows[0].transformed_body_encrypted, null)
 
       const userARef = sha256Hex(userA.id)
       const erased = await store.eraseUserAccount(userA.id, userARef, new Date().toISOString())

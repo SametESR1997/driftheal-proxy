@@ -5,6 +5,7 @@ import pg from 'pg'
 import { loadAiRuleSuggesterFromEnv } from './ai/suggest.ts'
 import { createApp } from './app.ts'
 import { loadTurnstileConfigFromEnv } from './auth/turnstile.ts'
+import { createPayloadKeyRing, parsePreviousMasterKeys } from './crypto/payload.ts'
 import { generateMasterKey, parseMasterKey } from './crypto/secrets.ts'
 import { processDueEvents } from './delivery/worker.ts'
 import { createBrevoPasswordResetSender, loadBrevoEmailConfigFromEnv } from './notify/email.ts'
@@ -28,12 +29,15 @@ const masterKey = process.env.DRIFTHEAL_MASTER_KEY
       return generateMasterKey()
     })()
 
+const previousMasterKeys = parsePreviousMasterKeys(process.env.DRIFTHEAL_PREVIOUS_MASTER_KEYS)
+const payloadKeyRing = createPayloadKeyRing(masterKey, previousMasterKeys)
+
 let store: DriftHealStore
 let pgPool: pg.Pool | null = null
 if (process.env.DATABASE_URL) {
   pgPool = new pg.Pool({ connectionString: normalizeDatabaseUrl(process.env.DATABASE_URL) })
   await pgPool.query('SELECT 1')
-  store = new PostgresStore(pgPool)
+  store = new PostgresStore(pgPool, payloadKeyRing)
 } else {
   console.warn('Warning: DATABASE_URL not set; using in-memory store for development')
   store = new MemoryStore()
