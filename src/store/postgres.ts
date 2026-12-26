@@ -8,6 +8,7 @@ import {
   encryptPayloadJson,
   type PayloadKeyRing,
 } from '../crypto/payload.ts'
+import { defaultMetrics } from '../observability/metrics.ts'
 import type { NewWebhookEvent } from '../webhook/ingest.ts'
 import type {
   AuditLogRecord,
@@ -91,14 +92,29 @@ export class PostgresStore implements DriftHealStore {
 
   constructor(pool: Pool | PgQueryable, keyRing: PayloadKeyRing) {
     this.keyRing = createPayloadKeyRing(keyRing.activeKey, keyRing.previousKeys)
+    const timedQuery = async (
+      fn: (text: string, values?: unknown[]) => Promise<PgQueryResult>,
+      text: string,
+      values?: unknown[],
+    ): Promise<PgQueryResult> => {
+      const start = Date.now()
+      try {
+        return await fn(text, values)
+      } finally {
+        defaultMetrics.observeDuration('driftheal_db_query_duration_ms', Date.now() - start)
+      }
+    }
     if ('connect' in pool && typeof pool.connect === 'function') {
       this.connector = pool
       this.pool = {
-        query: (text, values) => pool.query(text, values) as Promise<PgQueryResult>,
+        query: (text, values) =>
+          timedQuery((q, v) => pool.query(q, v) as Promise<PgQueryResult>, text, values),
       }
     } else {
       this.connector = null
-      this.pool = pool
+      this.pool = {
+        query: (text, values) => timedQuery((q, v) => pool.query(q, v), text, values),
+      }
     }
   }
 

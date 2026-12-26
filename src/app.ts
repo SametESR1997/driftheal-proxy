@@ -28,6 +28,8 @@ import { validateTargetUrlSyntax, type TargetUrlPolicy } from './delivery/ssrf.t
 import { processDueEvents, replayEvent, type DeliverFn } from './delivery/worker.ts'
 import { inferGoldenSchema, isValidJsonSchema, type JsonSchema } from './schema/drift.ts'
 import { createRateLimiter } from './middleware/rateLimit.ts'
+import { defaultLogger, sanitizeErrorCode, type Logger } from './observability/logger.ts'
+import { defaultMetrics, type MetricsRegistry } from './observability/metrics.ts'
 import type { DriftHealStore, EndpointMode, EndpointRecord, EventStatus, WebhookEventRecord } from './store/types.ts'
 import { runSafeJsonataTransform } from './transform/jsonata.ts'
 import { safeEqual, type EndpointAuthConfig, type Provider } from './webhook/auth.ts'
@@ -69,6 +71,10 @@ export interface AppConfig {
   trustProxy?: boolean
   authRateLimitMax?: number
   webhookRateLimitMax?: number
+  checkReady?: () => Promise<boolean>
+  metricsToken?: string
+  metrics?: MetricsRegistry
+  logger?: Logger
 }
 
 type AppEnv = {
@@ -196,6 +202,8 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
   const nowMs = config.nowMs ?? Date.now
   const secureCookies = config.secureCookies ?? false
   const trustProxy = config.trustProxy ?? false
+  const metrics = config.metrics ?? defaultMetrics
+  const logger = config.logger ?? defaultLogger
   const authRateLimit = createRateLimiter({
     windowMs: 60_000,
     maxRequests: config.authRateLimitMax ?? 20,
@@ -249,10 +257,42 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
     if (err instanceof HTTPException) {
       return err.getResponse()
     }
+    logger.error({
+      component: 'http',
+      operation: 'request',
+      requestId: c.get('requestId'),
+      outcome: 'error',
+      errorCode: sanitizeErrorCode(err),
+    })
     return c.json({ status: 'error', reason: 'internal_error' }, 500)
   })
 
   app.get('/health', (c) => c.json({ status: 'ok' }))
+
+  app.get('/ready', async (c) => {
+    if (!config.checkReady) {
+      return c.json({ status: 'ready' })
+    }
+    try {
+      const ok = await config.checkReady()
+      return ok ? c.json({ status: 'ready' }) : c.json({ status: 'not_ready' }, 503)
+    } catch {
+      return c.json({ status: 'not_ready' }, 503)
+    }
+  })
+
+  app.get('/metrics', (c) => {
+    if (!config.metricsToken) {
+      return c.json({ error: 'metrics_disabled' }, 404)
+    }
+    const authHeader = c.req.header('authorization') ?? ''
+    const expected = `Bearer ${config.metricsToken}`
+    if (!safeEqual(authHeader, expected)) {
+      return c.json({ error: 'unauthorized' }, 401)
+    }
+    c.header('content-type', 'text/plain; version=0.0.4; charset=utf-8')
+    return c.body(metrics.formatPrometheus())
+  })
 
   // Public webhook ingress: raw bytes are read before any JSON parsing or auth middleware.
   app.post(
@@ -284,6 +324,7 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
       }
 
       const rawBody = new Uint8Array(await c.req.arrayBuffer())
+      const ingestStart = Date.now()
       const result = await ingestWebhook({
         endpoint: {
           id: record.id,
@@ -299,6 +340,28 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
         nowMs: nowMs(),
       })
 
+      if (result.status === 202 || result.status === 200) {
+        metrics.incCounter('driftheal_webhooks_received_total', {
+          provider: record.provider,
+          outcome: result.body.status,
+        })
+      } else if (result.status === 401 || result.status === 500) {
+        metrics.incCounter('driftheal_auth_failures_total', {
+          provider: record.provider,
+          error_code: result.body.reason,
+        })
+      }
+      logger.info({
+        component: 'webhook',
+        operation: 'ingest',
+        requestId: c.get('requestId'),
+        eventId: 'eventId' in result.body ? result.body.eventId : undefined,
+        outcome: result.status === 202 ? 'accepted' : result.status === 200 ? 'duplicate' : 'rejected',
+        durationMs: Date.now() - ingestStart,
+        errorCode: 'reason' in result.body ? result.body.reason : undefined,
+        meta: { provider: record.provider, status: result.status },
+      })
+
       if (result.status === 202) {
         if (config.processImmediately) {
           await processDueEvents({
@@ -309,6 +372,8 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
             suggestRule: config.suggestRule,
             notifyDrift: config.notifyDrift,
             nowMs,
+            metrics,
+            logger,
           })
         } else {
           config.onEventAccepted?.()
@@ -787,10 +852,14 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
       suggestRule: config.suggestRule,
       notifyDrift: config.notifyDrift,
       nowMs,
+      metrics,
+      logger,
     })
     if (!res.ok) {
+      metrics.incCounter('driftheal_replays_total', { outcome: res.reason })
       return c.json({ error: res.reason }, res.reason === 'not_found' ? 404 : 409)
     }
+    metrics.incCounter('driftheal_replays_total', { outcome: res.outcome })
     return c.json(res)
   })
 

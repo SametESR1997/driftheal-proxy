@@ -1,5 +1,7 @@
 import type { RuleSuggester } from '../ai/suggest.ts'
 import { decryptSecret, sha256Hex } from '../crypto/secrets.ts'
+import { defaultLogger, type Logger } from '../observability/logger.ts'
+import { defaultMetrics, type MetricsRegistry } from '../observability/metrics.ts'
 import type { DriftNotifier } from '../notify/telegram.ts'
 import {
   evaluateDeterministicAutoHeal,
@@ -32,6 +34,8 @@ export interface WorkerOptions {
   suggestRule?: RuleSuggester
   notifyDrift?: DriftNotifier
   nowMs?: () => number
+  metrics?: MetricsRegistry
+  logger?: Logger
 }
 
 const DEFAULT_MAX_ATTEMPTS = 5
@@ -58,6 +62,9 @@ export async function processSingleEvent(
   const nowMs = getNowMs()
   const nowIso = new Date(nowMs).toISOString()
   const deliver = options.deliver ?? deliverWebhookSafely
+  const metrics = options.metrics ?? defaultMetrics
+  const logger = options.logger ?? defaultLogger
+  const workerStart = Date.now()
 
   const clearedLease = { leaseExpiresAtIso: null, leaseOwner: null } as const
 
@@ -253,6 +260,19 @@ export async function processSingleEvent(
             ...clearedLease,
             lastError: 'schema_drift',
           })
+          metrics.incCounter('driftheal_schema_drift_total', {
+            provider: event.provider,
+            mode: endpoint.mode,
+          })
+          metrics.observeDuration('driftheal_worker_processing_duration_ms', Date.now() - workerStart)
+          logger.info({
+            component: 'worker',
+            operation: 'process_event',
+            eventId: event.id,
+            outcome: 'drift_detected',
+            durationMs: Date.now() - workerStart,
+            meta: { provider: event.provider, mode: endpoint.mode },
+          })
           return 'drift_detected'
         }
 
@@ -262,6 +282,10 @@ export async function processSingleEvent(
           goldenSchema: endpoint.goldenSchema,
         })
         if (!transform.ok) {
+          metrics.incCounter('driftheal_transform_errors_total', {
+            provider: event.provider,
+            error_code: transform.reason,
+          })
           await store.updateEvent(event.id, {
             status: 'drift_detected',
             schemaFingerprint: fingerprint,
@@ -316,6 +340,7 @@ export async function processSingleEvent(
       targetSecret,
       policy: options.urlPolicy,
     })
+    metrics.observeDuration('driftheal_delivery_duration_ms', delivery.durationMs)
 
     await store.recordDeliveryAttempt({
       eventId: event.id,
@@ -339,8 +364,26 @@ export async function processSingleEvent(
         ...clearedLease,
         lastError: null,
       })
+      metrics.incCounter('driftheal_deliveries_succeeded_total', {
+        provider: event.provider,
+        mode: endpoint.mode,
+      })
+      metrics.observeDuration('driftheal_worker_processing_duration_ms', Date.now() - workerStart)
+      logger.info({
+        component: 'worker',
+        operation: 'process_event',
+        eventId: event.id,
+        outcome: 'delivered',
+        durationMs: Date.now() - workerStart,
+        meta: { provider: event.provider, attemptNumber },
+      })
       return 'delivered'
     }
+
+    metrics.incCounter('driftheal_deliveries_failed_total', {
+      provider: event.provider,
+      error_code: delivery.errorCode ?? 'delivery_failed',
+    })
 
     if (attemptNumber >= maxAttempts) {
       await store.updateEvent(event.id, {
@@ -353,6 +396,20 @@ export async function processSingleEvent(
         nextAttemptAtIso: null,
         ...clearedLease,
         lastError: delivery.errorCode ?? 'delivery_failed',
+      })
+      metrics.incCounter('driftheal_dlq_total', {
+        provider: event.provider,
+        error_code: delivery.errorCode ?? 'delivery_failed',
+      })
+      metrics.observeDuration('driftheal_worker_processing_duration_ms', Date.now() - workerStart)
+      logger.warn({
+        component: 'worker',
+        operation: 'process_event',
+        eventId: event.id,
+        outcome: 'dlq',
+        durationMs: Date.now() - workerStart,
+        errorCode: delivery.errorCode ?? 'delivery_failed',
+        meta: { provider: event.provider, attemptNumber },
       })
       return 'dlq'
     }
@@ -369,6 +426,11 @@ export async function processSingleEvent(
       ...clearedLease,
       lastError: delivery.errorCode ?? 'delivery_failed',
     })
+    metrics.incCounter('driftheal_retries_total', {
+      provider: event.provider,
+      error_code: delivery.errorCode ?? 'delivery_failed',
+    })
+    metrics.observeDuration('driftheal_worker_processing_duration_ms', Date.now() - workerStart)
     return 'retrying'
   } finally {
     if (heartbeat) clearInterval(heartbeat)

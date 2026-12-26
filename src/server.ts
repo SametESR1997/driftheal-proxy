@@ -11,6 +11,8 @@ import { processDueEvents } from './delivery/worker.ts'
 import { createBrevoPasswordResetSender, loadBrevoEmailConfigFromEnv } from './notify/email.ts'
 import { createTelegramNotifier, loadTelegramConfigFromEnv } from './notify/telegram.ts'
 import { normalizeDatabaseUrl } from './db/config.ts'
+import { defaultLogger, sanitizeErrorCode } from './observability/logger.ts'
+import { defaultMetrics } from './observability/metrics.ts'
 import { MemoryStore } from './store/memory.ts'
 import { PostgresStore } from './store/postgres.ts'
 import type { DriftHealStore } from './store/types.ts'
@@ -92,7 +94,14 @@ const runWorker = async () => {
         notifyDrift,
       })
       hasImmediateWork = result.processed > 0
-    } catch {
+      defaultMetrics.setQueueDepth(result.retrying)
+    } catch (err) {
+      logger.error({
+        component: 'worker',
+        operation: 'poll',
+        outcome: 'error',
+        errorCode: sanitizeErrorCode(err),
+      })
       hasImmediateWork = false
     } finally {
       workerRunning = false
@@ -109,6 +118,9 @@ const runWorker = async () => {
   }
 }
 
+const logger = defaultLogger
+const metricsToken = process.env.METRICS_TOKEN?.trim() || undefined
+
 const app = createApp({
   store,
   masterKey,
@@ -120,6 +132,15 @@ const app = createApp({
   telegram,
   turnstile,
   sendPasswordResetEmail,
+  metricsToken,
+  metrics: defaultMetrics,
+  logger,
+  checkReady: pgPool
+    ? async () => {
+        await pgPool.query('SELECT 1')
+        return true
+      }
+    : undefined,
   onEventAccepted: () => {
     void runWorker()
   },
