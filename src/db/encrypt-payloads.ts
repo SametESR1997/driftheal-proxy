@@ -141,10 +141,10 @@ async function main() {
           if (!dryRun) {
             await client.query(
               `UPDATE webhook_events
-               SET raw_body_encrypted = $2,
-                   raw_body = CASE WHEN $2 IS NOT NULL THEN NULL ELSE raw_body END,
-                   transformed_body_encrypted = $3,
-                   transformed_body = CASE WHEN $3 IS NOT NULL THEN NULL ELSE transformed_body END
+               SET raw_body_encrypted = $2::text,
+                   raw_body = CASE WHEN $2::text IS NOT NULL THEN NULL ELSE raw_body END,
+                   transformed_body_encrypted = $3::text,
+                   transformed_body = CASE WHEN $3::text IS NOT NULL THEN NULL ELSE transformed_body END
                WHERE id = $1`,
               [eventId, nextRawEnc, nextTransformedEnc],
             )
