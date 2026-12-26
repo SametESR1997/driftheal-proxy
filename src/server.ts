@@ -16,11 +16,12 @@ import { defaultMetrics } from './observability/metrics.ts'
 import { MemoryStore } from './store/memory.ts'
 import { PostgresStore } from './store/postgres.ts'
 import type { DriftHealStore } from './store/types.ts'
+import { closeJsonataWorkerPool } from './transform/jsonata.ts'
 
 const port = Number(process.env.PORT ?? 3000)
 const isProd = process.env.NODE_ENV === 'production'
 const allowHttpForDev = !isProd && process.env.ALLOW_HTTP_TARGETS === '1'
-// Default to maintenance mode in production until v0.2.1 data-loss fixes are released.
+// Default to maintenance mode in production unless the deployment explicitly sets MAINTENANCE_MODE=0.
 const maintenanceMode =
   process.env.MAINTENANCE_MODE === undefined ? isProd : process.env.MAINTENANCE_MODE === '1'
 const logger = defaultLogger
@@ -257,7 +258,8 @@ if (maintenanceMode) {
       const drain = activeWorkerPromise
         ? Promise.race([activeWorkerPromise, new Promise((resolve) => setTimeout(resolve, 5000))])
         : Promise.resolve()
-      void drain.finally(() => {
+      void drain.finally(async () => {
+        await closeJsonataWorkerPool()
         if (pgPool) {
           void pgPool.end().finally(() => process.exit(0))
         } else {

@@ -50,13 +50,14 @@ Destination Service
 - **Optional Telegram alerts & inline approval**: Masked drift notifications with fail-closed callback verification (`X-Telegram-Bot-Api-Secret-Token` + `chat_id` check + idempotent state transition).
 - **Optional Turnstile & Brevo password reset**: Confirm-password validation on Sign Up and Reset Password, optional Cloudflare Turnstile bot protection on authentication endpoints, and optional Brevo 6-digit email password reset codes (hashed at rest, 10 min TTL, single-use, anti-enumeration).
 - **SSRF & privacy controls**: HTTPS-only destination policy by default, private/loopback/link-local/metadata IP blocking (IPv4 & IPv6), DNS pinning against rebinding, blocked `3xx` redirects, AES-256-GCM secret encryption, `scrypt` password hashing, opaque `HttpOnly` session cookies, PII masking, retention purging, and account erasure (`NULL`-based erasure + pseudonymized `audit_logs`).
+- **Endpoint-level privacy controls**: Configure custom JSON Pointer `maskPaths` when creating or editing an endpoint, including wildcard segments such as `/users/*/nationalId`.
 - **Responsive React 19 PWA dashboard**: Mobile bottom navigation and desktop sidebar layout with Endpoints, Events (status filter, delivery attempts, replay), Rules (sandbox testing, approve/reject), and Privacy controls.
 
 ## Tech Stack
 
 - **API**: TypeScript, Hono v5, `@hono/node-server`
 - **Database**: PostgreSQL (tested with PostgreSQL 18 and Neon serverless Postgres with pooled/direct URLs)
-- **Schema & Transforms**: Ajv 2020-12, JSONata inside isolated Node `worker_threads`
+- **Schema & Transforms**: Ajv 2020-12, JSONata inside a bounded pool of isolated Node `worker_threads`
 - **Frontend**: React 19, Vite, Progressive Web App (`manifest.webmanifest` + shell-only service worker)
 - **Package Manager**: `pnpm`
 
@@ -114,7 +115,9 @@ The live PostgreSQL integration test (`src/store/postgres.live.test.ts`) runs au
 | `DRIFTHEAL_PREVIOUS_MASTER_KEYS` | Optional | Comma-separated previous 32-byte master keys (hex or base64) for zero-downtime payload key rotation |
 | `DATABASE_URL` | No | PostgreSQL pooled URL (`sslmode=verify-full` recommended). Omit for in-memory dev mode |
 | `DATABASE_URL_UNPOOLED` | Migrations | Direct (non-pooled) PostgreSQL URL used by `pnpm run db:migrate` and `pnpm run db:encrypt-payloads` |
-| `WORKER_POLL_INTERVAL_MS`, `WORKER_LEASE_MS` | No | Worker polling interval (default `15000` ms) and lease duration (default `60000` ms) |
+| `WORKER_LEASE_MS` | No | Delivery worker lease duration (default `60000` ms) |
+| `WORKER_IDLE_RECOVERY_INTERVAL_MS` | No | Optional idle recovery sweep; `0` leaves the worker asleep when the queue is empty |
+| `JSONATA_WORKER_POOL_SIZE` | No | JSONata worker count (`1`–`4`, default `2`), with a `32 MB` old-generation memory cap per worker and up to `32` queued transforms |
 | `LOG_LEVEL`, `LOG_FORMAT` | No | Structured log level (`DEBUG`/`INFO`/`WARN`/`ERROR`) and format (`json`/`text`) |
 | `METRICS_TOKEN` | Optional | Bearer token enabling `GET /metrics` (returns `404` when unset) |
 | `TRUST_PROXY` | Behind proxy | Set to `1` when behind a trusted reverse proxy setting `X-Forwarded-For` |
@@ -163,7 +166,7 @@ src/middleware/          Privacy-aware in-memory rate limiter
 src/notify/              Optional Telegram alerts/callbacks & Brevo email sender
 src/schema/              Ajv 2020-12 Golden Schema inference & drift detection
 src/store/               Store contract, MemoryStore, PostgresStore
-src/transform/           Isolated worker_threads JSONata runner
+src/transform/           Bounded worker_threads JSONata pool and sandbox runner
 src/webhook/             Provider verification, PII masking, raw-byte ingestion
 web/                     Mobile-first & desktop-responsive React 19 PWA
 ```

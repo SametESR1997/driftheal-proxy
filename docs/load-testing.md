@@ -31,7 +31,7 @@ node scripts/load-test.ts --full
 
 1. **Webhook ingestion (`webhook_ingestion`)**: valid payloads (`202`), invalid secrets (`401`), oversized bodies (`413`), and duplicate idempotency keys (`200`) executed concurrently.
 2. **Delivery worker (`delivery_worker_rounds`)**: batched draining with `200` and `500` responses, exponential backoff retry, and DLQ transition.
-3. **JSONata worker thread runner (`jsonata_sandbox`)**: valid transform, forbidden function rejection (`$eval`), and post-transform schema validation failure.
+3. **JSONata worker thread pool (`jsonata_sandbox`)**: valid transform, forbidden function rejection (`$eval`), and post-transform schema validation failure. The benchmark includes warm workers after the first transform.
 4. **Database cleanup**: when `DATABASE_URL` is set, test data is erased via `eraseUserAccount()` after measurements complete.
 
 ## Interpreting Results
@@ -44,6 +44,6 @@ The script outputs JSON containing:
 
 Typical bottlenecks to watch:
 
-- **Worker thread startup overhead** in `jsonata_sandbox`: each transform spawns a short-lived Node.js `worker_threads` worker for memory/timeout isolation (`32 MB` old-gen cap). Under high drift volume, caching compiled expressions or using a bounded worker pool would reduce latency.
+- **JSONata pool saturation**: the default pool uses two persistent workers and accepts up to 32 queued transforms. Tune `JSONATA_WORKER_POOL_SIZE` from `1` to `4` only after measuring CPU and memory on the target instance; each worker has a `32 MB` old-generation cap. A full queue surfaces as a retryable busy result in worker delivery.
 - **PostgreSQL connection pool sizing** under `--full` with high concurrency: adjust `pg.Pool` `max` relative to database plan limits.
 - **Per-event encryption overhead**: AES-256-GCM encryption runs once per insert/update; CPU cost scales linearly with payload size.

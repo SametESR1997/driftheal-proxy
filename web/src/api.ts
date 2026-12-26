@@ -15,6 +15,7 @@ export interface Endpoint {
   targetSecretConfigured: boolean
   mode: 'safe' | 'auto_heal'
   goldenSchema: Record<string, unknown> | null
+  maskPaths: string[]
   active: boolean
   retentionDays: number
 }
@@ -127,6 +128,7 @@ export const api = {
     targetUrl: string
     mode: Endpoint['mode']
     auth: Record<string, unknown>
+    maskPaths: string[]
   }) => request<{ endpoint: Endpoint }>('/api/endpoints', { method: 'POST', body: JSON.stringify(payload) }),
   inferSchema: (endpointId: string, samples: unknown[]) =>
     request<{ suggestedSchema: Record<string, unknown> }>(`/api/endpoints/${endpointId}/schema/infer`, {
@@ -148,10 +150,10 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify({ mode }),
     }),
-  updateEndpointTarget: (endpointId: string, targetUrl: string) =>
+  updateEndpointSettings: (endpointId: string, targetUrl: string, maskPaths: string[]) =>
     request<{ endpoint: Endpoint }>(`/api/endpoints/${endpointId}`, {
       method: 'PATCH',
-      body: JSON.stringify({ targetUrl }),
+      body: JSON.stringify({ targetUrl, maskPaths }),
     }),
   deleteEndpoint: (endpointId: string) =>
     request<{ status: string }>(`/api/endpoints/${endpointId}`, { method: 'DELETE' }),
