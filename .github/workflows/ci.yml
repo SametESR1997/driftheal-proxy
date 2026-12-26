@@ -41,4 +41,5 @@ jobs:
       - run: pnpm run typecheck
       - run: pnpm run lint
       - run: pnpm test
+      - run: pnpm run test:load
       - run: pnpm run build:web
