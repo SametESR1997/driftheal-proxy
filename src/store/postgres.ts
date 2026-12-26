@@ -3,6 +3,7 @@ import type { Pool, PoolClient } from 'pg'
 import type { NewWebhookEvent } from '../webhook/ingest.ts'
 import type {
   AuditLogRecord,
+  ClaimEventResult,
   CreateEndpointInput,
   CreateRuleInput,
   DeliveryAttemptRecord,
@@ -77,6 +78,10 @@ const mapEvent = (row: Record<string, unknown>): WebhookEventRecord => ({
   nextAttemptAtIso: row.next_attempt_at
     ? new Date(row.next_attempt_at as string | Date).toISOString()
     : null,
+  leaseExpiresAtIso: row.lease_expires_at
+    ? new Date(row.lease_expires_at as string | Date).toISOString()
+    : null,
+  leaseOwner: (row.lease_owner as string | null) ?? null,
   lastError: (row.last_error as string | null) ?? null,
   receivedAtIso: new Date(row.received_at as string | Date).toISOString(),
   expiresAtIso: new Date(row.expires_at as string | Date).toISOString(),
@@ -466,26 +471,110 @@ export class PostgresStore implements DriftHealStore {
     return rows[0] ? mapEvent(rows[0]) : null
   }
 
-  async listDueEvents(nowIso: string, limit: number): Promise<WebhookEventRecord[]> {
-    // Atomically claim rows with a 60s lease so concurrent workers cannot double-deliver.
+  async listDueEvents(
+    nowIso: string,
+    limit: number,
+    leaseMs = 60_000,
+    leaseOwner: string = randomUUID(),
+  ): Promise<WebhookEventRecord[]> {
+    const leaseSeconds = Math.max(1, Math.ceil(leaseMs / 1000))
+    // Atomically claim rows using dedicated lease columns so next_attempt_at tracks retry schedule only.
     const { rows } = await this.pool.query(
       `WITH due AS (
          SELECT id FROM webhook_events
          WHERE status IN ('accepted', 'retrying')
-           AND next_attempt_at IS NOT NULL
-           AND next_attempt_at <= $1::timestamptz
-         ORDER BY next_attempt_at ASC
+           AND (next_attempt_at IS NULL OR next_attempt_at <= $1::timestamptz)
+           AND (lease_expires_at IS NULL OR lease_expires_at <= $1::timestamptz)
+         ORDER BY next_attempt_at ASC NULLS FIRST
          LIMIT $2
          FOR UPDATE SKIP LOCKED
        )
        UPDATE webhook_events w
-       SET next_attempt_at = $1::timestamptz + interval '60 seconds'
+       SET lease_expires_at = $1::timestamptz + make_interval(secs => $3),
+           lease_owner = $4
        FROM due
        WHERE w.id = due.id
        RETURNING w.*`,
-      [nowIso, limit],
+      [nowIso, limit, leaseSeconds, leaseOwner],
     )
     return rows.map(mapEvent)
+  }
+
+  async claimEventForReplay(
+    eventId: string,
+    ownerId: string,
+    nowIso: string,
+    leaseMs = 60_000,
+    leaseOwner: string = randomUUID(),
+  ): Promise<ClaimEventResult> {
+    if (!isUuid(eventId) || !isUuid(ownerId)) {
+      return { outcome: 'not_found' }
+    }
+    const leaseSeconds = Math.max(1, Math.ceil(leaseMs / 1000))
+    const { rows } = await this.pool.query(
+      `UPDATE webhook_events
+       SET status = 'accepted',
+           next_attempt_at = $3::timestamptz,
+           lease_expires_at = $3::timestamptz + make_interval(secs => $4),
+           lease_owner = $5,
+           last_error = NULL
+       WHERE id = $1
+         AND owner_id = $2
+         AND status <> 'erased'
+         AND raw_body IS NOT NULL
+         AND octet_length(raw_body) > 0
+         AND (lease_expires_at IS NULL OR lease_expires_at <= $3::timestamptz)
+       RETURNING *`,
+      [eventId, ownerId, nowIso, leaseSeconds, leaseOwner],
+    )
+    if (rows[0]) {
+      return { outcome: 'claimed', event: mapEvent(rows[0]) }
+    }
+    const check = await this.pool.query(
+      `SELECT status, (raw_body IS NULL OR octet_length(raw_body) = 0) AS is_empty
+       FROM webhook_events
+       WHERE id = $1 AND owner_id = $2
+       LIMIT 1`,
+      [eventId, ownerId],
+    )
+    if (!check.rows[0]) return { outcome: 'not_found' }
+    if (check.rows[0].status === 'erased' || Boolean(check.rows[0].is_empty)) {
+      return { outcome: 'erased' }
+    }
+    return { outcome: 'busy' }
+  }
+
+  async renewEventLease(
+    eventId: string,
+    leaseOwner: string,
+    nowIso: string,
+    leaseMs: number,
+  ): Promise<boolean> {
+    if (!isUuid(eventId)) return false
+    const leaseSeconds = Math.max(1, Math.ceil(leaseMs / 1000))
+    const res = await this.pool.query(
+      `UPDATE webhook_events
+       SET lease_expires_at = $3::timestamptz + make_interval(secs => $4)
+       WHERE id = $1
+         AND lease_owner = $2
+         AND status IN ('accepted', 'retrying')`,
+      [eventId, leaseOwner, nowIso, leaseSeconds],
+    )
+    return Boolean(res.rowCount)
+  }
+
+  async recoverExpiredLeases(nowIso: string): Promise<number> {
+    const res = await this.pool.query(
+      `UPDATE webhook_events
+       SET lease_expires_at = NULL,
+           lease_owner = NULL,
+           next_attempt_at = COALESCE(next_attempt_at, $1::timestamptz)
+       WHERE status IN ('accepted', 'retrying')
+         AND lease_expires_at IS NOT NULL
+         AND lease_expires_at <= $1::timestamptz`,
+      [nowIso],
+    )
+    return res.rowCount ?? 0
   }
 
   async updateEvent(eventId: string, patch: Parameters<DriftHealStore['updateEvent']>[1]): Promise<void> {
@@ -506,6 +595,8 @@ export class PostgresStore implements DriftHealStore {
     if (patch.ruleId !== undefined) push('rule_id', patch.ruleId)
     if (patch.attemptCount !== undefined) push('attempt_count', patch.attemptCount)
     if (patch.nextAttemptAtIso !== undefined) push('next_attempt_at', patch.nextAttemptAtIso)
+    if (patch.leaseExpiresAtIso !== undefined) push('lease_expires_at', patch.leaseExpiresAtIso)
+    if (patch.leaseOwner !== undefined) push('lease_owner', patch.leaseOwner)
     if (patch.lastError !== undefined) push('last_error', patch.lastError)
     if (fields.length === 0) return
 
@@ -709,6 +800,7 @@ export class PostgresStore implements DriftHealStore {
       `UPDATE webhook_events
        SET raw_body = NULL, transformed_body = NULL, safe_headers = '{}'::jsonb,
            drift_summary = NULL, status = 'erased', next_attempt_at = NULL,
+           lease_expires_at = NULL, lease_owner = NULL,
            erased_at = $1::timestamptz
        WHERE status <> 'erased' AND expires_at <= $1::timestamptz`,
       [nowIso],
@@ -739,6 +831,7 @@ export class PostgresStore implements DriftHealStore {
         `UPDATE webhook_events
          SET raw_body = NULL, transformed_body = NULL, safe_headers = '{}'::jsonb,
              drift_summary = NULL, status = 'erased', next_attempt_at = NULL,
+             lease_expires_at = NULL, lease_owner = NULL,
              erased_at = $2::timestamptz
          WHERE owner_id = $1`,
         [userId, nowIso],

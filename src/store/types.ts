@@ -86,6 +86,8 @@ export interface WebhookEventRecord extends NewWebhookEvent {
   status: EventStatus
   attemptCount: number
   nextAttemptAtIso: string | null
+  leaseExpiresAtIso: string | null
+  leaseOwner: string | null
   lastError: string | null
   expiresAtIso: string
   erasedAtIso: string | null
@@ -134,6 +136,10 @@ export interface CreateRuleInput {
   status: HealingRuleStatus
 }
 
+export type ClaimEventResult =
+  | { outcome: 'claimed'; event: WebhookEventRecord }
+  | { outcome: 'not_found' | 'erased' | 'busy' }
+
 export interface DriftHealStore extends WebhookStore {
   createUser(input: { email: string; name: string; passwordHash: string }): Promise<UserRecord>
   findUserByEmail(email: string): Promise<UserRecord | null>
@@ -174,7 +180,26 @@ export interface DriftHealStore extends WebhookStore {
   listEventsForOwner(ownerId: string, filter?: { endpointId?: string; status?: EventStatus; limit?: number }): Promise<WebhookEventRecord[]>
   findEventForOwner(eventId: string, ownerId: string): Promise<WebhookEventRecord | null>
   findEventById(eventId: string): Promise<WebhookEventRecord | null>
-  listDueEvents(nowIso: string, limit: number): Promise<WebhookEventRecord[]>
+  listDueEvents(
+    nowIso: string,
+    limit: number,
+    leaseMs?: number,
+    leaseOwner?: string,
+  ): Promise<WebhookEventRecord[]>
+  claimEventForReplay(
+    eventId: string,
+    ownerId: string,
+    nowIso: string,
+    leaseMs?: number,
+    leaseOwner?: string,
+  ): Promise<ClaimEventResult>
+  renewEventLease(
+    eventId: string,
+    leaseOwner: string,
+    nowIso: string,
+    leaseMs: number,
+  ): Promise<boolean>
+  recoverExpiredLeases(nowIso: string): Promise<number>
   updateEvent(
     eventId: string,
     patch: Partial<{
@@ -185,6 +210,8 @@ export interface DriftHealStore extends WebhookStore {
       ruleId: string | null
       attemptCount: number
       nextAttemptAtIso: string | null
+      leaseExpiresAtIso: string | null
+      leaseOwner: string | null
       lastError: string | null
     }>,
   ): Promise<void>

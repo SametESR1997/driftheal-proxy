@@ -39,12 +39,21 @@ if (process.env.DATABASE_URL) {
   store = new MemoryStore()
 }
 
+const rawPollMs = Number(process.env.WORKER_POLL_INTERVAL_MS ?? 15_000)
+const workerPollIntervalMs =
+  Number.isFinite(rawPollMs) && rawPollMs >= 1_000 ? Math.floor(rawPollMs) : 15_000
+const rawLeaseMs = Number(process.env.WORKER_LEASE_MS ?? 60_000)
+const workerLeaseMs =
+  Number.isFinite(rawLeaseMs) && rawLeaseMs >= 5_000 ? Math.floor(rawLeaseMs) : 60_000
+
+let shuttingDown = false
 let workerRunning = false
 let workerRescheduleTimer: NodeJS.Timeout | null = null
 let workerPendingKick = false
+let activeWorkerPromise: Promise<void> | null = null
 
 const scheduleWorker = (delayMs: number) => {
-  if (workerRescheduleTimer) return
+  if (shuttingDown || workerRescheduleTimer) return
   workerRescheduleTimer = setTimeout(() => {
     workerRescheduleTimer = null
     void runWorker()
@@ -52,7 +61,6 @@ const scheduleWorker = (delayMs: number) => {
   workerRescheduleTimer.unref()
 }
 
-// Drain queued work on demand instead of polling 24/7 so Neon can scale to zero when idle.
 const suggestRule = loadAiRuleSuggesterFromEnv()
 const telegram = loadTelegramConfigFromEnv()
 const notifyDrift = telegram ? createTelegramNotifier(telegram) : undefined
@@ -61,32 +69,39 @@ const brevoConfig = loadBrevoEmailConfigFromEnv()
 const sendPasswordResetEmail = brevoConfig ? createBrevoPasswordResetSender(brevoConfig) : undefined
 
 const runWorker = async () => {
+  if (shuttingDown) return
   if (workerRunning) {
     workerPendingKick = true
     return
   }
   workerRunning = true
-  let hasMoreWork = false
-  try {
-    const result = await processDueEvents({
-      store,
-      masterKey,
-      urlPolicy: { allowHttpForDev },
-      suggestRule,
-      notifyDrift,
-    })
-    hasMoreWork = result.processed > 0 || result.retrying > 0
-  } catch {
-    hasMoreWork = true
-  } finally {
-    workerRunning = false
-  }
+  let hasImmediateWork = false
+  const work = (async () => {
+    try {
+      await store.recoverExpiredLeases(new Date().toISOString())
+      const result = await processDueEvents({
+        store,
+        masterKey,
+        leaseMs: workerLeaseMs,
+        urlPolicy: { allowHttpForDev },
+        suggestRule,
+        notifyDrift,
+      })
+      hasImmediateWork = result.processed > 0
+    } catch {
+      hasImmediateWork = false
+    } finally {
+      workerRunning = false
+      activeWorkerPromise = null
+    }
+  })()
+  activeWorkerPromise = work
+  await work
 
-  if (workerPendingKick) {
+  if (shuttingDown) return
+  if (workerPendingKick || hasImmediateWork) {
     workerPendingKick = false
     scheduleWorker(100)
-  } else if (hasMoreWork) {
-    scheduleWorker(5_000)
   }
 }
 
@@ -111,7 +126,17 @@ if (existsSync('dist/public/index.html')) {
   app.get('*', serveStatic({ path: './dist/public/index.html' }))
 }
 
-scheduleWorker(500)
+// Recover abandoned leases on startup and poll on a bounded interval so retries always run.
+const recoveredAtStartup = await store.recoverExpiredLeases(new Date().toISOString())
+if (recoveredAtStartup > 0) {
+  console.log(`Recovered ${recoveredAtStartup} expired event lease(s) on startup`)
+}
+scheduleWorker(250)
+
+const workerPollTimer = setInterval(() => {
+  void runWorker()
+}, workerPollIntervalMs)
+workerPollTimer.unref()
 
 const retentionTimer = setInterval(() => {
   void store.purgeExpiredEvents(new Date().toISOString())
@@ -123,14 +148,22 @@ const server = serve({ fetch: app.fetch, port, hostname: '0.0.0.0' }, (info) => 
 })
 
 const shutdown = () => {
+  if (shuttingDown) return
+  shuttingDown = true
   if (workerRescheduleTimer) clearTimeout(workerRescheduleTimer)
+  clearInterval(workerPollTimer)
   clearInterval(retentionTimer)
   server.close(() => {
-    if (pgPool) {
-      void pgPool.end().finally(() => process.exit(0))
-    } else {
-      process.exit(0)
-    }
+    const drain = activeWorkerPromise
+      ? Promise.race([activeWorkerPromise, new Promise((resolve) => setTimeout(resolve, 5000))])
+      : Promise.resolve()
+    void drain.finally(() => {
+      if (pgPool) {
+        void pgPool.end().finally(() => process.exit(0))
+      } else {
+        process.exit(0)
+      }
+    })
   })
 }
 process.once('SIGTERM', shutdown)

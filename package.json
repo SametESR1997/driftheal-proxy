@@ -11,7 +11,7 @@
     "db:migrate": "node --env-file-if-exists=.env.local src/db/migrate.ts",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.web.json --noEmit",
     "lint": "eslint src web",
-    "test": "node --test src/webhook/ingest.test.ts src/webhook/providers.test.ts src/crypto/secrets.test.ts src/auth/security.test.ts src/schema/transform.test.ts src/ai/suggest.test.ts src/notify/telegram.test.ts src/delivery/ssrf.test.ts src/store/postgres.test.ts src/store/postgres.live.test.ts src/app.test.ts"
+    "test": "node --test src/webhook/ingest.test.ts src/webhook/providers.test.ts src/crypto/secrets.test.ts src/auth/security.test.ts src/schema/transform.test.ts src/ai/suggest.test.ts src/notify/telegram.test.ts src/delivery/ssrf.test.ts src/delivery/worker.test.ts src/store/postgres.test.ts src/store/postgres.live.test.ts src/app.test.ts"
   },
   "dependencies": {
     "@hono/node-server": "^2.2.0",
