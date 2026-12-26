@@ -238,6 +238,7 @@ export class MemoryStore implements DriftHealStore {
       schemaFingerprint: null,
       driftSummary: null,
       ruleId: null,
+      healDecision: null,
       status: 'accepted',
       attemptCount: 0,
       nextAttemptAtIso: event.receivedAtIso,
@@ -401,6 +402,7 @@ export class MemoryStore implements DriftHealStore {
     const record: HealingRuleRecord = {
       id: randomUUID(),
       ...input,
+      source: input.source ?? 'manual',
       version: maxVersion + 1,
       usageCount: 0,
       approvedBy: null,

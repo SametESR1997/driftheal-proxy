@@ -15,6 +15,17 @@ export type EventStatus =
   | 'erased'
 
 export type HealingRuleStatus = 'proposed' | 'approved' | 'rejected' | 'superseded'
+export type HealingRuleSource = 'manual' | 'deterministic' | 'ai'
+
+export interface HealDecision {
+  mode: EndpointMode
+  applied: boolean
+  origin: HealingRuleSource | 'approved_rule' | 'none'
+  ruleId: string | null
+  reason: string
+  checks: string[]
+  decidedAtIso: string
+}
 
 export interface UserRecord {
   id: string
@@ -69,6 +80,7 @@ export interface HealingRuleRecord {
   explanation: string
   sampleDiffMasked: DriftFieldChange[] | null
   status: HealingRuleStatus
+  source: HealingRuleSource
   version: number
   usageCount: number
   approvedBy: string | null
@@ -83,6 +95,7 @@ export interface WebhookEventRecord extends NewWebhookEvent {
   schemaFingerprint: string | null
   driftSummary: DriftFieldChange[] | null
   ruleId: string | null
+  healDecision: HealDecision | null
   status: EventStatus
   attemptCount: number
   nextAttemptAtIso: string | null
@@ -134,6 +147,7 @@ export interface CreateRuleInput {
   explanation: string
   sampleDiffMasked: DriftFieldChange[] | null
   status: HealingRuleStatus
+  source?: HealingRuleSource
 }
 
 export type ClaimEventResult =
@@ -208,6 +222,7 @@ export interface DriftHealStore extends WebhookStore {
       schemaFingerprint: string | null
       driftSummary: DriftFieldChange[] | null
       ruleId: string | null
+      healDecision: HealDecision | null
       attemptCount: number
       nextAttemptAtIso: string | null
       leaseExpiresAtIso: string | null

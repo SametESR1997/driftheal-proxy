@@ -1,12 +1,13 @@
 import type { RuleSuggester } from '../ai/suggest.ts'
-import { decryptSecret } from '../crypto/secrets.ts'
+import { decryptSecret, sha256Hex } from '../crypto/secrets.ts'
 import type { DriftNotifier } from '../notify/telegram.ts'
 import {
+  evaluateDeterministicAutoHeal,
   schemaFingerprint,
   suggestSimpleRenameRule,
   validateAgainstGoldenSchema,
 } from '../schema/drift.ts'
-import type { DriftHealStore, WebhookEventRecord } from '../store/types.ts'
+import type { DriftHealStore, HealDecision, WebhookEventRecord } from '../store/types.ts'
 import { runSafeJsonataTransform } from '../transform/jsonata.ts'
 import { deliverWebhookSafely, type DeliveryResponse, type TargetUrlPolicy } from './ssrf.ts'
 
@@ -99,13 +100,77 @@ export async function processSingleEvent(
     let outgoingBytes = event.rawBody
     let appliedRuleId: string | null = event.ruleId
     let transformedBody: unknown | null = event.transformedBody
+    let healDecision: HealDecision | null = event.healDecision
     let fingerprint = schemaFingerprint(parsedPayload)
 
     if (endpoint.goldenSchema) {
       const check = validateAgainstGoldenSchema(endpoint.goldenSchema, parsedPayload)
       fingerprint = check.fingerprint
       if (!check.valid) {
-        const approvedRule = await store.findApprovedRule(endpoint.id, fingerprint)
+        let approvedRule = await store.findApprovedRule(endpoint.id, fingerprint)
+        let ruleOrigin: HealDecision['origin'] = approvedRule ? 'approved_rule' : 'none'
+
+        // Never auto-apply AI rules even in auto_heal mode; only deterministic, verified renames qualify.
+        if (!approvedRule && endpoint.mode === 'auto_heal') {
+          const evalResult = evaluateDeterministicAutoHeal(endpoint.goldenSchema, parsedPayload)
+          if (evalResult.eligible && evalResult.expression && evalResult.explanation) {
+            const sandboxCheck = await runSafeJsonataTransform({
+              expression: evalResult.expression,
+              payload: parsedPayload,
+              goldenSchema: endpoint.goldenSchema,
+            })
+            if (sandboxCheck.ok) {
+              const autoRule = await store.createHealingRule({
+                endpointId: endpoint.id,
+                ownerId: endpoint.ownerId,
+                schemaFingerprint: fingerprint,
+                jsonataExpression: evalResult.expression,
+                explanation: evalResult.explanation,
+                sampleDiffMasked: check.errors,
+                status: 'approved',
+                source: 'deterministic',
+              })
+              approvedRule = autoRule
+              ruleOrigin = 'deterministic'
+              healDecision = {
+                mode: 'auto_heal',
+                applied: true,
+                origin: 'deterministic',
+                ruleId: autoRule.id,
+                reason: evalResult.reason,
+                checks: [...evalResult.checks, 'sandbox_and_golden_schema_passed'],
+                decidedAtIso: nowIso,
+              }
+              await store.recordAudit({
+                userRef: sha256Hex(endpoint.ownerId),
+                action: 'rule.auto_healed',
+                resourceType: 'healing_rule',
+                resourceId: autoRule.id,
+              })
+            } else {
+              healDecision = {
+                mode: 'auto_heal',
+                applied: false,
+                origin: 'deterministic',
+                ruleId: null,
+                reason: `sandbox_validation_failed:${sandboxCheck.reason}`,
+                checks: evalResult.checks,
+                decidedAtIso: nowIso,
+              }
+            }
+          } else {
+            healDecision = {
+              mode: 'auto_heal',
+              applied: false,
+              origin: 'none',
+              ruleId: null,
+              reason: evalResult.reason,
+              checks: evalResult.checks,
+              decidedAtIso: nowIso,
+            }
+          }
+        }
+
         if (!approvedRule) {
           const pending = await store.findPendingRuleByFingerprint(endpoint.id, fingerprint)
           if (!pending) {
@@ -133,7 +198,19 @@ export async function processSingleEvent(
                 explanation: suggestion.explanation,
                 sampleDiffMasked: check.errors,
                 status: 'proposed',
+                source: suggestion.source,
               })
+              if (endpoint.mode === 'auto_heal' && suggestion.source === 'ai') {
+                healDecision = {
+                  mode: 'auto_heal',
+                  applied: false,
+                  origin: 'ai',
+                  ruleId: rule.id,
+                  reason: 'ai_rules_require_manual_approval',
+                  checks: healDecision?.checks ?? [],
+                  decidedAtIso: nowIso,
+                }
+              }
               if (options.notifyDrift) {
                 await options.notifyDrift({
                   endpointName: endpoint.name,
@@ -143,11 +220,34 @@ export async function processSingleEvent(
                 })
               }
             }
+          } else if (endpoint.mode === 'auto_heal' && pending.source === 'ai') {
+            healDecision = {
+              mode: 'auto_heal',
+              applied: false,
+              origin: 'ai',
+              ruleId: pending.id,
+              reason: 'ai_rules_require_manual_approval',
+              checks: healDecision?.checks ?? [],
+              decidedAtIso: nowIso,
+            }
           }
           await store.updateEvent(event.id, {
             status: 'drift_detected',
             schemaFingerprint: fingerprint,
             driftSummary: check.errors,
+            healDecision:
+              healDecision ??
+              (endpoint.mode === 'safe'
+                ? {
+                    mode: 'safe',
+                    applied: false,
+                    origin: 'none',
+                    ruleId: null,
+                    reason: 'safe_mode_requires_approval',
+                    checks: [],
+                    decidedAtIso: nowIso,
+                  }
+                : null),
             nextAttemptAtIso: null,
             ...clearedLease,
             lastError: 'schema_drift',
@@ -166,6 +266,15 @@ export async function processSingleEvent(
             schemaFingerprint: fingerprint,
             driftSummary: check.errors,
             ruleId: approvedRule.id,
+            healDecision: {
+              mode: endpoint.mode,
+              applied: false,
+              origin: ruleOrigin,
+              ruleId: approvedRule.id,
+              reason: `rule_failed:${transform.reason}`,
+              checks: healDecision?.checks ?? [],
+              decidedAtIso: nowIso,
+            },
             nextAttemptAtIso: null,
             ...clearedLease,
             lastError: `rule_failed:${transform.reason}`,
@@ -174,6 +283,19 @@ export async function processSingleEvent(
         }
         transformedBody = transform.value
         appliedRuleId = approvedRule.id
+        if (!healDecision) {
+          healDecision = {
+            mode: endpoint.mode,
+            applied: true,
+            origin: approvedRule.source === 'deterministic' && approvedRule.approvedBy === null
+              ? 'deterministic'
+              : 'approved_rule',
+            ruleId: approvedRule.id,
+            reason: 'approved_rule_applied',
+            checks: ['sandbox_and_golden_schema_passed'],
+            decidedAtIso: nowIso,
+          }
+        }
         outgoingBytes = new TextEncoder().encode(JSON.stringify(transform.value))
         await store.incrementRuleUsage(approvedRule.id)
       }
@@ -210,6 +332,7 @@ export async function processSingleEvent(
         schemaFingerprint: fingerprint,
         driftSummary: null,
         ruleId: appliedRuleId,
+        healDecision,
         attemptCount: attemptNumber,
         nextAttemptAtIso: null,
         ...clearedLease,
@@ -224,6 +347,7 @@ export async function processSingleEvent(
         transformedBody,
         schemaFingerprint: fingerprint,
         ruleId: appliedRuleId,
+        healDecision,
         attemptCount: attemptNumber,
         nextAttemptAtIso: null,
         ...clearedLease,
@@ -238,6 +362,7 @@ export async function processSingleEvent(
       transformedBody,
       schemaFingerprint: fingerprint,
       ruleId: appliedRuleId,
+      healDecision,
       attemptCount: attemptNumber,
       nextAttemptAtIso,
       ...clearedLease,

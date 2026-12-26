@@ -118,6 +118,7 @@ function sanitizeEvent(ev: WebhookEventRecord) {
     schemaFingerprint: ev.schemaFingerprint,
     driftSummary: ev.driftSummary,
     ruleId: ev.ruleId,
+    healDecision: ev.healDecision,
     attemptCount: ev.attemptCount,
     nextAttemptAtIso: ev.nextAttemptAtIso,
     lastError: ev.lastError,

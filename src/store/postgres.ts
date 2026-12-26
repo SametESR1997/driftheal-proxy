@@ -75,6 +75,7 @@ const mapRule = (row: Record<string, unknown>): HealingRuleRecord => ({
   explanation: String(row.explanation),
   sampleDiffMasked: (row.sample_diff_masked as HealingRuleRecord['sampleDiffMasked']) ?? null,
   status: row.status as HealingRuleStatus,
+  source: (row.source as HealingRuleRecord['source']) ?? 'manual',
   version: Number(row.version),
   usageCount: Number(row.usage_count),
   approvedBy: (row.approved_by as string | null) ?? null,
@@ -141,6 +142,7 @@ export class PostgresStore implements DriftHealStore {
       schemaFingerprint: (row.schema_fingerprint as string | null) ?? null,
       driftSummary: (row.drift_summary as WebhookEventRecord['driftSummary']) ?? null,
       ruleId: (row.rule_id as string | null) ?? null,
+      healDecision: (row.heal_decision as WebhookEventRecord['healDecision']) ?? null,
       authMethod: row.auth_method as WebhookEventRecord['authMethod'],
       status: row.status as EventStatus,
       attemptCount: Number(row.attempt_count),
@@ -659,6 +661,9 @@ export class PostgresStore implements DriftHealStore {
       push('drift_summary', patch.driftSummary ? JSON.stringify(patch.driftSummary) : null)
     }
     if (patch.ruleId !== undefined) push('rule_id', patch.ruleId)
+    if (patch.healDecision !== undefined) {
+      push('heal_decision', patch.healDecision ? JSON.stringify(patch.healDecision) : null)
+    }
     if (patch.attemptCount !== undefined) push('attempt_count', patch.attemptCount)
     if (patch.nextAttemptAtIso !== undefined) push('next_attempt_at', patch.nextAttemptAtIso)
     if (patch.leaseExpiresAtIso !== undefined) push('lease_expires_at', patch.leaseExpiresAtIso)
@@ -724,9 +729,9 @@ export class PostgresStore implements DriftHealStore {
       const { rows } = await client.query(
         `INSERT INTO healing_rules (
            id, endpoint_id, owner_id, schema_fingerprint, jsonata_expression,
-           explanation, sample_diff_masked, status, version
+           explanation, sample_diff_masked, status, source, version
          )
-         VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9)
+         VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10)
          RETURNING *`,
         [
           id,
@@ -737,6 +742,7 @@ export class PostgresStore implements DriftHealStore {
           input.explanation,
           input.sampleDiffMasked ? JSON.stringify(input.sampleDiffMasked) : null,
           input.status,
+          input.source ?? 'manual',
           version,
         ],
       )
