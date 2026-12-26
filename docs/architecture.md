@@ -37,9 +37,16 @@ A global JSON parser middleware is **not** applied to webhook routes (`POST /w/:
 
 Source provider signature headers and secret headers are stripped from `safe_headers` and **never forwarded** to the destination. An optional separate `targetSecret` can be encrypted per endpoint and sent as `x-driftheal-target-secret`.
 
-## 2. Data Model (PostgreSQL — `db/001_init.sql`, `db/002_password_reset.sql`)
+## 2. Data Model (PostgreSQL — `db/001_init.sql` … `db/006_mask_rules.sql`)
 
-`src/db/migrate.ts` applies every `*.sql` file in `db/` in sorted filename order inside a single transaction.
+`src/db/migrate.ts` applies every `*.sql` file in `db/` in sorted filename order inside a single transaction:
+
+- `001_init.sql`: core tables (`users`, `sessions`, `endpoints`, `healing_rules`, `webhook_events`, `delivery_attempts`, `audit_logs`).
+- `002_password_reset.sql`: `password_reset_codes` (`code_hash = sha256(user_id:code)`).
+- `003_worker_lease.sql`: dedicated `lease_expires_at` and `lease_owner` columns plus partial queue indexes on `webhook_events`.
+- `004_payload_encryption.sql`: `raw_body_encrypted` and `transformed_body_encrypted` columns while preserving legacy plaintext columns during phased migration.
+- `005_auto_heal.sql`: `healing_rules.source` (`manual` | `deterministic` | `ai`) and `webhook_events.heal_decision` (`jsonb`).
+- `006_mask_rules.sql`: `endpoints.mask_paths` (`jsonb`) for custom JSON Pointer masking rules (with `*` wildcard support).
 
 - `users`: `id`, `email` (`NULL` on erasure), `name` (`NULL` on erasure), `password_hash` (`NULL` on erasure), `created_at`, `erased_at`.
 - `sessions`: `token_hash` (`sha256` of opaque cookie token), `user_id`, `created_at`, `expires_at`.
@@ -50,11 +57,15 @@ Source provider signature headers and secret headers are stripped from `safe_hea
 - `delivery_attempts`: `id`, `event_id`, `attempt_number`, `status_code`, `error_code`, `duration_ms`, `attempted_at` (stores no raw PII).
 - `audit_logs`: `id`, `user_ref` (`sha256(user_id)` — no FK so logs survive erasure), `action`, `resource_type`, `resource_id`, `created_at`.
 
-## 3. Worker Delivery & Concurrency
+## 3. Worker Delivery, At-Least-Once Semantics & Concurrency
 
-- `listDueEvents` claims rows atomically with `FOR UPDATE SKIP LOCKED` and a 60-second lease (`next_attempt_at`) so concurrent workers and manual replays cannot double-deliver the same event.
+- Delivery is **at-least-once** (never claimed as exactly-once): downstream targets may accept a webhook just before DriftHeal crashes before recording completion. Every retry and manual replay sends the exact same `x-driftheal-event-id` header so targets can deduplicate safely.
+- `next_attempt_at` represents retry scheduling only; temporary worker ownership uses dedicated `lease_expires_at` and `lease_owner` columns (`db/003_worker_lease.sql`).
+- `listDueEvents` claims rows atomically with `FOR UPDATE SKIP LOCKED`, and `claimEventForReplay` uses a conditional `UPDATE ... RETURNING` scoped by `(id, owner_id)` so concurrent replays and workers cannot double-claim an event (losers receive `409 busy`).
+- Long-running event processing renews the lease periodically via `renewEventLease`; startup calls `recoverExpiredLeases` and a bounded polling interval (`WORKER_POLL_INTERVAL_MS`, default `15000` ms) ensures abandoned or retried events progress even without new incoming webhooks.
 - Failed deliveries retry with exponential backoff up to `maxAttempts` before moving to `dlq`.
-- The worker runs on demand (`onEventAccepted`) rather than polling continuously, and `GET /health` never queries PostgreSQL so serverless Postgres computes (such as Neon) can scale to zero when idle.
+- **Safe Mode vs Auto Heal**: Safe Mode holds drifted events until manual approval. Auto Heal only auto-applies unambiguous, collision-free, type-compatible deterministic field renames that drop zero incoming fields and pass Golden Schema validation inside the `worker_threads` runner. AI-suggested rules are never auto-approved. Every decision is recorded in `webhook_events.heal_decision` and `audit_logs` (`rule.auto_healed`).
+- `GET /health` remains a lightweight liveness probe (no DB query), `GET /ready` verifies PostgreSQL connectivity, and `GET /metrics` exposes bounded-cardinality Prometheus metrics only when `METRICS_TOKEN` matches.
 
 ## 4. React 19 Dashboard (Mobile-First & Desktop-Responsive PWA)
 
@@ -69,13 +80,10 @@ The service worker (`driftheal-shell-v5`) caches shell assets only and never cac
 
 ## 5. Privacy and Security Controls
 
-- **Log and AI protection**: `maskForLogOrAi` redacts sensitive keys (`email`, `phone`, `card`, `cvv`, `token`, `secret`, `private_key`, `session_id`, `bearer`, etc.) and inline email addresses before logs, dashboard previews, alerts, or optional AI rule-suggestion requests.
-- **Data minimization and erasure**: Retention purge (`purgeExpiredEvents`, every 6 hours) and GDPR account erasure (`DELETE /api/privacy/account`) clear `raw_body`, `transformed_body`, `safe_headers`, `email`, `name`, and `password_hash` to `NULL`/empty, revoke sessions, delete `password_reset_codes` rows for the user, and record pseudonymized `audit_logs`.
-- **Session security & CSRF**: Opaque random session tokens stored as SHA-256 hashes in `sessions`, set in `HttpOnly`, `SameSite=Lax` cookies (`Secure` in production), paired with `Origin` and `Sec-Fetch-Site` checks. Passwords use `scrypt` with an 8-to-256-character range, and Sign Up (`/api/auth/register`) and Reset Password (`/api/auth/reset-password`) require matching `confirmPassword` on both client and server. `POST /api/auth/*` routes are rate limited (`20/min` per client key).
-- **Bot protection (Cloudflare Turnstile)**: When `TURNSTILE_SITE_KEY` and `TURNSTILE_SECRET_KEY` are both set, `GET /api/config` exposes the public site key and `/api/auth/register`, `/api/auth/login`, and `/api/auth/forgot-password` verify the token server-side against `https://challenges.cloudflare.com/turnstile/v0/siteverify` (5 s timeout, fail-closed `403 captcha_failed`). The CSP allows `https://challenges.cloudflare.com` only in `script-src`, `connect-src`, and `frame-src`.
-- **Password reset codes (Brevo)**: When `BREVO_API_KEY` is configured, `POST /api/auth/forgot-password` generates a 6-digit code (`randomInt`), stores only `sha256(userId:code)` in `password_reset_codes` with a 10-minute TTL (invalidating prior unused codes), sends it through Brevo (`templateId` optional with inline HTML/text fallback), and always returns `200 { status: "ok" }` to prevent account enumeration. `POST /api/auth/reset-password` enforces constant-time hash comparison, a 5-attempt cap, single-use invalidation, matching `confirmPassword`, full revocation of existing user sessions, and a pseudonymized `password.reset` audit entry. Email addresses, API keys, and reset codes are never logged.
-- **SSRF protection**: HTTPS-only by default (`ALLOW_HTTP_TARGETS=1` only in non-production dev); blocks `localhost`, `.internal`, trailing-dot variants, private/loopback/link-local/metadata IPv4 and IPv6 ranges (including IPv4-mapped hex `::ffff:7f00:1`, IPv4-compatible `::7f00:1`, and NAT64 `64:ff9b::`), pins validated DNS addresses (with `opts?.all` support), disables IP-literal TLS `servername`, and blocks `3xx` redirects.
-- **JSONata safety**: Expressions run inside a memory-capped (`32 MB` old gen), time-limited Node.js `worker_threads` sandbox with forbidden-function filtering (`$eval`, `$function`, `$map`, `$sift`, `$reduce`, `$each`, `$single`, `$assert`, `$error`), size caps, and post-transform Golden Schema validation.
+- **Encrypted payloads at rest (`src/crypto/payload.ts`)**: `webhook_events.raw_body` and `transformed_body` are encrypted with AES-256-GCM using a fresh 96-bit random nonce per write, a versioned envelope (`v2:<keyFp>:<iv>:<tag>:<ciphertext>`), and AAD bound to `(eventId, ownerId, kind)`. Key rotation uses `DRIFTHEAL_PREVIOUS_MASTER_KEYS` plus `pnpm run db:encrypt-payloads -- --rotate`. Legacy plaintext columns remain readable during phased migration and are verified before being cleared to `NULL`.
+- **Response stream integrity & SSRF protection**: HTTPS-only by default (`ALLOW_HTTP_TARGETS=1` only in non-production dev); blocks `localhost`, `.internal`, trailing-dot variants, private/loopback/link-local/metadata IPv4 and IPv6 ranges (including IPv4-mapped hex `::ffff:7f00:1`, IPv4-compatible `::7f00:1`, and NAT64 `64:ff9b::`), pins validated DNS addresses (with `opts?.all` support), disables IP-literal TLS `servername`, and blocks `3xx` redirects. Note that HTTPS alone does not prevent SSRF. A delivery counts as successful only when a `2xx` response stream ends cleanly within the 16 KB cap without abort, error, premature close, or timeout.
+- **JSONata safety**: Expressions run inside a memory-capped (`32 MB` old gen), time-limited Node.js `worker_threads` runner with forbidden-function filtering (`$eval`, `$function`, `$map`, `$sift`, `$reduce`, `$each`, `$single`, `$assert`, `$error`), size caps, and post-transform Golden Schema validation. Node.js `worker_threads` provide resource isolation, not an OS-level security sandbox.
+- **Log and AI protection (`src/webhook/mask.ts`)**: Normalizes camelCase, PascalCase, snake_case, and kebab-case keys, masks nested objects/arrays and custom endpoint JSON Pointer rules (`maskPaths`, with `*` wildcards), redacts free-text PII/secrets (emails, phone numbers, bearer tokens, card numbers, DB URLs, private keys), preserves generic technical IDs (`id`, `order_id`, `product_name`), and verifies before calling any AI API that collected sensitive values do not appear in the outgoing payload.
 - **Database TLS**: `normalizeDatabaseUrl` upgrades `sslmode=require` to `sslmode=verify-full` for strict certificate verification on managed PostgreSQL providers while leaving local non-TLS URLs unchanged.
 - **Tenant isolation**: All management, test, approve/reject, attempt lookup, and replay queries are scoped by `owner_id`.
 

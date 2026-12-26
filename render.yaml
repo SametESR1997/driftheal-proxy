@@ -30,3 +30,15 @@ services:
         sync: false
       - key: MAIL_FROM_NAME
         value: DriftHeal Proxy
+      - key: DRIFTHEAL_PREVIOUS_MASTER_KEYS
+        sync: false
+      - key: WORKER_POLL_INTERVAL_MS
+        value: "15000"
+      - key: WORKER_LEASE_MS
+        value: "60000"
+      - key: LOG_LEVEL
+        value: INFO
+      - key: LOG_FORMAT
+        value: json
+      - key: METRICS_TOKEN
+        sync: false

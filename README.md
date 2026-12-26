@@ -42,7 +42,10 @@ Destination Service
 - **Provider-specific authentication before parsing**: Constant-time shared-secret, Bearer, and Basic Auth verification (`custom`, `n8n`, `make`, `zapier`), base64 HMAC-SHA256 for `shopify`, and `Stripe-Signature` (`v1` only, `v0` ignored, 300 s timestamp tolerance, key rotation) for `stripe`.
 - **Zero-loss durable ingestion**: Raw HTTP bodies are stored as `BYTEA` in PostgreSQL before returning `202 Accepted`; duplicate idempotency keys return `200 duplicate`; storage failures return `503`.
 - **Golden Schema & drift detection**: Infer Draft 2020-12 schemas from sample payloads, review and approve them, and detect missing/extra/type-mismatched fields at runtime.
-- **Safe Mode rule healing**: Drifted events are held safely (`drift_detected`) until a proposed JSONata rule is tested in an isolated `worker_threads` sandbox, validated back against the Golden Schema, and explicitly approved.
+- **Safe Mode & Auto Heal**: In Safe Mode, drifted events are held (`drift_detected`) until a proposed rule is sandbox-tested and manually approved. In Auto Heal mode, only unambiguous, type-compatible deterministic field renames that drop no fields and pass Golden Schema validation are auto-applied (with full audit records); AI proposals always require human approval.
+- **At-least-once delivery with atomic claims & lease recovery**: Concurrent replays and workers coordinate via atomic database updates and dedicated `lease_expires_at` / `lease_owner` columns (separate from `next_attempt_at`), with lease heartbeat renewal and startup recovery of expired leases. Retries and replays reuse the same `x-driftheal-event-id`.
+- **Encrypted payloads at rest**: Webhook `raw_body` and `transformed_body` are stored encrypted with AES-256-GCM, fresh 96-bit random nonces, versioned envelopes (`v2`), and AAD bound to `(eventId, ownerId, kind)`, with keyring support (`DRIFTHEAL_PREVIOUS_MASTER_KEYS`) and a resumable `db:encrypt-payloads` migration tool.
+- **Observability & health**: Structured JSON logging (with PII/secret redaction), bounded-cardinality Prometheus metrics (`GET /metrics`, disabled unless `METRICS_TOKEN` is set), lightweight liveness (`GET /health`), and DB readiness (`GET /ready`).
 - **Optional AI drift suggestions**: OpenAI-compatible adapter (`AI_API_URL`, `AI_API_KEY`, `AI_MODEL`) that sends only masked payloads and sandbox-verifies every proposal before saving it as `proposed`.
 - **Optional Telegram alerts & inline approval**: Masked drift notifications with fail-closed callback verification (`X-Telegram-Bot-Api-Secret-Token` + `chat_id` check + idempotent state transition).
 - **Optional Turnstile & Brevo password reset**: Confirm-password validation on Sign Up and Reset Password, optional Cloudflare Turnstile bot protection on authentication endpoints, and optional Brevo 6-digit email password reset codes (hashed at rest, 10 min TTL, single-use, anti-enumeration).
@@ -95,10 +98,11 @@ node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
 pnpm run typecheck
 pnpm run lint
 pnpm test
+pnpm run test:load
 pnpm run build:web
 ```
 
-The live PostgreSQL integration test (`src/store/postgres.live.test.ts`) runs automatically when `DATABASE_URL` is set in the environment and is skipped otherwise.
+The live PostgreSQL integration test (`src/store/postgres.live.test.ts`) runs automatically when `DATABASE_URL` is set (and fails instead of skipping when `REQUIRE_LIVE_PG=1`, as configured in CI with a PostgreSQL 18 service container). See [Load & Stress Testing](docs/load-testing.md) for local benchmarking.
 
 ## Environment Variables
 
@@ -106,9 +110,13 @@ The live PostgreSQL integration test (`src/store/postgres.live.test.ts`) runs au
 | --- | --- | --- |
 | `NODE_ENV` | Production | Set to `production` to enforce secure cookies and master key |
 | `PORT` | No | HTTP listen port (default `3000`; `render.yaml` sets `10000`) |
-| `DRIFTHEAL_MASTER_KEY` | Production | 32-byte key (64 hex chars or base64) for AES-256-GCM secret encryption |
+| `DRIFTHEAL_MASTER_KEY` | Production | 32-byte key (64 hex chars or base64) for AES-256-GCM secret and payload encryption |
+| `DRIFTHEAL_PREVIOUS_MASTER_KEYS` | Optional | Comma-separated previous 32-byte master keys (hex or base64) for zero-downtime payload key rotation |
 | `DATABASE_URL` | No | PostgreSQL pooled URL (`sslmode=verify-full` recommended). Omit for in-memory dev mode |
-| `DATABASE_URL_UNPOOLED` | Migrations | Direct (non-pooled) PostgreSQL URL used by `pnpm run db:migrate` |
+| `DATABASE_URL_UNPOOLED` | Migrations | Direct (non-pooled) PostgreSQL URL used by `pnpm run db:migrate` and `pnpm run db:encrypt-payloads` |
+| `WORKER_POLL_INTERVAL_MS`, `WORKER_LEASE_MS` | No | Worker polling interval (default `15000` ms) and lease duration (default `60000` ms) |
+| `LOG_LEVEL`, `LOG_FORMAT` | No | Structured log level (`DEBUG`/`INFO`/`WARN`/`ERROR`) and format (`json`/`text`) |
+| `METRICS_TOKEN` | Optional | Bearer token enabling `GET /metrics` (returns `404` when unset) |
 | `TRUST_PROXY` | Behind proxy | Set to `1` when behind a trusted reverse proxy setting `X-Forwarded-For` |
 | `ALLOW_HTTP_TARGETS` | No | Set to `1` only in local dev to allow non-private `http://` targets |
 | `AI_API_URL`, `AI_API_KEY`, `AI_MODEL` | Optional | Enables OpenAI-compatible AI rule proposals on masked diffs |
@@ -119,9 +127,10 @@ The live PostgreSQL integration test (`src/store/postgres.live.test.ts`) runs au
 ## Deployment (Render + Neon)
 
 1. Provision a PostgreSQL database (for example on [Neon](https://neon.com)) and run `pnpm run db:migrate` against its direct connection string.
-2. Deploy with the included [`render.yaml`](render.yaml) Blueprint (`runtime: docker`, `plan: free`, `healthCheckPath: /health`).
-3. Provide `DATABASE_URL` (pooled) and `DRIFTHEAL_MASTER_KEY` in the Render dashboard.
-4. Optionally configure an external uptime ping (e.g. `cron-job.org`) against `GET /health` every 10 minutes. `/health` does not query the database, so serverless Postgres computes can still scale to zero while idle.
+2. If upgrading from v0.1.0 with existing plaintext payload rows, run `pnpm run db:encrypt-payloads -- --dry-run`, then `pnpm run db:encrypt-payloads`, and confirm with `pnpm run db:encrypt-payloads -- --verify-only`.
+3. Deploy with the included [`render.yaml`](render.yaml) Blueprint (`runtime: docker`, `plan: free`, `healthCheckPath: /health`).
+4. Provide `DATABASE_URL` (pooled) and `DRIFTHEAL_MASTER_KEY` in the Render dashboard (plus optional `METRICS_TOKEN` / `DRIFTHEAL_PREVIOUS_MASTER_KEYS`).
+5. Optionally configure an external uptime ping (e.g. `cron-job.org`) against `GET /health` every 10 minutes. `/health` does not query the database (`GET /ready` performs the DB readiness check).
 
 ## Docker
 
@@ -134,6 +143,7 @@ docker run --rm -p 3000:3000 driftheal-proxy
 
 - [Architecture & Security Boundaries](docs/architecture.md)
 - [Provider Verification Guide](docs/providers-guide.md)
+- [Load & Stress Testing](docs/load-testing.md)
 - [Security Policy](SECURITY.md)
 - [Contributing Guide](CONTRIBUTING.md)
 - [Code of Conduct](CODE_OF_CONDUCT.md)
