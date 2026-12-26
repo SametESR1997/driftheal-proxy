@@ -16,6 +16,19 @@ export interface DeliveryResponse {
 
 export const MAX_RESPONSE_BYTES = 16 * 1024
 const DEFAULT_TIMEOUT_MS = 5000
+const MAX_FORWARDED_HEADER_LENGTH = 512
+
+// Explicit allowlist of non-sensitive provider metadata headers forwarded to the destination.
+// Auth, signature, cookie, and hop-by-hop headers are never included.
+const FORWARDED_METADATA_HEADERS = new Set([
+  'x-request-id',
+  'x-idempotency-key',
+  'x-shopify-topic',
+  'x-shopify-shop-domain',
+  'x-shopify-webhook-id',
+  'x-shopify-api-version',
+  'stripe-webhook-attempt',
+])
 
 export type FinishDeliveryFn = (
   statusCode: number | null,
@@ -227,11 +240,40 @@ async function resolveSafeTarget(
   return { ok: true, records: safeRecords }
 }
 
+export function buildDeliveryHeaders(input: {
+  contentType: string
+  bodyLength: number
+  eventId: string
+  safeHeaders?: Record<string, string>
+  targetSecret?: string
+}): Record<string, string | number> {
+  const headers: Record<string, string | number> = {}
+  if (input.safeHeaders) {
+    for (const [rawKey, rawVal] of Object.entries(input.safeHeaders)) {
+      const key = rawKey.toLowerCase()
+      if (!FORWARDED_METADATA_HEADERS.has(key) || typeof rawVal !== 'string') continue
+      const cleaned = rawVal.replace(/[\r\n\0]+/g, ' ').trim().slice(0, MAX_FORWARDED_HEADER_LENGTH)
+      if (cleaned) {
+        headers[key] = cleaned
+      }
+    }
+  }
+  headers['content-type'] = input.contentType
+  headers['content-length'] = input.bodyLength
+  headers['user-agent'] = 'DriftHeal-Proxy/0.2'
+  headers['x-driftheal-event-id'] = input.eventId
+  if (input.targetSecret) {
+    headers['x-driftheal-target-secret'] = input.targetSecret
+  }
+  return headers
+}
+
 export async function deliverWebhookSafely(input: {
   targetUrl: string
   body: Uint8Array
   contentType: string
   eventId: string
+  safeHeaders?: Record<string, string>
   targetSecret?: string
   timeoutMs?: number
   policy?: TargetUrlPolicy
@@ -252,15 +294,13 @@ export async function deliverWebhookSafely(input: {
     return { ok: false, statusCode: null, errorCode: resolved.reason, durationMs: Date.now() - start }
   }
 
-  const headers: Record<string, string | number> = {
-    'content-type': input.contentType,
-    'content-length': input.body.byteLength,
-    'user-agent': 'DriftHeal-Proxy/0.1',
-    'x-driftheal-event-id': input.eventId,
-  }
-  if (input.targetSecret) {
-    headers['x-driftheal-target-secret'] = input.targetSecret
-  }
+  const headers = buildDeliveryHeaders({
+    contentType: input.contentType,
+    bodyLength: input.body.byteLength,
+    eventId: input.eventId,
+    safeHeaders: input.safeHeaders,
+    targetSecret: input.targetSecret,
+  })
 
   const isHttps = syntax.url.protocol === 'https:'
   const transport = isHttps ? https : http

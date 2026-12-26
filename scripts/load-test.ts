@@ -133,6 +133,7 @@ async function main() {
       headers: {
         'content-type': 'application/json',
         'x-webhook-secret': secret,
+        'x-idempotency-key': dupKey,
       },
       body: JSON.stringify({ id: dupKey, totalAmount: 10 }),
     })
@@ -150,6 +151,7 @@ async function main() {
       const t0 = performance.now()
       let body: string
       let reqSecret = secret
+      let idemHeader: string | undefined
       let expectedStatus = 202
 
       if (i % 10 === 1) {
@@ -160,18 +162,22 @@ async function main() {
         body = JSON.stringify({ id: `big_${i}`, pad: 'x'.repeat(1024 * 1024 + 32) })
         expectedStatus = 413
       } else if (i % 10 === 3) {
+        idemHeader = dupKey
         body = JSON.stringify({ id: dupKey, totalAmount: 10 })
         expectedStatus = 200
       } else {
         body = JSON.stringify({ id: `ok_${suffix}_${i}`, totalAmount: i + 1 })
       }
 
+      const headers: Record<string, string> = {
+        'content-type': 'application/json',
+        'x-webhook-secret': reqSecret,
+      }
+      if (idemHeader) headers['x-idempotency-key'] = idemHeader
+
       const res = await app.request(`/w/${endpoint.id}`, {
         method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          'x-webhook-secret': reqSecret,
-        },
+        headers,
         body,
       })
       ingestDurations.push(performance.now() - t0)

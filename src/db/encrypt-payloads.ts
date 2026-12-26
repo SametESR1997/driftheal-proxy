@@ -9,7 +9,13 @@ import {
   isEncryptedWithActiveKey,
   parsePreviousMasterKeys,
 } from '../crypto/payload.ts'
-import { parseMasterKey, sha256Hex } from '../crypto/secrets.ts'
+import {
+  decryptSecret,
+  decryptSecretWithKeyRing,
+  encryptSecret,
+  parseMasterKey,
+  sha256Hex,
+} from '../crypto/secrets.ts'
 import { normalizeDatabaseUrl } from './config.ts'
 
 const args = new Set(process.argv.slice(2))
@@ -236,6 +242,84 @@ async function main() {
       process.exitCode = 1
     } finally {
       client.release()
+    }
+
+    // Re-encrypt endpoint auth configs and target secrets under the active master key.
+    if (failed === 0) {
+      const epClient = await pool.connect()
+      try {
+        await epClient.query('BEGIN')
+        const { rows: epRows } = await epClient.query(
+          `SELECT id, auth_config_encrypted, target_secret_encrypted
+           FROM endpoints
+           WHERE auth_config_encrypted IS NOT NULL OR target_secret_encrypted IS NOT NULL
+           FOR UPDATE SKIP LOCKED`,
+        )
+        for (const ep of epRows) {
+          const epId = String(ep.id)
+          let changed = false
+          let nextAuth = ep.auth_config_encrypted as string | null
+          let nextTarget = ep.target_secret_encrypted as string | null
+
+          if (nextAuth) {
+            let readableWithActive = true
+            try {
+              decryptSecret(nextAuth, activeKey)
+            } catch {
+              readableWithActive = false
+            }
+            if (!readableWithActive) {
+              const plain = decryptSecretWithKeyRing(nextAuth, activeKey, previousKeys)
+              const reEnc = encryptSecret(plain, activeKey)
+              assert.equal(decryptSecret(reEnc, activeKey), plain)
+              nextAuth = reEnc
+              changed = true
+            }
+          }
+          if (nextTarget) {
+            let readableWithActive = true
+            try {
+              decryptSecret(nextTarget, activeKey)
+            } catch {
+              readableWithActive = false
+            }
+            if (!readableWithActive) {
+              const plain = decryptSecretWithKeyRing(nextTarget, activeKey, previousKeys)
+              const reEnc = encryptSecret(plain, activeKey)
+              assert.equal(decryptSecret(reEnc, activeKey), plain)
+              nextTarget = reEnc
+              changed = true
+            }
+          }
+          if (changed) {
+            if (!dryRun) {
+              await epClient.query(
+                `UPDATE endpoints
+                 SET auth_config_encrypted = $2,
+                     target_secret_encrypted = $3,
+                     updated_at = now()
+                 WHERE id = $1`,
+                [epId, nextAuth, nextTarget],
+              )
+            }
+            rotated += 1
+          }
+        }
+        if (dryRun) {
+          await epClient.query('ROLLBACK')
+        } else {
+          await epClient.query('COMMIT')
+        }
+      } catch (err) {
+        await epClient.query('ROLLBACK')
+        failed += 1
+        console.error(
+          `Endpoint secret rotation failed: ${err instanceof Error ? err.message : 'rotate_error'}`,
+        )
+        process.exitCode = 1
+      } finally {
+        epClient.release()
+      }
     }
   }
 

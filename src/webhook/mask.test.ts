@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import {
+  collectSensitiveValues,
+  isValidTckn,
   maskForLogOrAi,
   normalizeFieldKey,
   redactFreeText,
@@ -108,5 +110,54 @@ describe('AI and log PII masking', () => {
     let deep: Record<string, unknown> = { leaf: 'secret@example.com' }
     for (let i = 0; i < 16; i += 1) deep = { child: deep }
     assert.ok(JSON.stringify(maskForLogOrAi(deep)).includes('[TRUNCATED_DEPTH]'))
+  })
+
+  it('redacts personal names, city/address fields, numeric phones, and checksum-valid numeric/text TCKN', () => {
+    const validTckn = 10000000146
+    assert.equal(isValidTckn(String(validTckn)), true)
+    assert.equal(isValidTckn('10000000147'), false)
+
+    const input = {
+      firstName: 'Ada',
+      lastName: 'Lovelace',
+      ad: 'Deniz',
+      soyad: 'Kaya',
+      city: 'Istanbul',
+      sehir: 'Ankara',
+      adres: 'Ataturk Cd. 1',
+      addressLine1: '10 Downing St',
+      phone: 905321234567,
+      gsm: 5321234567,
+      docNo: validTckn,
+      notes: `Identity ${validTckn} checked`,
+      customer: { name: 'Ada Lovelace' },
+      product: { name: 'Pro Plan', id: 'prod_1' },
+      order_id: 'ord_42',
+    }
+
+    const masked = maskForLogOrAi(input) as Record<string, unknown>
+    for (const key of [
+      'firstName',
+      'lastName',
+      'ad',
+      'soyad',
+      'city',
+      'sehir',
+      'adres',
+      'addressLine1',
+      'phone',
+      'gsm',
+    ]) {
+      assert.equal(masked[key], '[REDACTED]', `expected ${key} to be redacted`)
+    }
+    assert.equal(masked.docNo, '[REDACTED_TCKN]')
+    assert.ok(!String(masked.notes).includes(String(validTckn)))
+    assert.equal((masked.customer as Record<string, unknown>).name, '[REDACTED]')
+    assert.equal((masked.product as Record<string, unknown>).name, 'Pro Plan')
+    assert.equal(masked.order_id, 'ord_42')
+
+    const sensitive = collectSensitiveValues(input)
+    assert.ok(sensitive.includes('905321234567'))
+    assert.ok(sensitive.includes(String(validTckn)))
   })
 })

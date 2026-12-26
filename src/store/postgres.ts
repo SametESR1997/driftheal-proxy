@@ -9,6 +9,7 @@ import {
   type PayloadKeyRing,
 } from '../crypto/payload.ts'
 import { defaultMetrics } from '../observability/metrics.ts'
+import { safeEqual } from '../webhook/auth.ts'
 import type { NewWebhookEvent } from '../webhook/ingest.ts'
 import type {
   AuditLogRecord,
@@ -332,6 +333,52 @@ export class PostgresStore implements DriftHealStore {
     )
   }
 
+  async consumePasswordResetAttempt(
+    userId: string,
+    expectedCodeHash: string,
+    nowIso: string,
+    maxAttempts: number,
+  ): Promise<'ok' | 'invalid' | 'exhausted' | 'not_found'> {
+    if (!isUuid(userId)) return 'not_found'
+    // Lock the active code row inside a transaction so parallel attempts cannot bypass maxAttempts.
+    return this.withTransaction(async (client) => {
+      const { rows } = await client.query(
+        `SELECT id, code_hash, attempts
+         FROM password_reset_codes
+         WHERE user_id = $1 AND used_at IS NULL AND expires_at > $2::timestamptz
+         ORDER BY created_at DESC
+         LIMIT 1
+         FOR UPDATE`,
+        [userId, nowIso],
+      )
+      if (!rows[0]) return 'not_found'
+      const codeId = String(rows[0].id)
+      const attempts = Number(rows[0].attempts)
+      if (attempts >= maxAttempts) {
+        await client.query(
+          `UPDATE password_reset_codes SET used_at = $2::timestamptz WHERE id = $1`,
+          [codeId, nowIso],
+        )
+        return 'exhausted'
+      }
+      if (!safeEqual(expectedCodeHash, String(rows[0].code_hash))) {
+        await client.query(
+          `UPDATE password_reset_codes
+           SET attempts = attempts + 1,
+               used_at = CASE WHEN attempts + 1 >= $2 THEN $3::timestamptz ELSE used_at END
+           WHERE id = $1`,
+          [codeId, maxAttempts, nowIso],
+        )
+        return 'invalid'
+      }
+      await client.query(
+        `UPDATE password_reset_codes SET used_at = $2::timestamptz WHERE id = $1`,
+        [codeId, nowIso],
+      )
+      return 'ok'
+    })
+  }
+
   async createEndpoint(input: CreateEndpointInput): Promise<EndpointRecord> {
     const id = randomUUID()
     const { rows } = await this.pool.query(
@@ -633,6 +680,65 @@ export class PostgresStore implements DriftHealStore {
       [eventId, leaseOwner, nowIso, leaseSeconds],
     )
     return Boolean(res.rowCount)
+  }
+
+  async renewEventLeases(
+    eventIds: string[],
+    leaseOwner: string,
+    nowIso: string,
+    leaseMs: number,
+  ): Promise<number> {
+    const validIds = eventIds.filter((id) => isUuid(id))
+    if (validIds.length === 0) return 0
+    const leaseSeconds = Math.max(1, Math.ceil(leaseMs / 1000))
+    const res = await this.pool.query(
+      `UPDATE webhook_events
+       SET lease_expires_at = $3::timestamptz + make_interval(secs => $4)
+       WHERE id = ANY($1::uuid[])
+         AND lease_owner = $2
+         AND status IN ('accepted', 'retrying')`,
+      [validIds, leaseOwner, nowIso, leaseSeconds],
+    )
+    return res.rowCount ?? 0
+  }
+
+  async requeueDriftedEventsForRule(
+    endpointId: string,
+    ownerId: string,
+    schemaFingerprint: string,
+    nowIso: string,
+  ): Promise<number> {
+    if (!isUuid(endpointId) || !isUuid(ownerId)) return 0
+    const res = await this.pool.query(
+      `UPDATE webhook_events
+       SET status = 'accepted',
+           next_attempt_at = $4::timestamptz,
+           last_error = NULL
+       WHERE endpoint_id = $1
+         AND owner_id = $2
+         AND schema_fingerprint = $3
+         AND status = 'drift_detected'
+         AND (lease_expires_at IS NULL OR lease_expires_at <= $4::timestamptz)`,
+      [endpointId, ownerId, schemaFingerprint, nowIso],
+    )
+    return res.rowCount ?? 0
+  }
+
+  async findNextDueEventAt(nowIso: string): Promise<string | null> {
+    const { rows } = await this.pool.query(
+      `SELECT MIN(
+         CASE
+           WHEN lease_expires_at IS NOT NULL AND lease_expires_at > $1::timestamptz
+             THEN lease_expires_at
+           ELSE COALESCE(next_attempt_at, $1::timestamptz)
+         END
+       ) AS next_at
+       FROM webhook_events
+       WHERE status IN ('accepted', 'retrying')`,
+      [nowIso],
+    )
+    const raw = rows[0]?.next_at
+    return raw ? new Date(raw as string | Date).toISOString() : null
   }
 
   async recoverExpiredLeases(nowIso: string): Promise<number> {

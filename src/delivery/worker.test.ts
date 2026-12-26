@@ -207,4 +207,149 @@ describe('worker lease separation and crash recovery', () => {
     ])
     assert.equal(a.length + b.length, 1)
   })
+
+  it('isolates poison events so another tenant healthy event still delivers in the same batch', async () => {
+    const { store, masterKey, userB, endpoint: epA, eventId: poisonId } = await setupFixture()
+    const epB = await store.createEndpoint({
+      ownerId: userB.id,
+      name: 'EP B',
+      provider: 'shopify',
+      targetUrl: 'https://hooks.example.com/b',
+      authType: 'shared_secret',
+      authConfigEncrypted: encryptSecret(
+        JSON.stringify({ type: 'shared_secret', headerName: 'x-webhook-secret', secret: 's' }),
+        masterKey,
+      ),
+      targetSecretEncrypted: null,
+      mode: 'safe',
+      goldenSchema: null,
+      retentionDays: 30,
+      maxBodyBytes: 1024 * 1024,
+    })
+    const rawB = new TextEncoder().encode('{"ok":true}')
+    const healthySaved = await store.saveEvent({
+      endpointId: epB.id,
+      ownerId: userB.id,
+      provider: 'shopify',
+      idempotencyKey: 'wh_b_1',
+      contentType: 'application/json',
+      safeHeaders: { 'x-shopify-topic': 'orders/create' },
+      rawBody: rawB,
+      rawBodySha256: sha256Hex(rawB),
+      authMethod: 'shared_secret',
+      receivedAtIso: '2026-12-26T10:00:01.000Z',
+    })
+
+    const delivered: Array<{ eventId: string; safeHeaders?: Record<string, string> }> = []
+    const origFindEndpoint = store.findEndpointById.bind(store)
+    store.findEndpointById = async (id) => {
+      if (id === epA.id) throw new Error('corrupt_endpoint_read')
+      return origFindEndpoint(id)
+    }
+
+    const res = await processDueEvents({
+      store,
+      masterKey,
+      deliver: async (input) => {
+        delivered.push({ eventId: input.eventId, safeHeaders: input.safeHeaders })
+        return { ok: true, statusCode: 200, errorCode: null, durationMs: 2 }
+      },
+      nowMs: () => Date.parse('2026-12-26T10:00:05.000Z'),
+    })
+
+    assert.equal(res.processed, 2)
+    assert.deepEqual(delivered, [
+      { eventId: healthySaved.eventId, safeHeaders: { 'x-shopify-topic': 'orders/create' } },
+    ])
+    const poisonAfter = await store.findEventById(poisonId)
+    assert.equal(poisonAfter?.status, 'retrying')
+    assert.equal(poisonAfter?.leaseExpiresAtIso, null)
+    assert.equal(poisonAfter?.leaseOwner, null)
+    const healthyAfter = await store.findEventById(healthySaved.eventId)
+    assert.equal(healthyAfter?.status, 'delivered')
+  })
+
+  it('renews leases for all remaining events in a batch while processing a slow item', async () => {
+    const { store, masterKey, userA, endpoint } = await setupFixture()
+    const raw2 = new TextEncoder().encode('{"id":"evt_2","totalAmount":99}')
+    const second = await store.saveEvent({
+      endpointId: endpoint.id,
+      ownerId: userA.id,
+      provider: 'custom',
+      idempotencyKey: 'k2',
+      contentType: 'application/json',
+      safeHeaders: {},
+      rawBody: raw2,
+      rawBodySha256: sha256Hex(raw2),
+      authMethod: 'shared_secret',
+      receivedAtIso: '2026-12-26T10:00:01.000Z',
+    })
+
+    let fakeNow = Date.parse('2026-12-26T10:00:02.000Z')
+    let renewedCount = 0
+    const origRenewMany = store.renewEventLeases.bind(store)
+    store.renewEventLeases = async (ids, owner, nowIso, leaseMs) => {
+      if (ids.includes(second.eventId)) renewedCount += 1
+      return origRenewMany(ids, owner, nowIso, leaseMs)
+    }
+
+    const res = await processDueEvents({
+      store,
+      masterKey,
+      leaseMs: 1500,
+      nowMs: () => fakeNow,
+      deliver: async (input) => {
+        if (input.eventId !== second.eventId) {
+          fakeNow += 1000
+          await new Promise((resolve) => setTimeout(resolve, 650))
+        }
+        return { ok: true, statusCode: 200, errorCode: null, durationMs: 2 }
+      },
+    })
+
+    assert.equal(res.processed, 2)
+    assert.ok(renewedCount >= 1, 'expected batch heartbeat to renew waiting event lease')
+  })
+
+  it('clears stale declined healDecision when replaying after fixing Golden Schema', async () => {
+    const { store, masterKey, userA, endpoint, eventId } = await setupFixture({
+      goldenSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['id', 'totalAmount'],
+        properties: { id: { type: 'string' }, totalAmount: { type: 'string' } },
+      },
+    })
+
+    const initial = await processDueEvents({
+      store,
+      masterKey,
+      deliver: async () => ({ ok: true, statusCode: 200, errorCode: null, durationMs: 1 }),
+      nowMs: () => Date.parse('2026-12-26T10:00:05.000Z'),
+    })
+    assert.equal(initial.processed, 1)
+    assert.equal((await store.findEventById(eventId))?.status, 'drift_detected')
+    assert.equal((await store.findEventById(eventId))?.healDecision?.applied, false)
+
+    // Fix schema so payload is now valid, then replay.
+    await store.updateEndpoint(endpoint.id, userA.id, {
+      goldenSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['id', 'totalAmount'],
+        properties: { id: { type: 'string' }, totalAmount: { type: 'number' } },
+      },
+    })
+    const replay = await replayEvent(eventId, userA.id, {
+      store,
+      masterKey,
+      deliver: async () => ({ ok: true, statusCode: 200, errorCode: null, durationMs: 1 }),
+      nowMs: () => Date.parse('2026-12-26T10:01:00.000Z'),
+    })
+    assert.deepEqual(replay, { ok: true, outcome: 'delivered' })
+    const after = await store.findEventById(eventId)
+    assert.equal(after?.status, 'delivered')
+    assert.equal(after?.healDecision, null)
+    assert.equal(after?.driftSummary, null)
+  })
 })

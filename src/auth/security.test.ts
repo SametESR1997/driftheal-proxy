@@ -264,4 +264,41 @@ describe('Confirm password, Turnstile, and password reset flow', () => {
     const health = await app.request('/health')
     assert.ok(health.headers.get('content-security-policy')?.includes('https://challenges.cloudflare.com'))
   })
+
+  it('atomically enforces the 5-attempt cap on parallel password reset requests', async () => {
+    const store = new MemoryStore()
+    const user = await store.createUser({
+      email: 'race-reset@example.com',
+      name: 'Race Reset',
+      passwordHash: 'salt:hash',
+    })
+    const nowIso = new Date().toISOString()
+    await store.createPasswordResetCode({
+      userId: user.id,
+      codeHash: sha256Hex(`${user.id}:123456`),
+      expiresAtIso: new Date(Date.now() + 600_000).toISOString(),
+    })
+
+    const results = await Promise.all(
+      Array.from({ length: 10 }, () =>
+        store.consumePasswordResetAttempt(
+          user.id,
+          sha256Hex(`${user.id}:000000`),
+          nowIso,
+          5,
+        ),
+      ),
+    )
+    assert.equal(results.filter((r) => r === 'invalid').length, 5)
+    assert.equal(results.filter((r) => r === 'not_found').length, 5)
+
+    // Even with the real code, the exhausted reset code can no longer be used.
+    const afterExhaust = await store.consumePasswordResetAttempt(
+      user.id,
+      sha256Hex(`${user.id}:123456`),
+      nowIso,
+      5,
+    )
+    assert.equal(afterExhaust, 'not_found')
+  })
 })

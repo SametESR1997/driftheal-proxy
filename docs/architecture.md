@@ -17,11 +17,11 @@ A global JSON parser middleware is **not** applied to webhook routes (`POST /w/:
 8. Read raw body as bytes        → new Uint8Array(await c.req.arrayBuffer())
 9. Verify provider authenticity  → BEFORE JSON parsing (500 unconfigured / 401 invalid)
 10. Strict UTF-8 + JSON parse    → Return 400 if invalid
-11. Extract idempotency key      → Header (x-shopify-webhook-id / x-idempotency-key) or payload.id
-12. Durable write (BYTEA)        → Return 503 on failure; never return 202
+11. Extract idempotency key      → Header (x-shopify-webhook-id / x-idempotency-key); payload.id only for Stripe
+12. Durable write (encrypted)    → Return 503 on failure; never return 202
     ├─ Duplicate key             → 200 { status: "duplicate", eventId }
     └─ New record                → 202 { status: "accepted", eventId }
-13. On-demand background worker  → Drains queued events and stops when idle (scale-to-zero friendly)
+13. Event-driven background worker → Drains queued events, schedules exact retry wake-up, sleeps when empty
 ```
 
 ### Provider Verification Methods
@@ -35,7 +35,7 @@ A global JSON parser middleware is **not** applied to webhook routes (`POST /w/:
 | `shopify` | `X-Shopify-Hmac-SHA256` (HMAC-SHA256, base64) | Yes | **base64**, not hex; responds `202` before async processing |
 | `stripe` | `Stripe-Signature` (`t=...,v1=...`) | Yes | HMAC-SHA256 (hex) over `t.rawBody`; ignores `v0`; 300 s tolerance and multiple `v1` rotation |
 
-Source provider signature headers and secret headers are stripped from `safe_headers` and **never forwarded** to the destination. An optional separate `targetSecret` can be encrypted per endpoint and sent as `x-driftheal-target-secret`.
+- Source provider signature headers and secret headers are stripped from `safe_headers` and **never forwarded** to the destination. Non-sensitive allowlisted metadata headers (`x-shopify-topic`, `x-shopify-shop-domain`, `x-shopify-webhook-id`, `x-shopify-api-version`, `stripe-webhook-attempt`, `x-request-id`, `x-idempotency-key`) are forwarded with CR/LF sanitization. An optional separate `targetSecret` can be encrypted per endpoint and sent as `x-driftheal-target-secret`.
 
 ## 2. Data Model (PostgreSQL — `db/001_init.sql` … `db/006_mask_rules.sql`)
 
@@ -62,9 +62,10 @@ Source provider signature headers and secret headers are stripped from `safe_hea
 - Delivery is **at-least-once** (never claimed as exactly-once): downstream targets may accept a webhook just before DriftHeal crashes before recording completion. Every retry and manual replay sends the exact same `x-driftheal-event-id` header so targets can deduplicate safely.
 - `next_attempt_at` represents retry scheduling only; temporary worker ownership uses dedicated `lease_expires_at` and `lease_owner` columns (`db/003_worker_lease.sql`).
 - `listDueEvents` claims rows atomically with `FOR UPDATE SKIP LOCKED`, and `claimEventForReplay` uses a conditional `UPDATE ... RETURNING` scoped by `(id, owner_id)` so concurrent replays and workers cannot double-claim an event (losers receive `409 busy`).
-- Long-running event processing renews the lease periodically via `renewEventLease`; startup calls `recoverExpiredLeases` and a bounded polling interval (`WORKER_POLL_INTERVAL_MS`, default `15000` ms) ensures abandoned or retried events progress even without new incoming webhooks.
+- Long-running event processing renews the lease for every still-pending event in the claimed batch via `renewEventLeases`; each event runs inside its own `try/catch` so a poison event cannot stall other events or tenants. Startup calls `recoverExpiredLeases`, retrying/leased events schedule a single timer aligned with the earliest due timestamp (`findNextDueEventAt`), and when the queue is empty the worker stays completely idle so serverless PostgreSQL can scale to zero. Multi-instance always-on PostgreSQL deployments can opt into periodic idle sweeps via `WORKER_IDLE_RECOVERY_INTERVAL_MS`.
+- Approving a healing rule (via dashboard or Telegram) atomically re-queues matching `drift_detected` events via `requeueDriftedEventsForRule` and wakes the worker immediately.
 - Failed deliveries retry with exponential backoff up to `maxAttempts` before moving to `dlq`.
-- **Safe Mode vs Auto Heal**: Safe Mode holds drifted events until manual approval. Auto Heal only auto-applies unambiguous, collision-free, type-compatible deterministic field renames that drop zero incoming fields and pass Golden Schema validation inside the `worker_threads` runner. AI-suggested rules are never auto-approved. Every decision is recorded in `webhook_events.heal_decision` and `audit_logs` (`rule.auto_healed`).
+- **Safe Mode vs Auto Heal**: Safe Mode holds drifted events until manual approval. Auto Heal only auto-applies unambiguous, collision-free, type-compatible deterministic field renames that drop zero incoming fields and pass Golden Schema validation inside the `worker_threads` runner. AI-suggested rules are never auto-approved. Every decision is recorded in `webhook_events.heal_decision` and `audit_logs` (`rule.auto_healed`). When a schema is fixed and an event validates directly on replay, stale `heal_decision` metadata is cleared.
 - `GET /health` remains a lightweight liveness probe (no DB query), `GET /ready` verifies PostgreSQL connectivity, and `GET /metrics` exposes bounded-cardinality Prometheus metrics only when `METRICS_TOKEN` matches.
 
 ## 4. React 19 Dashboard (Mobile-First & Desktop-Responsive PWA)
@@ -80,7 +81,10 @@ The service worker (`driftheal-shell-v5`) caches shell assets only and never cac
 
 ## 5. Privacy and Security Controls
 
-- **Encrypted payloads at rest (`src/crypto/payload.ts`)**: `webhook_events.raw_body` and `transformed_body` are encrypted with AES-256-GCM using a fresh 96-bit random nonce per write, a versioned envelope (`v2:<keyFp>:<iv>:<tag>:<ciphertext>`), and AAD bound to `(eventId, ownerId, kind)`. Key rotation uses `DRIFTHEAL_PREVIOUS_MASTER_KEYS` plus `pnpm run db:encrypt-payloads -- --rotate`. Legacy plaintext columns remain readable during phased migration and are verified before being cleared to `NULL`.
+- **Encrypted payloads and secrets at rest (`src/crypto/payload.ts`, `src/crypto/secrets.ts`)**: `webhook_events.raw_body` and `transformed_body` are encrypted with AES-256-GCM using a fresh 96-bit random nonce per write, a versioned envelope (`v2:<keyFp>:<iv>:<tag>:<ciphertext>`), and AAD bound to `(eventId, ownerId, kind)`. Endpoint secrets (`auth_config_encrypted`, `target_secret_encrypted`) and payloads both decrypt using `DRIFTHEAL_PREVIOUS_MASTER_KEYS` during rotation via `decryptSecretWithKeyRing` and `pnpm run db:encrypt-payloads -- --rotate`. Legacy plaintext columns remain readable during phased migration and are verified before being cleared to `NULL`.
+- **Production fail-closed defaults**: When `NODE_ENV=production` and maintenance mode is off, missing `DATABASE_URL` or `DRIFTHEAL_MASTER_KEY` aborts startup rather than falling back to in-memory storage or ephemeral keys. Telegram alerts/callbacks stay disabled unless `TELEGRAM_OWNER_ID` is explicitly set to scope them to a single tenant.
+- **Rate limiting & auth hardening**: IP extraction reads from the rightmost side of `X-Forwarded-For` according to `TRUSTED_PROXY_HOPS` (default `1`) so spoofed leftmost entries cannot bypass rate limits. Password reset attempts use a transactional `SELECT ... FOR UPDATE` counter (`consumePasswordResetAttempt`) so parallel guesses cannot exceed 5 attempts.
+- **Bounded Ajv schema cache**: Golden Schemas are cached in a bounded LRU map (200 entries) keyed by SHA-256 of canonical JSON and compiled with a fresh `Ajv2020` instance per miss, preventing both memory growth and duplicate `$id` errors.
 - **Response stream integrity & SSRF protection**: HTTPS-only by default (`ALLOW_HTTP_TARGETS=1` only in non-production dev); blocks `localhost`, `.internal`, trailing-dot variants, private/loopback/link-local/metadata IPv4 and IPv6 ranges (including IPv4-mapped hex `::ffff:7f00:1`, IPv4-compatible `::7f00:1`, and NAT64 `64:ff9b::`), pins validated DNS addresses (with `opts?.all` support), disables IP-literal TLS `servername`, and blocks `3xx` redirects. Note that HTTPS alone does not prevent SSRF. A delivery counts as successful only when a `2xx` response stream ends cleanly within the 16 KB cap without abort, error, premature close, or timeout.
 - **JSONata safety**: Expressions run inside a memory-capped (`32 MB` old gen), time-limited Node.js `worker_threads` runner with forbidden-function filtering (`$eval`, `$function`, `$map`, `$sift`, `$reduce`, `$each`, `$single`, `$assert`, `$error`), size caps, and post-transform Golden Schema validation. Node.js `worker_threads` provide resource isolation, not an OS-level security sandbox.
 - **Log and AI protection (`src/webhook/mask.ts`)**: Normalizes camelCase, PascalCase, snake_case, and kebab-case keys, masks nested objects/arrays and custom endpoint JSON Pointer rules (`maskPaths`, with `*` wildcards), redacts free-text PII/secrets (emails, phone numbers, bearer tokens, card numbers, DB URLs, private keys), preserves generic technical IDs (`id`, `order_id`, `product_name`), and verifies before calling any AI API that collected sensitive values do not appear in the outgoing payload.

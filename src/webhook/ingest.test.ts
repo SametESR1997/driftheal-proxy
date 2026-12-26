@@ -65,11 +65,61 @@ describe('ingestWebhook', () => {
     assert.deepEqual(res.body, { status: 'accepted', eventId: 'evt_1' })
     assert.equal(store.events.length, 1)
     assert.deepEqual(store.events[0].rawBody, raw)
-    assert.equal(store.events[0].idempotencyKey, 'ord_1')
+    assert.equal(store.events[0].idempotencyKey, null)
     assert.deepEqual(store.events[0].safeHeaders, {
       'content-type': 'application/json',
       'x-request-id': 'req_9',
     })
+  })
+
+  it('uses payload.id as idempotency key only for Stripe, never dropping non-Stripe updates', async () => {
+    const store = new MemoryWebhookStore()
+    const customEndpoint: EndpointConfig = {
+      id: 'ep_custom',
+      ownerId: 'usr_1',
+      provider: 'custom',
+      active: true,
+      auth: { type: 'shared_secret', headerName: 'x-webhook-secret', secret: 's' },
+    }
+    const headers = new Headers({ 'content-type': 'application/json', 'x-webhook-secret': 's' })
+
+    const created = await ingestWebhook({
+      endpoint: customEndpoint,
+      headers,
+      rawBody: encode('{"id":"order_1","status":"created"}'),
+      store,
+      nowMs,
+    })
+    const paid = await ingestWebhook({
+      endpoint: customEndpoint,
+      headers,
+      rawBody: encode('{"id":"order_1","status":"paid"}'),
+      store,
+      nowMs,
+    })
+    assert.equal(created.status, 202)
+    assert.equal(paid.status, 202)
+    assert.equal(store.events.length, 2)
+
+    const stripeSecret = 'whsec_idem'
+    const stripeBody = encode('{"id":"evt_unique_1","type":"invoice.paid"}')
+    const sig = createHmac('sha256', stripeSecret).update(`${nowSec}.`).update(stripeBody).digest('hex')
+    const stripeEndpoint: EndpointConfig = {
+      id: 'ep_stripe',
+      ownerId: 'usr_1',
+      provider: 'stripe',
+      active: true,
+      auth: { type: 'stripe_signature', secret: stripeSecret },
+    }
+    const stripeHeaders = new Headers({
+      'content-type': 'application/json',
+      'stripe-signature': `t=${nowSec},v1=${sig}`,
+    })
+    const s1 = await ingestWebhook({ endpoint: stripeEndpoint, headers: stripeHeaders, rawBody: stripeBody, store, nowMs })
+    const s2 = await ingestWebhook({ endpoint: stripeEndpoint, headers: stripeHeaders, rawBody: stripeBody, store, nowMs })
+    assert.equal(s1.status, 202)
+    assert.equal(s2.status, 200)
+    assert.equal(s2.body.status, 'duplicate')
   })
 
   it('rejects unauthenticated requests before parsing malformed JSON', async () => {

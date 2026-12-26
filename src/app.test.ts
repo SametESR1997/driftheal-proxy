@@ -3,7 +3,7 @@ import { createHmac } from 'node:crypto'
 import { describe, it } from 'node:test'
 import Stripe from 'stripe'
 import { createApp } from './app.ts'
-import { generateMasterKey, sha256Hex } from './crypto/secrets.ts'
+import { encryptSecret, generateMasterKey, sha256Hex } from './crypto/secrets.ts'
 import { normalizeDatabaseUrl } from './db/config.ts'
 import { MemoryStore } from './store/memory.ts'
 import { verifyShopifyHmac, verifyStripeSignature } from './webhook/auth.ts'
@@ -140,20 +140,24 @@ describe('Hono app integration', () => {
     })
     assert.equal(crossApprove.status, 404)
 
-    // User A approves rule and replays the drifted event.
+    // User A approves rule: waiting drifted event is automatically requeued and delivered.
     const approveRes = await app.request(`/api/rules/${rulesRes.rules[0].id}/approve`, {
       method: 'POST',
       headers: { cookie: cookieA },
     })
     assert.equal(approveRes.status, 200)
+    const approveJson = (await approveRes.json()) as { requeuedEvents: number }
+    assert.equal(approveJson.requeuedEvents, 1)
+    assert.equal(deliveredPayloads.length, 2)
+    assert.deepEqual(JSON.parse(deliveredPayloads[1].body), { id: 'ord_2', totalAmount: 99 })
 
+    // Manual replay after delivery still succeeds with at-least-once semantics and same event ID.
     const replayRes = await app.request(`/api/events/${driftedJson.eventId}/replay`, {
       method: 'POST',
       headers: { cookie: cookieA },
     })
     assert.equal(replayRes.status, 200)
-    assert.equal(deliveredPayloads.length, 2)
-    assert.deepEqual(JSON.parse(deliveredPayloads[1].body), { id: 'ord_2', totalAmount: 99 })
+    assert.equal(deliveredPayloads.length, 3)
 
     // 3. GDPR erasure removes PII, sessions, raw event payloads, and writes pseudonymized audit log.
     const userA = await store.findUserByEmail('alice@example.com')
@@ -318,5 +322,73 @@ describe('Hono app integration', () => {
       normalizeDatabaseUrl('postgresql://user:pass@127.0.0.1:5432/driftheal'),
       'postgresql://user:pass@127.0.0.1:5432/driftheal',
     )
+  })
+
+  it('reads rightmost X-Forwarded-For hop for rate limiting and decrypts endpoint secrets with previousMasterKeys', async () => {
+    const store = new MemoryStore()
+    const oldKey = generateMasterKey()
+    const newKey = generateMasterKey()
+    let deliveredSecret: string | undefined
+
+    const app = createApp({
+      store,
+      masterKey: newKey,
+      previousMasterKeys: [oldKey],
+      trustProxy: true,
+      trustedProxyHops: 1,
+      authRateLimitMax: 2,
+      processImmediately: true,
+      deliver: async (input) => {
+        deliveredSecret = input.targetSecret
+        return { ok: true, statusCode: 200, errorCode: null, durationMs: 1 }
+      },
+    })
+
+    // Spoofed leftmost IP must not bypass rate limits when proxy appends the real client IP on the right.
+    const req1 = await app.request('/api/auth/login', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-forwarded-for': '1.1.1.1, 203.0.113.5' },
+      body: JSON.stringify({ email: 'x@example.com', password: 'wrong' }),
+    })
+    const req2 = await app.request('/api/auth/login', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-forwarded-for': '2.2.2.2, 203.0.113.5' },
+      body: JSON.stringify({ email: 'x@example.com', password: 'wrong' }),
+    })
+    const req3 = await app.request('/api/auth/login', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-forwarded-for': '3.3.3.3, 203.0.113.5' },
+      body: JSON.stringify({ email: 'x@example.com', password: 'wrong' }),
+    })
+    assert.equal(req1.status, 401)
+    assert.equal(req2.status, 401)
+    assert.equal(req3.status, 429)
+
+    // Endpoint encrypted with oldKey still accepts webhooks and delivers targetSecret after master key rotation.
+    const user = await store.createUser({ email: 'rot@example.com', name: 'Rot', passwordHash: 'a:b' })
+    const ep = await store.createEndpoint({
+      ownerId: user.id,
+      name: 'Rotated EP',
+      provider: 'custom',
+      targetUrl: 'https://hooks.example.com/rot',
+      authType: 'shared_secret',
+      authConfigEncrypted: encryptSecret(
+        JSON.stringify({ type: 'shared_secret', headerName: 'x-webhook-secret', secret: 'src-old' }),
+        oldKey,
+      ),
+      targetSecretEncrypted: encryptSecret('dst-old', oldKey),
+      mode: 'safe',
+      goldenSchema: null,
+      retentionDays: 30,
+      maxBodyBytes: 1024 * 1024,
+    })
+
+    const hook = await app.request(`/w/${ep.id}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-webhook-secret': 'src-old' },
+      body: JSON.stringify({ ok: true }),
+    })
+    assert.equal(hook.status, 202)
+    assert.equal(deliveredSecret, 'dst-old')
   })
 })

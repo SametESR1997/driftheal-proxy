@@ -32,13 +32,17 @@ services:
         value: DriftHeal Proxy
       - key: DRIFTHEAL_PREVIOUS_MASTER_KEYS
         sync: false
-      - key: WORKER_POLL_INTERVAL_MS
-        value: "15000"
+      - key: WORKER_IDLE_RECOVERY_INTERVAL_MS
+        value: "0"
       - key: WORKER_LEASE_MS
         value: "60000"
+      - key: TRUSTED_PROXY_HOPS
+        value: "1"
       - key: LOG_LEVEL
         value: INFO
       - key: LOG_FORMAT
         value: json
       - key: METRICS_TOKEN
         sync: false
+      - key: MAINTENANCE_MODE
+        value: "1"

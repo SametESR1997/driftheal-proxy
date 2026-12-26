@@ -6,7 +6,9 @@ import { encryptSecret, generateMasterKey } from '../crypto/secrets.ts'
 import { MemoryStore } from '../store/memory.ts'
 import {
   MAX_RESPONSE_BYTES,
+  buildDeliveryHeaders,
   consumeDeliveryResponse,
+  deliverWebhookSafely,
   isBlockedIp,
   validateTargetUrlSyntax,
   type DeliveryResponse,
@@ -204,6 +206,44 @@ describe('response stream handling', () => {
     })
     assert.equal(incomplete.ok, false)
     assert.equal(incomplete.errorCode, 'response_incomplete')
+  })
+
+  it('forwards allowlisted safe provider headers and never forwards auth or signature headers', async () => {
+    const built = buildDeliveryHeaders({
+      contentType: 'application/json',
+      bodyLength: 2,
+      eventId: 'evt_hdr_1',
+      targetSecret: 'dst-secret',
+      safeHeaders: {
+        'x-shopify-topic': 'orders/paid\r\nX-Injected: bad',
+        'x-shopify-shop-domain': 'shop.myshopify.com',
+        'x-request-id': 'req_42',
+        authorization: 'Bearer leak',
+        cookie: 'sid=1',
+        'stripe-signature': 't=1,v1=sig',
+        'x-webhook-secret': 'src-secret',
+      },
+    })
+    assert.equal(built['x-shopify-topic'], 'orders/paid X-Injected: bad')
+    assert.equal(built['x-shopify-shop-domain'], 'shop.myshopify.com')
+    assert.equal(built['x-request-id'], 'req_42')
+    assert.equal(built['x-driftheal-event-id'], 'evt_hdr_1')
+    assert.equal(built['x-driftheal-target-secret'], 'dst-secret')
+    assert.equal('authorization' in built, false)
+    assert.equal('cookie' in built, false)
+    assert.equal('stripe-signature' in built, false)
+    assert.equal('x-webhook-secret' in built, false)
+
+    const blocked = await deliverWebhookSafely({
+      targetUrl: 'http://127.0.0.1:9999/hook',
+      body: new TextEncoder().encode('{}'),
+      contentType: 'application/json',
+      eventId: 'evt_hdr_1',
+      safeHeaders: { 'x-shopify-topic': 'orders/paid' },
+      policy: { allowHttpForDev: true },
+    })
+    assert.equal(blocked.ok, false)
+    assert.equal(blocked.errorCode, 'blocked_ip')
   })
 })
 

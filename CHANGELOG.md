@@ -4,6 +4,30 @@ All notable changes to DriftHeal Proxy are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-27
+
+### Added
+
+- Maintenance mode lock (`MAINTENANCE_MODE`, defaulting to `1` in production until explicitly set to `0`) returning a CSP-safe `503` status page for browsers and JSON for API/webhook routes while keeping `GET /health` at `200`.
+- `decryptSecretWithKeyRing` so `DRIFTHEAL_PREVIOUS_MASTER_KEYS` rotates endpoint secrets (`auth_config_encrypted`, `target_secret_encrypted`) alongside event payloads; extended `pnpm run db:encrypt-payloads -- --rotate` to re-encrypt endpoint secrets.
+- Automatic re-queueing of matching `drift_detected` events (`requeueDriftedEventsForRule`) when a healing rule is approved via dashboard or Telegram, returning `requeuedEvents` in the API response and UI toast.
+- Allowlisted safe metadata header forwarding (`x-shopify-topic`, `x-shopify-shop-domain`, `x-shopify-webhook-id`, `x-shopify-api-version`, `stripe-webhook-attempt`, `x-request-id`, `x-idempotency-key`) with CR/LF stripping via `buildDeliveryHeaders`.
+- Single-tenant owner binding (`TELEGRAM_OWNER_ID`) for Telegram drift alerts and callbacks.
+- Atomic password reset attempt tracking (`consumePasswordResetAttempt` with PostgreSQL `FOR UPDATE` row locking).
+- Smart idle worker scheduling (`findNextDueEventAt`): wakes precisely for the earliest retrying/leased event and sleeps completely when the queue is empty so serverless PostgreSQL (e.g., Neon) can scale to zero. Multi-instance always-on deployments can opt into periodic sweeps via `WORKER_IDLE_RECOVERY_INTERVAL_MS`.
+- Configurable `TRUSTED_PROXY_HOPS` (default `1`) reading from the right side of `X-Forwarded-For`.
+
+### Fixed
+
+- Restricted `payload.id` idempotency fallback strictly to `stripe` in `src/webhook/ingest.ts` so non-Stripe entity updates (e.g. `order_1` created then paid) are never dropped as duplicates.
+- Isolated every event inside `processDueEvents` with per-event `try/catch`, safe retry/DLQ transition, and lease release so a single poison event cannot stall the queue for other events or tenants.
+- Replaced single-event heartbeat with batch-wide lease renewal (`renewEventLeases`) covering all unprocessed events in a claimed batch to prevent duplicate delivery during slow batches.
+- Added `pg.Pool` `'error'` listener and `.catch()` error handling on the retention timer in `src/server.ts` to prevent unhandled rejections from crashing the process.
+- Made production startup fail closed when `DATABASE_URL` is missing (instead of falling back to `MemoryStore`).
+- Replaced Ajv's object-identity schema cache with a bounded content-hash LRU cache (200 entries) using fresh `Ajv2020` instances per miss, preventing memory growth and duplicate `$id` errors.
+- Cleared stale `healDecision` metadata when replaying an event that validates directly after fixing a Golden Schema.
+- Expanded PII masking for personal names (`firstName`, `lastName`, `ad`, `soyad`, `customer.name` while keeping `product.name`), city/address fields (`city`, `sehir`, `adres`, `addressLine1`), numeric phones, checksum-validated numeric/text TCKN, and numeric values inside `collectSensitiveValues`.
+
 ## [0.2.0] - 2026-12-26
 
 ### Added

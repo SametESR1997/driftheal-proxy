@@ -172,7 +172,9 @@ export const api = {
       body: JSON.stringify({ sample, jsonataExpression }),
     }),
   approveRule: (ruleId: string) =>
-    request<{ rule: HealingRule }>(`/api/rules/${ruleId}/approve`, { method: 'POST' }),
+    request<{ rule: HealingRule; requeuedEvents?: number }>(`/api/rules/${ruleId}/approve`, {
+      method: 'POST',
+    }),
   rejectRule: (ruleId: string) =>
     request<{ rule: HealingRule }>(`/api/rules/${ruleId}/reject`, { method: 'POST' }),
 
