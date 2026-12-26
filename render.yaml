@@ -45,4 +45,4 @@ services:
       - key: METRICS_TOKEN
         sync: false
       - key: MAINTENANCE_MODE
-        value: "1"
+        value: "0"
