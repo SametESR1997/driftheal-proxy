@@ -1,9 +1,90 @@
 import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
+import http from 'node:http'
 import { describe, it } from 'node:test'
 import { encryptSecret, generateMasterKey } from '../crypto/secrets.ts'
 import { MemoryStore } from '../store/memory.ts'
-import { isBlockedIp, validateTargetUrlSyntax } from './ssrf.ts'
+import {
+  MAX_RESPONSE_BYTES,
+  consumeDeliveryResponse,
+  isBlockedIp,
+  validateTargetUrlSyntax,
+  type DeliveryResponse,
+} from './ssrf.ts'
 import { computeBackoffMs, processSingleEvent } from './worker.ts'
+
+async function runWithLocalServer(
+  handler: http.RequestListener,
+  timeoutMs = 2000,
+): Promise<DeliveryResponse> {
+  const server = http.createServer(handler)
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()))
+  const addr = server.address()
+  if (!addr || typeof addr === 'string') {
+    server.close()
+    throw new Error('Unexpected server address')
+  }
+  const start = Date.now()
+  try {
+    return await new Promise<DeliveryResponse>((resolve) => {
+      let settled = false
+      const finish = (statusCode: number | null, errorCode: string | null, completedCleanly = false) => {
+        if (settled) return
+        settled = true
+        const ok =
+          completedCleanly &&
+          errorCode === null &&
+          statusCode !== null &&
+          statusCode >= 200 &&
+          statusCode < 300
+        resolve({ ok, statusCode, errorCode, durationMs: Date.now() - start })
+      }
+      const req = http.request(
+        { host: '127.0.0.1', port: addr.port, method: 'POST', path: '/', timeout: timeoutMs },
+        (res) => consumeDeliveryResponse(res, req, MAX_RESPONSE_BYTES, finish),
+      )
+      req.on('timeout', () => {
+        finish(null, 'timeout', false)
+        req.destroy()
+      })
+      req.on('error', () => finish(null, 'network_error', false))
+      req.end('{}')
+    })
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+  }
+}
+
+function runSyntheticStream(
+  statusCode: number,
+  emitFn: (res: EventEmitter & { statusCode: number; complete: boolean; destroy: () => void }) => void,
+): DeliveryResponse {
+  const calls: DeliveryResponse[] = []
+  const emitter = new EventEmitter()
+  const res = Object.assign(emitter, {
+    statusCode,
+    complete: true,
+    destroy() {
+      emitter.emit('close')
+    },
+  })
+  const req = Object.assign(new EventEmitter(), {
+    destroy() {},
+  })
+  consumeDeliveryResponse(
+    res as unknown as http.IncomingMessage,
+    req as unknown as http.ClientRequest,
+    MAX_RESPONSE_BYTES,
+    (sc, errorCode, completedCleanly = false) => {
+      const ok =
+        completedCleanly && errorCode === null && sc !== null && sc >= 200 && sc < 300
+      calls.push({ ok, statusCode: sc, errorCode, durationMs: 0 })
+    },
+  )
+  emitFn(res)
+  assert.equal(calls.length, 1, 'delivery must settle exactly once')
+  return calls[0]
+}
 
 describe('SSRF protection', () => {
   it('blocks loopback, private, link-local, metadata, and IPv4-mapped addresses', () => {
@@ -45,6 +126,84 @@ describe('SSRF protection', () => {
     assert.equal(validateTargetUrlSyntax('https://[::ffff:169.254.169.254]/latest/meta-data').ok, false)
     assert.equal(validateTargetUrlSyntax('https://user:pass@example.com/hook').ok, false)
     assert.equal(validateTargetUrlSyntax('https://hooks.example.com/in').ok, true)
+  })
+})
+
+describe('response stream handling', () => {
+  it('succeeds on normal 200 and exact max-size response', async () => {
+    const ok = await runWithLocalServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/plain' })
+      res.end('ok')
+    })
+    assert.equal(ok.ok, true)
+    assert.equal(ok.statusCode, 200)
+    assert.equal(ok.errorCode, null)
+
+    const exact = await runWithLocalServer((_req, res) => {
+      res.writeHead(200)
+      res.end(Buffer.alloc(MAX_RESPONSE_BYTES, 0x61))
+    })
+    assert.equal(exact.ok, true)
+    assert.equal(exact.statusCode, 200)
+    assert.equal(exact.errorCode, null)
+  })
+
+  it('rejects 400, 500, 302 redirects, oversized responses, and timeouts', async () => {
+    const r400 = await runWithLocalServer((_req, res) => { res.writeHead(400); res.end('bad') })
+    assert.deepEqual({ ok: r400.ok, sc: r400.statusCode, err: r400.errorCode }, { ok: false, sc: 400, err: 'http_400' })
+
+    const r500 = await runWithLocalServer((_req, res) => { res.writeHead(500); res.end('err') })
+    assert.deepEqual({ ok: r500.ok, sc: r500.statusCode, err: r500.errorCode }, { ok: false, sc: 500, err: 'http_500' })
+
+    const r302 = await runWithLocalServer((_req, res) => {
+      res.writeHead(302, { location: 'http://169.254.169.254/' })
+      res.end()
+    })
+    assert.deepEqual({ ok: r302.ok, sc: r302.statusCode, err: r302.errorCode }, { ok: false, sc: 302, err: 'redirect_blocked' })
+
+    const tooBig = await runWithLocalServer((_req, res) => {
+      res.writeHead(200)
+      res.end(Buffer.alloc(MAX_RESPONSE_BYTES + 1, 0x61))
+    })
+    assert.equal(tooBig.ok, false)
+    assert.equal(tooBig.statusCode, 200)
+    assert.equal(tooBig.errorCode, 'response_too_large')
+
+    const timedOut = await runWithLocalServer((_req, _res) => {
+      // Intentionally never respond.
+    }, 100)
+    assert.equal(timedOut.ok, false)
+    assert.equal(timedOut.errorCode, 'timeout')
+  })
+
+  it('never reports success after stream abort, stream error, or premature close following HTTP 200', () => {
+    const aborted = runSyntheticStream(200, (res) => {
+      res.emit('aborted')
+      res.emit('close')
+    })
+    assert.equal(aborted.ok, false)
+    assert.equal(aborted.errorCode, 'response_aborted')
+
+    const errored = runSyntheticStream(200, (res) => {
+      res.emit('error', new Error('boom'))
+      res.emit('end')
+    })
+    assert.equal(errored.ok, false)
+    assert.equal(errored.errorCode, 'response_error')
+
+    const closedEarly = runSyntheticStream(200, (res) => {
+      res.emit('data', Buffer.from('partial'))
+      res.emit('close')
+    })
+    assert.equal(closedEarly.ok, false)
+    assert.equal(closedEarly.errorCode, 'response_closed_early')
+
+    const incomplete = runSyntheticStream(200, (res) => {
+      res.complete = false
+      res.emit('end')
+    })
+    assert.equal(incomplete.ok, false)
+    assert.equal(incomplete.errorCode, 'response_incomplete')
   })
 })
 
