@@ -1,0 +1,46 @@
+name: Bug Report
+description: Report a reproducible bug in DriftHeal Proxy
+title: "bug: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! **Never paste secrets, API keys, database URLs, or unmasked customer webhook payloads.**
+        For security vulnerabilities, use **GitHub Security Advisories** instead.
+  - type: textarea
+    id: summary
+    attributes:
+      label: Description
+      description: What happened and what did you expect to happen?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Create an endpoint with provider ...
+        2. Send payload ...
+        3. Observe status ...
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Affected Area
+      options:
+        - Webhook ingestion / provider verification
+        - Schema drift detection / JSONata sandbox
+        - Outbound delivery / SSRF protection
+        - Dashboard UI / PWA
+        - Database / migrations
+        - AI rule suggester / Telegram alerts
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      placeholder: e.g., Node 24, PostgreSQL 18 / Neon, Render, Chrome / Safari

@@ -4,7 +4,23 @@
 
 # DriftHeal Proxy
 
-Webhook proxy that sits between your source services and destinations to detect JSON schema drift, mask sensitive data, and recover events safely before anything breaks silently.
+<p align="center">
+  <a href="https://github.com/SametESR1997/driftheal-proxy/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/SametESR1997/driftheal-proxy/actions/workflows/ci.yml/badge.svg" /></a>
+  <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-34d399.svg" /></a>
+  <img alt="Node.js 24+" src="https://img.shields.io/badge/Node.js-24%2B-38bdf8.svg" />
+  <a href="https://driftheal-proxy.onrender.com"><img alt="Live Demo" src="https://img.shields.io/badge/Demo-Render-0ea5e9.svg" /></a>
+</p>
+
+<p align="center">
+  Webhook proxy that sits between your source services and destinations to detect JSON schema drift, mask sensitive data, and recover events safely before anything breaks silently.
+</p>
+
+<p align="center">
+  <a href="https://driftheal-proxy.onrender.com"><strong>Live Demo</strong></a> ·
+  <a href="docs/architecture.md">Architecture</a> ·
+  <a href="docs/providers-guide.md">Providers Guide</a> ·
+  <a href="SECURITY.md">Security</a>
+</p>
 
 ```text
 Source Service (Stripe / Shopify / n8n / Make / Zapier / Custom)
@@ -116,6 +132,9 @@ docker run --rm -p 3000:3000 driftheal-proxy
 - [Architecture & Security Boundaries](docs/architecture.md)
 - [Provider Verification Guide](docs/providers-guide.md)
 - [Security Policy](SECURITY.md)
+- [Contributing Guide](CONTRIBUTING.md)
+- [Code of Conduct](CODE_OF_CONDUCT.md)
+- [Changelog](CHANGELOG.md)
 
 ## Repository Layout
 

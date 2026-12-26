@@ -1,6 +1,6 @@
 # Provider Verification Guide (Live Render HTTPS)
 
-Use your live Render URL (`https://<your-service>.onrender.com`) to connect and verify each webhook provider. Never paste API keys, signing secrets, or database URLs into chat or Git.
+Use your live Render URL (`https://driftheal-proxy.onrender.com`, or your own host URL when self-hosting) to connect and verify each webhook provider. Never paste API keys, signing secrets, or database URLs into chat or Git.
 
 ## 1. Custom JSON
 
@@ -13,7 +13,7 @@ Use your live Render URL (`https://<your-service>.onrender.com`) to connect and 
 5. Send a drifted payload:
 
 ```bash
-curl -X POST "https://<your-service>.onrender.com/w/<endpoint-id>" \
+curl -X POST "https://driftheal-proxy.onrender.com/w/<endpoint-id>" \
   -H "Content-Type: application/json" \
   -H "X-Webhook-Secret: <your-secret>" \
   -d '{"id":"ord_2","total_amount":99}'
@@ -67,7 +67,7 @@ Register your webhook with Telegram:
 ```bash
 curl -X POST "https://api.telegram.org/bot<BOT_TOKEN>/setWebhook" \
   -H "Content-Type: application/json" \
-  -d '{"url":"https://<your-service>.onrender.com/webhooks/telegram","secret_token":"<TELEGRAM_WEBHOOK_SECRET>"}'
+  -d '{"url":"https://driftheal-proxy.onrender.com/webhooks/telegram","secret_token":"<TELEGRAM_WEBHOOK_SECRET>"}'
 ```
 
 ## Optional: AI Drift Suggestions (Safe Mode)
