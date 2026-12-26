@@ -4,7 +4,7 @@ Thank you for contributing to DriftHeal Proxy. Because this project handles auth
 
 ## Development Setup
 
-- **Node.js**: 24 or newer (CI runs Node 24)
+- **Node.js**: 26 or newer (CI and Docker run Node 26)
 - **Package manager**: `pnpm` v12 (do not commit `package-lock.json` or use `npm` for dependencies)
 - **Database**: Optional for local development. Leave `DATABASE_URL` empty to use the in-memory store, or configure PostgreSQL and run `pnpm run db:migrate`.
 

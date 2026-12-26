@@ -76,7 +76,7 @@ The service worker (`driftheal-shell-v4`) caches shell assets only and never cac
 
 ## 6. Reference Deployment
 
-- **API & PWA**: Docker container (`node:24-slim`, non-root `USER node`) deployed on Render (`render.yaml`, Frankfurt, `healthCheckPath: /health`, `TRUST_PROXY=1`).
+- **API & PWA**: Docker container (`node:26-slim`, non-root `USER node`) deployed on Render (`render.yaml`, Frankfurt, `healthCheckPath: /health`, `TRUST_PROXY=1`).
 - **Database**: Neon Serverless PostgreSQL (pooled URL for runtime, direct URL for `pnpm run db:migrate`).
 - **Optional Integrations**: OpenAI-compatible AI rule suggester (`src/ai/suggest.ts`) and Telegram Bot alerts/callbacks (`src/notify/telegram.ts`, `POST /webhooks/telegram`).
-- **CI**: GitHub Actions (`.github/workflows/ci.yml`) runs `typecheck`, `lint`, `test`, and `build:web` on Node 24 with `pnpm` v12.
+- **CI**: GitHub Actions (`.github/workflows/ci.yml`) runs `typecheck`, `lint`, `test`, and `build:web` on Node 26 with `pnpm` v12.

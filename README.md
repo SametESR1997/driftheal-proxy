@@ -7,7 +7,7 @@
 <p align="center">
   <a href="https://github.com/SametESR1997/driftheal-proxy/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/SametESR1997/driftheal-proxy/actions/workflows/ci.yml/badge.svg" /></a>
   <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-34d399.svg" /></a>
-  <img alt="Node.js 24+" src="https://img.shields.io/badge/Node.js-24%2B-38bdf8.svg" />
+  <img alt="Node.js 26+" src="https://img.shields.io/badge/Node.js-26%2B-38bdf8.svg" />
   <a href="https://driftheal-proxy.onrender.com"><img alt="Live Demo" src="https://img.shields.io/badge/Demo-Render-0ea5e9.svg" /></a>
 </p>
 
