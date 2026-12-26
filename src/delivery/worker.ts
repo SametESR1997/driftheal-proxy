@@ -179,6 +179,7 @@ export async function processSingleEvent(
                   goldenSchema: endpoint.goldenSchema,
                   payload: parsedPayload,
                   driftErrors: check.errors,
+                  maskPaths: endpoint.maskPaths,
                 })
               : null
             const fallback = !aiSuggestion

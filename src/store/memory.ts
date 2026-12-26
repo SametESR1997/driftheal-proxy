@@ -146,6 +146,7 @@ export class MemoryStore implements DriftHealStore {
     const record: EndpointRecord = {
       id: randomUUID(),
       ...input,
+      maskPaths: input.maskPaths ? [...input.maskPaths] : [],
       active: true,
       createdAtIso: now,
       updatedAtIso: now,

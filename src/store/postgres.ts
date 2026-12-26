@@ -59,6 +59,7 @@ const mapEndpoint = (row: Record<string, unknown>): EndpointRecord => ({
   targetSecretEncrypted: (row.target_secret_encrypted as string | null) ?? null,
   mode: row.mode as EndpointRecord['mode'],
   goldenSchema: (row.golden_schema as EndpointRecord['goldenSchema']) ?? null,
+  maskPaths: Array.isArray(row.mask_paths) ? (row.mask_paths as string[]) : [],
   active: Boolean(row.active),
   retentionDays: Number(row.retention_days),
   maxBodyBytes: Number(row.max_body_bytes),
@@ -321,9 +322,9 @@ export class PostgresStore implements DriftHealStore {
       `INSERT INTO endpoints (
          id, owner_id, name, provider, target_url, auth_type,
          auth_config_encrypted, target_secret_encrypted, mode,
-         golden_schema, retention_days, max_body_bytes
+         golden_schema, mask_paths, retention_days, max_body_bytes
        )
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13)
        RETURNING *`,
       [
         id,
@@ -336,6 +337,7 @@ export class PostgresStore implements DriftHealStore {
         input.targetSecretEncrypted,
         input.mode,
         input.goldenSchema ? JSON.stringify(input.goldenSchema) : null,
+        JSON.stringify(input.maskPaths ?? []),
         input.retentionDays,
         input.maxBodyBytes,
       ],
@@ -383,6 +385,9 @@ export class PostgresStore implements DriftHealStore {
     if (patch.mode !== undefined) push('mode', patch.mode)
     if (patch.goldenSchema !== undefined) {
       push('golden_schema', patch.goldenSchema ? JSON.stringify(patch.goldenSchema) : null)
+    }
+    if (patch.maskPaths !== undefined) {
+      push('mask_paths', JSON.stringify(patch.maskPaths))
     }
     if (patch.active !== undefined) push('active', patch.active)
     if (patch.authType !== undefined) push('auth_type', patch.authType)

@@ -64,6 +64,7 @@ export interface EndpointRecord {
   targetSecretEncrypted: string | null
   mode: EndpointMode
   goldenSchema: JsonSchema | null
+  maskPaths?: string[]
   active: boolean
   retentionDays: number
   maxBodyBytes: number
@@ -135,6 +136,7 @@ export interface CreateEndpointInput {
   targetSecretEncrypted: string | null
   mode: EndpointMode
   goldenSchema: JsonSchema | null
+  maskPaths?: string[]
   retentionDays: number
   maxBodyBytes: number
 }
@@ -182,6 +184,7 @@ export interface DriftHealStore extends WebhookStore {
       targetUrl: string
       mode: EndpointMode
       goldenSchema: JsonSchema | null
+      maskPaths: string[]
       active: boolean
       authType: EndpointAuthConfig['type']
       authConfigEncrypted: string

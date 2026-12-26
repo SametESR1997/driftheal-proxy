@@ -32,7 +32,7 @@ import type { DriftHealStore, EndpointMode, EndpointRecord, EventStatus, Webhook
 import { runSafeJsonataTransform } from './transform/jsonata.ts'
 import { safeEqual, type EndpointAuthConfig, type Provider } from './webhook/auth.ts'
 import { DEFAULT_MAX_BODY_BYTES, ingestWebhook } from './webhook/ingest.ts'
-import { maskForLogOrAi } from './webhook/mask.ts'
+import { maskForLogOrAi, validateMaskPaths } from './webhook/mask.ts'
 
 const SESSION_COOKIE = 'dh_session'
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000
@@ -90,6 +90,7 @@ function sanitizeEndpoint(ep: EndpointRecord) {
     targetSecretConfigured: Boolean(ep.targetSecretEncrypted),
     mode: ep.mode,
     goldenSchema: ep.goldenSchema,
+    maskPaths: ep.maskPaths ?? [],
     active: ep.active,
     retentionDays: ep.retentionDays,
     maxBodyBytes: ep.maxBodyBytes,
@@ -98,12 +99,12 @@ function sanitizeEndpoint(ep: EndpointRecord) {
   }
 }
 
-function sanitizeEvent(ev: WebhookEventRecord) {
+function sanitizeEvent(ev: WebhookEventRecord, customMaskPaths: string[] = []) {
   let maskedPayload: unknown = null
   if (ev.status !== 'erased' && ev.rawBody.byteLength > 0) {
     try {
       const parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(ev.rawBody))
-      maskedPayload = maskForLogOrAi(parsed)
+      maskedPayload = maskForLogOrAi(parsed, { customPaths: customMaskPaths })
     } catch {
       maskedPayload = '[UNPARSEABLE]'
     }
@@ -128,7 +129,9 @@ function sanitizeEvent(ev: WebhookEventRecord) {
     safeHeaders: ev.safeHeaders,
     maskedPayload,
     maskedTransformedBody:
-      ev.transformedBody !== null ? maskForLogOrAi(ev.transformedBody) : null,
+      ev.transformedBody !== null
+        ? maskForLogOrAi(ev.transformedBody, { customPaths: customMaskPaths })
+        : null,
   }
 }
 
@@ -657,6 +660,13 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
       goldenSchema = body.goldenSchema
     }
 
+    let maskPaths: string[] = []
+    if (body?.maskPaths !== undefined) {
+      const checked = validateMaskPaths(body.maskPaths)
+      if (!checked.ok) return c.json({ error: checked.reason }, 400)
+      maskPaths = checked.paths
+    }
+
     const endpoint = await store.createEndpoint({
       ownerId: c.var.userId,
       name,
@@ -667,6 +677,7 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
       targetSecretEncrypted: targetSecret ? encryptSecret(targetSecret, masterKey) : null,
       mode,
       goldenSchema,
+      maskPaths,
       retentionDays,
       maxBodyBytes: DEFAULT_MAX_BODY_BYTES,
     })
@@ -702,6 +713,11 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
       } else {
         return c.json({ error: 'invalid_golden_schema' }, 400)
       }
+    }
+    if (body.maskPaths !== undefined) {
+      const checked = validateMaskPaths(body.maskPaths)
+      if (!checked.ok) return c.json({ error: checked.reason }, 400)
+      patch.maskPaths = checked.paths
     }
     if (body.auth !== undefined) {
       const auth = parseAuthInput(body.auth)
@@ -745,8 +761,14 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
     const status = rawStatus && VALID_EVENT_STATUSES.has(rawStatus as EventStatus)
       ? (rawStatus as EventStatus)
       : undefined
-    const events = await store.listEventsForOwner(c.var.userId, { endpointId, status })
-    return c.json({ events: events.map(sanitizeEvent) })
+    const [events, endpoints] = await Promise.all([
+      store.listEventsForOwner(c.var.userId, { endpointId, status }),
+      store.listEndpointsByOwner(c.var.userId),
+    ])
+    const maskByEndpoint = new Map(endpoints.map((ep) => [ep.id, ep.maskPaths ?? []]))
+    return c.json({
+      events: events.map((ev) => sanitizeEvent(ev, maskByEndpoint.get(ev.endpointId) ?? [])),
+    })
   })
 
   api.get('/events/:id/attempts', async (c) => {
@@ -794,7 +816,10 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
       goldenSchema: endpoint.goldenSchema,
     })
     return result.ok
-      ? c.json({ ok: true, maskedOutput: maskForLogOrAi(result.value) })
+      ? c.json({
+          ok: true,
+          maskedOutput: maskForLogOrAi(result.value, { customPaths: endpoint.maskPaths }),
+        })
       : c.json({ ok: false, reason: result.reason, schemaErrors: result.schemaErrors ?? [] }, 422)
   })
 
