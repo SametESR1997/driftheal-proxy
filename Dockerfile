@@ -1,4 +1,4 @@
-FROM node:24-slim AS build
+FROM node:26-slim AS build
 WORKDIR /app
 RUN npm install -g pnpm@12
 COPY package.json pnpm-lock.yaml ./
@@ -7,7 +7,7 @@ COPY vite.config.ts tsconfig.json tsconfig.web.json ./
 COPY web ./web
 RUN pnpm run build:web
 
-FROM node:24-slim AS runtime
+FROM node:26-slim AS runtime
 ENV NODE_ENV=production
 ENV PORT=3000
 WORKDIR /app
