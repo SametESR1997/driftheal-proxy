@@ -45,6 +45,7 @@ Destination Service
 - **Safe Mode rule healing**: Drifted events are held safely (`drift_detected`) until a proposed JSONata rule is tested in an isolated `worker_threads` sandbox, validated back against the Golden Schema, and explicitly approved.
 - **Optional AI drift suggestions**: OpenAI-compatible adapter (`AI_API_URL`, `AI_API_KEY`, `AI_MODEL`) that sends only masked payloads and sandbox-verifies every proposal before saving it as `proposed`.
 - **Optional Telegram alerts & inline approval**: Masked drift notifications with fail-closed callback verification (`X-Telegram-Bot-Api-Secret-Token` + `chat_id` check + idempotent state transition).
+- **Optional Turnstile & Brevo password reset**: Confirm-password validation on Sign Up and Reset Password, optional Cloudflare Turnstile bot protection on authentication endpoints, and optional Brevo 6-digit email password reset codes (hashed at rest, 10 min TTL, single-use, anti-enumeration).
 - **SSRF & privacy controls**: HTTPS-only destination policy by default, private/loopback/link-local/metadata IP blocking (IPv4 & IPv6), DNS pinning against rebinding, blocked `3xx` redirects, AES-256-GCM secret encryption, `scrypt` password hashing, opaque `HttpOnly` session cookies, PII masking, retention purging, and account erasure (`NULL`-based erasure + pseudonymized `audit_logs`).
 - **Responsive React 19 PWA dashboard**: Mobile bottom navigation and desktop sidebar layout with Endpoints, Events (status filter, delivery attempts, replay), Rules (sandbox testing, approve/reject), and Privacy controls.
 
@@ -112,6 +113,8 @@ The live PostgreSQL integration test (`src/store/postgres.live.test.ts`) runs au
 | `ALLOW_HTTP_TARGETS` | No | Set to `1` only in local dev to allow non-private `http://` targets |
 | `AI_API_URL`, `AI_API_KEY`, `AI_MODEL` | Optional | Enables OpenAI-compatible AI rule proposals on masked diffs |
 | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `TELEGRAM_WEBHOOK_SECRET`, `PUBLIC_BASE_URL` | Optional | Enables Telegram drift alerts and inline Approve/Reject callbacks |
+| `TURNSTILE_SITE_KEY`, `TURNSTILE_SECRET_KEY` | Optional | Enables Cloudflare Turnstile bot protection on Sign Up, Sign In, and Forgot Password (leave empty to skip in local dev) |
+| `BREVO_API_KEY`, `BREVO_TEMPLATE_ID`, `MAIL_FROM_EMAIL`, `MAIL_FROM_NAME` | Optional | Enables Brevo HTTP API 6-digit password reset emails (`BREVO_TEMPLATE_ID` defaults to `1` in `.env.example` / `render.yaml`) |
 
 ## Deployment (Render + Neon)
 
@@ -139,14 +142,15 @@ docker run --rm -p 3000:3000 driftheal-proxy
 ## Repository Layout
 
 ```text
-db/001_init.sql          PostgreSQL schema migration
+db/                      PostgreSQL schema migrations (001_init.sql, 002_password_reset.sql)
 docs/                    Architecture and provider guides
 src/ai/                  Optional AI drift rule suggester (masked input)
+src/auth/                Optional Cloudflare Turnstile server-side verification
 src/crypto/              AES-256-GCM secret encryption & scrypt password hashing
-src/db/                  Migration runner
+src/db/                  Migration runner (applies all db/*.sql in sorted order)
 src/delivery/            SSRF-safe HTTP client, retry/DLQ/replay worker
 src/middleware/          Privacy-aware in-memory rate limiter
-src/notify/              Optional Telegram alert notifier & callback verifier
+src/notify/              Optional Telegram alerts/callbacks & Brevo email sender
 src/schema/              Ajv 2020-12 Golden Schema inference & drift detection
 src/store/               Store contract, MemoryStore, PostgresStore
 src/transform/           Isolated worker_threads JSONata runner
