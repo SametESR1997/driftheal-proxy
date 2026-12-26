@@ -1,12 +1,14 @@
 import { useActionState, useEffect, useId, useState } from 'react'
 import {
   api,
+  type AppPublicConfig,
   type DeliveryAttempt,
   type Endpoint,
   type HealingRule,
   type User,
   type WebhookEvent,
 } from './api.ts'
+import { TurnstileWidget } from './components/TurnstileWidget.tsx'
 
 const GITHUB_REPO_URL = 'https://github.com/SametESR1997/driftheal-proxy'
 
@@ -38,25 +40,105 @@ function DriftDiffList({ items }: { items: DriftItem[] | null | undefined }) {
   )
 }
 
+type AuthMode = 'login' | 'register' | 'forgot' | 'reset'
+
 function AuthView({ onAuthenticated }: { onAuthenticated: (user: User) => void }) {
-  const [isRegister, setIsRegister] = useState(false)
+  const [mode, setMode] = useState<AuthMode>('login')
+  const [publicConfig, setPublicConfig] = useState<AppPublicConfig>({
+    turnstileSiteKey: null,
+    passwordResetEnabled: false,
+  })
+  const [turnstileToken, setTurnstileToken] = useState('')
+  const [turnstileResetKey, setTurnstileResetKey] = useState(0)
+  const [resetEmail, setResetEmail] = useState('')
+  const [info, setInfo] = useState<string | null>(null)
+
   const nameId = useId()
   const emailId = useId()
   const passwordId = useId()
+  const confirmPasswordId = useId()
+  const codeId = useId()
+
+  useEffect(() => {
+    void api
+      .config()
+      .then((cfg) => setPublicConfig(cfg))
+      .catch(() => {})
+  }, [])
+
+  const needsTurnstile =
+    Boolean(publicConfig.turnstileSiteKey) &&
+    (mode === 'login' || mode === 'register' || mode === 'forgot')
+
+  const switchMode = (next: AuthMode, keepInfo = false) => {
+    setMode(next)
+    if (!keepInfo) setInfo(null)
+    setTurnstileToken('')
+    setTurnstileResetKey((k) => k + 1)
+  }
 
   const [error, submitAction, isPending] = useActionState(
     async (_prev: string | null, formData: FormData) => {
-      const email = String(formData.get('email') ?? '')
+      const email = String(formData.get('email') ?? '').trim()
       const password = String(formData.get('password') ?? '')
-      const name = String(formData.get('name') ?? '')
+      const confirmPassword = String(formData.get('confirmPassword') ?? '')
+      const name = String(formData.get('name') ?? '').trim()
+      const code = String(formData.get('code') ?? '').trim()
+
       try {
-        const res = isRegister
-          ? await api.register({ name, email, password })
-          : await api.login({ email, password })
-        onAuthenticated(res.user)
+        if (needsTurnstile && !turnstileToken) {
+          return 'Please complete the human verification check.'
+        }
+        if (mode === 'register') {
+          if (password !== confirmPassword) {
+            return 'Passwords do not match.'
+          }
+          const res = await api.register({
+            name,
+            email,
+            password,
+            confirmPassword,
+            turnstileToken: turnstileToken || undefined,
+          })
+          onAuthenticated(res.user)
+          return null
+        }
+        if (mode === 'login') {
+          const res = await api.login({
+            email,
+            password,
+            turnstileToken: turnstileToken || undefined,
+          })
+          onAuthenticated(res.user)
+          return null
+        }
+        if (mode === 'forgot') {
+          await api.forgotPassword({
+            email,
+            turnstileToken: turnstileToken || undefined,
+          })
+          setResetEmail(email)
+          setInfo('If an account exists for that email, a 6-digit reset code has been sent.')
+          switchMode('reset', true)
+          return null
+        }
+        if (password !== confirmPassword) {
+          return 'Passwords do not match.'
+        }
+        await api.resetPassword({ email, code, password, confirmPassword })
+        setInfo('Password updated. Please sign in with your new password.')
+        switchMode('login', true)
         return null
       } catch (err) {
-        return err instanceof Error ? err.message : 'Request failed'
+        if (needsTurnstile) {
+          setTurnstileToken('')
+          setTurnstileResetKey((k) => k + 1)
+        }
+        const msg = err instanceof Error ? err.message : 'Request failed'
+        if (msg === 'captcha_failed') return 'Verification check failed. Please try again.'
+        if (msg === 'passwords_do_not_match') return 'Passwords do not match.'
+        if (msg === 'invalid_or_expired_code') return 'Invalid or expired reset code.'
+        return msg
       }
     },
     null,
@@ -69,42 +151,126 @@ function AuthView({ onAuthenticated }: { onAuthenticated: (user: User) => void }
           <img className="brand-logo lg" src="/logo.png" alt="DriftHeal Proxy logo" width="36" height="36" />
           DriftHeal Proxy
         </h1>
-        <p className="muted">Detect webhook schema drift, mask sensitive data, and recover safely.</p>
+        <p className="muted">
+          {mode === 'forgot'
+            ? 'Enter your email address to receive a 6-digit reset code.'
+            : mode === 'reset'
+              ? 'Enter the 6-digit code from your email and choose a new password.'
+              : 'Detect webhook schema drift, mask sensitive data, and recover safely.'}
+        </p>
+        {info ? <div className="notice">{info}</div> : null}
         {error ? <div className="notice error">{error}</div> : null}
         <form action={submitAction}>
-          {isRegister ? (
+          {mode === 'register' ? (
             <div className="field">
               <label htmlFor={nameId}>Name</label>
               <input id={nameId} name="name" required autoComplete="name" />
             </div>
           ) : null}
+
           <div className="field">
             <label htmlFor={emailId}>Email</label>
-            <input id={emailId} name="email" type="email" required autoComplete="email" />
-          </div>
-          <div className="field">
-            <label htmlFor={passwordId}>Password (at least 8 characters)</label>
             <input
-              id={passwordId}
-              name="password"
-              type="password"
-              minLength={8}
+              id={emailId}
+              name="email"
+              type="email"
               required
-              autoComplete={isRegister ? 'new-password' : 'current-password'}
+              autoComplete="email"
+              defaultValue={mode === 'reset' ? resetEmail : undefined}
+              key={mode === 'reset' ? `reset-${resetEmail}` : mode}
             />
           </div>
+
+          {mode === 'reset' ? (
+            <div className="field">
+              <label htmlFor={codeId}>6-digit verification code</label>
+              <input
+                id={codeId}
+                name="code"
+                inputMode="numeric"
+                pattern="\d{6}"
+                maxLength={6}
+                required
+                autoComplete="one-time-code"
+                placeholder="123456"
+              />
+            </div>
+          ) : null}
+
+          {mode !== 'forgot' ? (
+            <div className="field">
+              <label htmlFor={passwordId}>
+                {mode === 'reset' ? 'New password (at least 8 characters)' : 'Password (at least 8 characters)'}
+              </label>
+              <input
+                id={passwordId}
+                name="password"
+                type="password"
+                minLength={8}
+                maxLength={256}
+                required
+                autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
+              />
+            </div>
+          ) : null}
+
+          {mode === 'register' || mode === 'reset' ? (
+            <div className="field">
+              <label htmlFor={confirmPasswordId}>
+                {mode === 'reset' ? 'Confirm new password' : 'Confirm password'}
+              </label>
+              <input
+                id={confirmPasswordId}
+                name="confirmPassword"
+                type="password"
+                minLength={8}
+                maxLength={256}
+                required
+                autoComplete="new-password"
+              />
+            </div>
+          ) : null}
+
+          {needsTurnstile && publicConfig.turnstileSiteKey ? (
+            <TurnstileWidget
+              siteKey={publicConfig.turnstileSiteKey}
+              onToken={setTurnstileToken}
+              resetKey={turnstileResetKey}
+            />
+          ) : null}
+
           <div className="row">
-            <button type="submit" disabled={isPending}>
-              {isPending ? 'Please wait...' : isRegister ? 'Create account' : 'Sign in'}
+            <button type="submit" disabled={isPending || (needsTurnstile && !turnstileToken)}>
+              {isPending
+                ? 'Please wait...'
+                : mode === 'register'
+                  ? 'Create account'
+                  : mode === 'login'
+                    ? 'Sign in'
+                    : mode === 'forgot'
+                      ? 'Send reset code'
+                      : 'Reset password'}
             </button>
             <button
               type="button"
               className="secondary"
-              onClick={() => setIsRegister((prev) => !prev)}
+              onClick={() => switchMode(mode === 'register' ? 'login' : mode === 'login' ? 'register' : 'login')}
             >
-              {isRegister ? 'Sign in' : 'Sign up'}
+              {mode === 'login' ? 'Sign up' : 'Back to sign in'}
             </button>
           </div>
+
+          {mode === 'login' && publicConfig.passwordResetEnabled ? (
+            <div className="auth-link-row">
+              <button
+                type="button"
+                className="link-button"
+                onClick={() => switchMode('forgot')}
+              >
+                Forgot password?
+              </button>
+            </div>
+          ) : null}
         </form>
         <div className="auth-footer">
           <a className="github-link" href={GITHUB_REPO_URL} target="_blank" rel="noopener noreferrer">

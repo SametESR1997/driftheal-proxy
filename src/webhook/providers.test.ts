@@ -34,14 +34,24 @@ describe('Provider end-to-end flows & endpoint deletion', () => {
     const regA = await app.request('/api/auth/register', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ name: 'A', email: 'prov-a@example.com', password: 'password123' }),
+      body: JSON.stringify({
+        name: 'A',
+        email: 'prov-a@example.com',
+        password: 'password123',
+        confirmPassword: 'password123',
+      }),
     })
     const cookieA = extractCookie(regA)
 
     const regB = await app.request('/api/auth/register', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ name: 'B', email: 'prov-b@example.com', password: 'password123' }),
+      body: JSON.stringify({
+        name: 'B',
+        email: 'prov-b@example.com',
+        password: 'password123',
+        confirmPassword: 'password123',
+      }),
     })
     const cookieB = extractCookie(regB)
 

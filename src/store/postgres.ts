@@ -11,6 +11,7 @@ import type {
   EventStatus,
   HealingRuleRecord,
   HealingRuleStatus,
+  PasswordResetCodeRecord,
   SessionRecord,
   UserRecord,
   WebhookEventRecord,
@@ -172,6 +173,14 @@ export class PostgresStore implements DriftHealStore {
     return rows[0] ? mapUser(rows[0]) : null
   }
 
+  async updateUserPassword(userId: string, passwordHash: string): Promise<void> {
+    if (!isUuid(userId)) return
+    await this.pool.query(
+      `UPDATE users SET password_hash = $2 WHERE id = $1 AND erased_at IS NULL`,
+      [userId, passwordHash],
+    )
+  }
+
   async createSession(input: { tokenHash: string; userId: string; expiresAtIso: string }): Promise<void> {
     await this.pool.query(
       `INSERT INTO sessions (token_hash, user_id, expires_at) VALUES ($1, $2, $3)`,
@@ -195,6 +204,70 @@ export class PostgresStore implements DriftHealStore {
 
   async deleteSession(tokenHash: string): Promise<void> {
     await this.pool.query(`DELETE FROM sessions WHERE token_hash = $1`, [tokenHash])
+  }
+
+  async deleteSessionsByUser(userId: string): Promise<void> {
+    if (!isUuid(userId)) return
+    await this.pool.query(`DELETE FROM sessions WHERE user_id = $1`, [userId])
+  }
+
+  async createPasswordResetCode(input: {
+    userId: string
+    codeHash: string
+    expiresAtIso: string
+  }): Promise<void> {
+    if (!isUuid(input.userId)) return
+    await this.withTransaction(async (client) => {
+      await client.query(
+        `UPDATE password_reset_codes SET used_at = now()
+         WHERE user_id = $1 AND used_at IS NULL`,
+        [input.userId],
+      )
+      await client.query(
+        `INSERT INTO password_reset_codes (id, user_id, code_hash, expires_at)
+         VALUES ($1, $2, $3, $4::timestamptz)`,
+        [randomUUID(), input.userId, input.codeHash, input.expiresAtIso],
+      )
+    })
+  }
+
+  async findActivePasswordResetCode(
+    userId: string,
+    nowIso: string,
+  ): Promise<PasswordResetCodeRecord | null> {
+    if (!isUuid(userId)) return null
+    const { rows } = await this.pool.query(
+      `SELECT * FROM password_reset_codes
+       WHERE user_id = $1 AND used_at IS NULL AND expires_at > $2::timestamptz
+       ORDER BY created_at DESC LIMIT 1`,
+      [userId, nowIso],
+    )
+    if (!rows[0]) return null
+    return {
+      id: String(rows[0].id),
+      userId: String(rows[0].user_id),
+      codeHash: String(rows[0].code_hash),
+      expiresAtIso: new Date(rows[0].expires_at as string | Date).toISOString(),
+      attempts: Number(rows[0].attempts),
+      usedAtIso: rows[0].used_at ? new Date(rows[0].used_at as string | Date).toISOString() : null,
+      createdAtIso: new Date(rows[0].created_at as string | Date).toISOString(),
+    }
+  }
+
+  async incrementPasswordResetAttempts(codeId: string): Promise<void> {
+    if (!isUuid(codeId)) return
+    await this.pool.query(
+      `UPDATE password_reset_codes SET attempts = attempts + 1 WHERE id = $1`,
+      [codeId],
+    )
+  }
+
+  async markPasswordResetCodeUsed(codeId: string, usedAtIso: string): Promise<void> {
+    if (!isUuid(codeId)) return
+    await this.pool.query(
+      `UPDATE password_reset_codes SET used_at = $2::timestamptz WHERE id = $1`,
+      [codeId, usedAtIso],
+    )
   }
 
   async createEndpoint(input: CreateEndpointInput): Promise<EndpointRecord> {
@@ -654,6 +727,7 @@ export class PostgresStore implements DriftHealStore {
       )
       if (!userRes.rowCount) return false
       await client.query(`DELETE FROM sessions WHERE user_id = $1`, [userId])
+      await client.query(`DELETE FROM password_reset_codes WHERE user_id = $1`, [userId])
       await client.query(
         `UPDATE endpoints
          SET active = false, auth_config_encrypted = NULL, target_secret_encrypted = NULL,

@@ -1,3 +1,4 @@
+import { randomInt } from 'node:crypto'
 import { Hono } from 'hono'
 import { bodyLimit } from 'hono/body-limit'
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie'
@@ -6,6 +7,7 @@ import { requestId } from 'hono/request-id'
 import { secureHeaders } from 'hono/secure-headers'
 import { timeout } from 'hono/timeout'
 import type { RuleSuggester } from './ai/suggest.ts'
+import { verifyTurnstileToken, type TurnstileConfig } from './auth/turnstile.ts'
 import {
   decryptSecret,
   encryptSecret,
@@ -14,6 +16,7 @@ import {
   sha256Hex,
   verifyPassword,
 } from './crypto/secrets.ts'
+import type { PasswordResetEmailSender } from './notify/email.ts'
 import {
   answerTelegramCallback,
   parseTelegramCallback,
@@ -27,12 +30,15 @@ import { inferGoldenSchema, isValidJsonSchema, type JsonSchema } from './schema/
 import { createRateLimiter } from './middleware/rateLimit.ts'
 import type { DriftHealStore, EndpointMode, EndpointRecord, EventStatus, WebhookEventRecord } from './store/types.ts'
 import { runSafeJsonataTransform } from './transform/jsonata.ts'
-import type { EndpointAuthConfig, Provider } from './webhook/auth.ts'
+import { safeEqual, type EndpointAuthConfig, type Provider } from './webhook/auth.ts'
 import { DEFAULT_MAX_BODY_BYTES, ingestWebhook } from './webhook/ingest.ts'
 import { maskForLogOrAi } from './webhook/mask.ts'
 
 const SESSION_COOKIE = 'dh_session'
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000
+const RESET_CODE_TTL_MS = 10 * 60 * 1000
+const RESET_CODE_MAX_ATTEMPTS = 5
+const RESET_CODE_RE = /^\d{6}$/
 const VALID_PROVIDERS = new Set<Provider>(['custom', 'n8n', 'make', 'zapier', 'shopify', 'stripe'])
 const VALID_MODES = new Set<EndpointMode>(['safe', 'auto_heal'])
 const VALID_EVENT_STATUSES = new Set<EventStatus>([
@@ -55,6 +61,8 @@ export interface AppConfig {
   suggestRule?: RuleSuggester
   notifyDrift?: DriftNotifier
   telegram?: TelegramConfig
+  turnstile?: TurnstileConfig
+  sendPasswordResetEmail?: PasswordResetEmailSender
   nowMs?: () => number
   processImmediately?: boolean
   onEventAccepted?: () => void
@@ -213,10 +221,11 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
     secureHeaders({
       contentSecurityPolicy: {
         defaultSrc: ["'self'"],
-        scriptSrc: ["'self'"],
+        scriptSrc: ["'self'", 'https://challenges.cloudflare.com'],
         styleSrc: ["'self'", "'unsafe-inline'"],
         imgSrc: ["'self'", 'data:'],
-        connectSrc: ["'self'"],
+        connectSrc: ["'self'", 'https://challenges.cloudflare.com'],
+        frameSrc: ['https://challenges.cloudflare.com'],
         fontSrc: ["'self'"],
         objectSrc: ["'none'"],
         baseUri: ["'self'"],
@@ -404,13 +413,36 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
     return
   })
 
+  api.get('/config', (c) =>
+    c.json({
+      turnstileSiteKey: config.turnstile?.siteKey ?? null,
+      passwordResetEnabled: Boolean(config.sendPasswordResetEmail),
+    }),
+  )
+
+  const checkTurnstile = async (
+    body: Record<string, unknown> | null,
+    headers: Headers,
+  ): Promise<boolean> => {
+    if (!config.turnstile) return true
+    const token = typeof body?.turnstileToken === 'string' ? body.turnstileToken : ''
+    return verifyTurnstileToken(config.turnstile, token, clientKeyOf(headers))
+  }
+
   api.post('/auth/register', async (c) => {
     const body = await readJsonBody(c)
+    if (!(await checkTurnstile(body, c.req.raw.headers))) {
+      return c.json({ error: 'captcha_failed' }, 403)
+    }
     const email = typeof body?.email === 'string' ? body.email.trim().toLowerCase() : ''
     const name = typeof body?.name === 'string' ? body.name.trim() : ''
     const password = typeof body?.password === 'string' ? body.password : ''
+    const confirmPassword = typeof body?.confirmPassword === 'string' ? body.confirmPassword : ''
     if (!email.includes('@') || !name || password.length < 8 || password.length > 256) {
       return c.json({ error: 'invalid_registration' }, 400)
+    }
+    if (password !== confirmPassword) {
+      return c.json({ error: 'passwords_do_not_match' }, 400)
     }
     const existing = await store.findUserByEmail(email)
     if (existing) {
@@ -442,6 +474,9 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
 
   api.post('/auth/login', async (c) => {
     const body = await readJsonBody(c)
+    if (!(await checkTurnstile(body, c.req.raw.headers))) {
+      return c.json({ error: 'captcha_failed' }, 403)
+    }
     const email = typeof body?.email === 'string' ? body.email.trim().toLowerCase() : ''
     const password = typeof body?.password === 'string' ? body.password : ''
     if (!email || !password || password.length > 256) {
@@ -463,6 +498,83 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
       maxAge: Math.floor(SESSION_TTL_MS / 1000),
     })
     return c.json({ user: { id: user.id, name: user.name, email: user.email } })
+  })
+
+  api.post('/auth/forgot-password', async (c) => {
+    if (!config.sendPasswordResetEmail) {
+      return c.json({ error: 'email_not_configured' }, 503)
+    }
+    const body = await readJsonBody(c)
+    if (!(await checkTurnstile(body, c.req.raw.headers))) {
+      return c.json({ error: 'captcha_failed' }, 403)
+    }
+    const email = typeof body?.email === 'string' ? body.email.trim().toLowerCase() : ''
+    if (!email.includes('@')) {
+      return c.json({ error: 'invalid_email' }, 400)
+    }
+
+    const user = await store.findUserByEmail(email)
+    if (user && !user.erasedAtIso && user.email) {
+      const code = randomInt(0, 1_000_000).toString().padStart(6, '0')
+      const expiresAtIso = new Date(nowMs() + RESET_CODE_TTL_MS).toISOString()
+      await store.createPasswordResetCode({
+        userId: user.id,
+        codeHash: sha256Hex(`${user.id}:${code}`),
+        expiresAtIso,
+      })
+      await config.sendPasswordResetEmail({
+        toEmail: user.email,
+        code,
+        expiresMinutes: Math.floor(RESET_CODE_TTL_MS / 60_000),
+      })
+    }
+    // Always return 200 ok so callers cannot enumerate registered email addresses.
+    return c.json({ status: 'ok' })
+  })
+
+  api.post('/auth/reset-password', async (c) => {
+    const body = await readJsonBody(c)
+    const email = typeof body?.email === 'string' ? body.email.trim().toLowerCase() : ''
+    const code = typeof body?.code === 'string' ? body.code.trim() : ''
+    const password = typeof body?.password === 'string' ? body.password : ''
+    const confirmPassword = typeof body?.confirmPassword === 'string' ? body.confirmPassword : ''
+
+    if (!email.includes('@') || !RESET_CODE_RE.test(code)) {
+      return c.json({ error: 'invalid_or_expired_code' }, 400)
+    }
+    if (password.length < 8 || password.length > 256) {
+      return c.json({ error: 'invalid_password' }, 400)
+    }
+    if (password !== confirmPassword) {
+      return c.json({ error: 'passwords_do_not_match' }, 400)
+    }
+
+    const user = await store.findUserByEmail(email)
+    if (!user || user.erasedAtIso) {
+      return c.json({ error: 'invalid_or_expired_code' }, 400)
+    }
+    const nowIso = new Date(nowMs()).toISOString()
+    const record = await store.findActivePasswordResetCode(user.id, nowIso)
+    if (!record || record.attempts >= RESET_CODE_MAX_ATTEMPTS) {
+      return c.json({ error: 'invalid_or_expired_code' }, 400)
+    }
+    const expectedHash = sha256Hex(`${user.id}:${code}`)
+    if (!safeEqual(expectedHash, record.codeHash)) {
+      await store.incrementPasswordResetAttempts(record.id)
+      return c.json({ error: 'invalid_or_expired_code' }, 400)
+    }
+
+    const passwordHash = await hashPassword(password)
+    await store.markPasswordResetCodeUsed(record.id, nowIso)
+    await store.updateUserPassword(user.id, passwordHash)
+    await store.deleteSessionsByUser(user.id)
+    await store.recordAudit({
+      userRef: sha256Hex(user.id),
+      action: 'password.reset',
+      resourceType: 'user',
+      resourceId: sha256Hex(user.id),
+    })
+    return c.json({ status: 'ok' })
   })
 
   api.post('/auth/logout', async (c) => {

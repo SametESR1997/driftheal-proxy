@@ -4,8 +4,10 @@ import { serveStatic } from '@hono/node-server/serve-static'
 import pg from 'pg'
 import { loadAiRuleSuggesterFromEnv } from './ai/suggest.ts'
 import { createApp } from './app.ts'
+import { loadTurnstileConfigFromEnv } from './auth/turnstile.ts'
 import { generateMasterKey, parseMasterKey } from './crypto/secrets.ts'
 import { processDueEvents } from './delivery/worker.ts'
+import { createBrevoPasswordResetSender, loadBrevoEmailConfigFromEnv } from './notify/email.ts'
 import { createTelegramNotifier, loadTelegramConfigFromEnv } from './notify/telegram.ts'
 import { normalizeDatabaseUrl } from './db/config.ts'
 import { MemoryStore } from './store/memory.ts'
@@ -54,6 +56,9 @@ const scheduleWorker = (delayMs: number) => {
 const suggestRule = loadAiRuleSuggesterFromEnv()
 const telegram = loadTelegramConfigFromEnv()
 const notifyDrift = telegram ? createTelegramNotifier(telegram) : undefined
+const turnstile = loadTurnstileConfigFromEnv()
+const brevoConfig = loadBrevoEmailConfigFromEnv()
+const sendPasswordResetEmail = brevoConfig ? createBrevoPasswordResetSender(brevoConfig) : undefined
 
 const runWorker = async () => {
   if (workerRunning) {
@@ -94,6 +99,8 @@ const app = createApp({
   suggestRule,
   notifyDrift,
   telegram,
+  turnstile,
+  sendPasswordResetEmail,
   onEventAccepted: () => {
     void runWorker()
   },

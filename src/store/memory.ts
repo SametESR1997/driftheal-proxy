@@ -10,6 +10,7 @@ import type {
   EventStatus,
   HealingRuleRecord,
   HealingRuleStatus,
+  PasswordResetCodeRecord,
   SessionRecord,
   UserRecord,
   WebhookEventRecord,
@@ -18,6 +19,7 @@ import type {
 export class MemoryStore implements DriftHealStore {
   private readonly users = new Map<string, UserRecord>()
   private readonly sessions = new Map<string, SessionRecord>()
+  private readonly resetCodes = new Map<string, PasswordResetCodeRecord>()
   private readonly endpoints = new Map<string, EndpointRecord>()
   private readonly events = new Map<string, WebhookEventRecord>()
   private readonly idempotencyIndex = new Map<string, string>()
@@ -58,6 +60,12 @@ export class MemoryStore implements DriftHealStore {
     return this.users.get(userId) ?? null
   }
 
+  async updateUserPassword(userId: string, passwordHash: string): Promise<void> {
+    const user = this.users.get(userId)
+    if (!user || user.erasedAtIso) return
+    this.users.set(userId, { ...user, passwordHash })
+  }
+
   async createSession(input: { tokenHash: string; userId: string; expiresAtIso: string }): Promise<void> {
     this.sessions.set(input.tokenHash, {
       ...input,
@@ -77,6 +85,59 @@ export class MemoryStore implements DriftHealStore {
 
   async deleteSession(tokenHash: string): Promise<void> {
     this.sessions.delete(tokenHash)
+  }
+
+  async deleteSessionsByUser(userId: string): Promise<void> {
+    for (const [tokenHash, session] of this.sessions.entries()) {
+      if (session.userId === userId) {
+        this.sessions.delete(tokenHash)
+      }
+    }
+  }
+
+  async createPasswordResetCode(input: {
+    userId: string
+    codeHash: string
+    expiresAtIso: string
+  }): Promise<void> {
+    const nowIso = new Date().toISOString()
+    for (const [id, existing] of this.resetCodes.entries()) {
+      if (existing.userId === input.userId && existing.usedAtIso === null) {
+        this.resetCodes.set(id, { ...existing, usedAtIso: nowIso })
+      }
+    }
+    const id = randomUUID()
+    this.resetCodes.set(id, {
+      id,
+      userId: input.userId,
+      codeHash: input.codeHash,
+      expiresAtIso: input.expiresAtIso,
+      attempts: 0,
+      usedAtIso: null,
+      createdAtIso: nowIso,
+    })
+  }
+
+  async findActivePasswordResetCode(
+    userId: string,
+    nowIso: string,
+  ): Promise<PasswordResetCodeRecord | null> {
+    const active = Array.from(this.resetCodes.values())
+      .filter((c) => c.userId === userId && c.usedAtIso === null && c.expiresAtIso > nowIso)
+      .sort((a, b) => b.createdAtIso.localeCompare(a.createdAtIso))
+    return active[0] ?? null
+  }
+
+  async incrementPasswordResetAttempts(codeId: string): Promise<void> {
+    const existing = this.resetCodes.get(codeId)
+    if (!existing) return
+    this.resetCodes.set(codeId, { ...existing, attempts: existing.attempts + 1 })
+  }
+
+  async markPasswordResetCodeUsed(codeId: string, usedAtIso: string): Promise<void> {
+    const existing = this.resetCodes.get(codeId)
+    if (!existing) return
+    this.resetCodes.set(codeId, { ...existing, usedAtIso })
   }
 
   async createEndpoint(input: CreateEndpointInput): Promise<EndpointRecord> {
@@ -389,6 +450,12 @@ export class MemoryStore implements DriftHealStore {
     for (const [tokenHash, session] of this.sessions.entries()) {
       if (session.userId === userId) {
         this.sessions.delete(tokenHash)
+      }
+    }
+
+    for (const [codeId, code] of this.resetCodes.entries()) {
+      if (code.userId === userId) {
+        this.resetCodes.delete(codeId)
       }
     }
 

@@ -32,6 +32,16 @@ export interface SessionRecord {
   expiresAtIso: string
 }
 
+export interface PasswordResetCodeRecord {
+  id: string
+  userId: string
+  codeHash: string
+  expiresAtIso: string
+  attempts: number
+  usedAtIso: string | null
+  createdAtIso: string
+}
+
 export interface EndpointRecord {
   id: string
   ownerId: string
@@ -128,10 +138,17 @@ export interface DriftHealStore extends WebhookStore {
   createUser(input: { email: string; name: string; passwordHash: string }): Promise<UserRecord>
   findUserByEmail(email: string): Promise<UserRecord | null>
   findUserById(userId: string): Promise<UserRecord | null>
+  updateUserPassword(userId: string, passwordHash: string): Promise<void>
 
   createSession(input: { tokenHash: string; userId: string; expiresAtIso: string }): Promise<void>
   findSession(tokenHash: string, nowIso: string): Promise<SessionRecord | null>
   deleteSession(tokenHash: string): Promise<void>
+  deleteSessionsByUser(userId: string): Promise<void>
+
+  createPasswordResetCode(input: { userId: string; codeHash: string; expiresAtIso: string }): Promise<void>
+  findActivePasswordResetCode(userId: string, nowIso: string): Promise<PasswordResetCodeRecord | null>
+  incrementPasswordResetAttempts(codeId: string): Promise<void>
+  markPasswordResetCodeUsed(codeId: string, usedAtIso: string): Promise<void>
 
   createEndpoint(input: CreateEndpointInput): Promise<EndpointRecord>
   listEndpointsByOwner(ownerId: string): Promise<EndpointRecord[]>

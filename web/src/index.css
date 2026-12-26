@@ -50,6 +50,33 @@ a {
   justify-content: center;
 }
 
+.turnstile-wrap {
+  margin: 12px 0;
+  display: flex;
+  justify-content: center;
+  min-height: 65px;
+}
+
+.auth-link-row {
+  margin-top: 10px;
+  display: flex;
+  justify-content: flex-start;
+}
+
+.link-button {
+  min-height: auto;
+  padding: 4px 0;
+  background: transparent;
+  border: none;
+  color: var(--accent);
+  font-size: 0.85rem;
+  font-weight: 600;
+}
+
+.link-button:hover {
+  text-decoration: underline;
+}
+
 .app-layout {
   min-height: 100dvh;
   display: flex;

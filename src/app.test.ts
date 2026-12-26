@@ -40,7 +40,12 @@ describe('Hono app integration', () => {
     const regA = await app.request('/api/auth/register', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ name: 'Alice', email: 'alice@example.com', password: 'password123' }),
+      body: JSON.stringify({
+        name: 'Alice',
+        email: 'alice@example.com',
+        password: 'password123',
+        confirmPassword: 'password123',
+      }),
     })
     assert.equal(regA.status, 201)
     const cookieA = extractSessionCookie(regA)
@@ -89,7 +94,12 @@ describe('Hono app integration', () => {
     const regB = await app.request('/api/auth/register', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ name: 'Bob', email: 'bob@example.com', password: 'password123' }),
+      body: JSON.stringify({
+        name: 'Bob',
+        email: 'bob@example.com',
+        password: 'password123',
+        confirmPassword: 'password123',
+      }),
     })
     const cookieB = extractSessionCookie(regB)
     const listB = (await (await app.request('/api/endpoints', { headers: { cookie: cookieB } })).json()) as {
@@ -228,7 +238,12 @@ describe('Hono app integration', () => {
     const raceRes = await app.request('/api/auth/register', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ name: 'Race', email: 'race@example.com', password: 'password123' }),
+      body: JSON.stringify({
+        name: 'Race',
+        email: 'race@example.com',
+        password: 'password123',
+        confirmPassword: 'password123',
+      }),
     })
     assert.equal(raceRes.status, 409)
 
@@ -272,7 +287,12 @@ describe('Hono app integration', () => {
     const regLong = await app.request('/api/auth/register', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ name: 'Long', email: 'long@example.com', password: longPassword }),
+      body: JSON.stringify({
+        name: 'Long',
+        email: 'long@example.com',
+        password: longPassword,
+        confirmPassword: longPassword,
+      }),
     })
     assert.equal(regLong.status, 400)
 

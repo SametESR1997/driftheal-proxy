@@ -1,4 +1,4 @@
-import { readFile } from 'node:fs/promises'
+import { readdir, readFile } from 'node:fs/promises'
 import pg from 'pg'
 import { normalizeDatabaseUrl } from './config.ts'
 
@@ -11,15 +11,24 @@ if (!rawDatabaseUrl) {
 const databaseUrl = normalizeDatabaseUrl(rawDatabaseUrl)
 const connectionMode = process.env.DATABASE_URL_UNPOOLED ? 'direct' : 'default'
 
-const sql = await readFile(new URL('../../db/001_init.sql', import.meta.url), 'utf8')
+const migrationsDir = new URL('../../db/', import.meta.url)
+const migrationFiles = (await readdir(migrationsDir))
+  .filter((name) => name.endsWith('.sql'))
+  .sort((a, b) => a.localeCompare(b))
+
 const pool = new pg.Pool({ connectionString: databaseUrl })
 const client = await pool.connect()
 
 try {
   await client.query('BEGIN')
-  await client.query(sql)
+  for (const file of migrationFiles) {
+    const sql = await readFile(new URL(file, migrationsDir), 'utf8')
+    await client.query(sql)
+  }
   await client.query('COMMIT')
-  console.log(`Migration 001_init.sql applied successfully (${connectionMode} connection)`)
+  console.log(
+    `Applied migrations (${migrationFiles.join(', ')}) successfully (${connectionMode} connection)`,
+  )
 } catch (err) {
   await client.query('ROLLBACK')
   console.error('Migration failed:', err instanceof Error ? err.message : 'unknown_error')

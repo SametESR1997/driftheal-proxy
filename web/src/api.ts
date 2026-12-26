@@ -73,12 +73,39 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   return data as T
 }
 
+export interface AppPublicConfig {
+  turnstileSiteKey: string | null
+  passwordResetEnabled: boolean
+}
+
 export const api = {
+  config: () => request<AppPublicConfig>('/api/config'),
   me: () => request<{ user: User }>('/api/auth/me'),
-  register: (payload: { name: string; email: string; password: string }) =>
+  register: (payload: {
+    name: string
+    email: string
+    password: string
+    confirmPassword: string
+    turnstileToken?: string
+  }) =>
     request<{ user: User }>('/api/auth/register', { method: 'POST', body: JSON.stringify(payload) }),
-  login: (payload: { email: string; password: string }) =>
+  login: (payload: { email: string; password: string; turnstileToken?: string }) =>
     request<{ user: User }>('/api/auth/login', { method: 'POST', body: JSON.stringify(payload) }),
+  forgotPassword: (payload: { email: string; turnstileToken?: string }) =>
+    request<{ status: string }>('/api/auth/forgot-password', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  resetPassword: (payload: {
+    email: string
+    code: string
+    password: string
+    confirmPassword: string
+  }) =>
+    request<{ status: string }>('/api/auth/reset-password', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   logout: () => request<{ status: string }>('/api/auth/logout', { method: 'POST' }),
 
   listEndpoints: () => request<{ endpoints: Endpoint[] }>('/api/endpoints'),
