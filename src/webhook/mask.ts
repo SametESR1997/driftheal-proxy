@@ -14,13 +14,54 @@ const ALLOWED_METADATA_HEADERS = new Set([
 const SENSITIVE_KEY_EXACT = new Set([
   'email',
   'e_mail',
+  'eposta',
+  'e_posta',
   'phone',
   'phone_number',
   'tel',
   'telephone',
+  'telefon',
   'mobile',
   'mobile_number',
+  'gsm',
+  'cep',
+  'first_name',
+  'firstname',
+  'last_name',
+  'lastname',
+  'surname',
+  'full_name',
+  'fullname',
+  'given_name',
+  'family_name',
+  'middle_name',
+  'customer_name',
+  'client_name',
+  'contact_name',
+  'recipient_name',
+  'billing_name',
+  'shipping_name',
+  'user_name',
+  'ad',
+  'soyad',
+  'ad_soyad',
+  'isim',
+  'city',
+  'town',
+  'district',
+  'neighborhood',
+  'mahalle',
+  'sehir',
+  'il',
+  'ilce',
+  'adres',
   'address',
+  'address1',
+  'address2',
+  'address_line1',
+  'address_line2',
+  'address_line_1',
+  'address_line_2',
   'street',
   'street_address',
   'home_address',
@@ -30,6 +71,7 @@ const SENSITIVE_KEY_EXACT = new Set([
   'zip_code',
   'postal',
   'postal_code',
+  'posta_kodu',
   'card',
   'card_number',
   'credit_card',
@@ -51,6 +93,14 @@ const SENSITIVE_KEY_EXACT = new Set([
   'personal_identifier',
   'client_identifier',
   'customer_identifier',
+  'identity_number',
+  'citizen_id',
+  'tckn',
+  'tc',
+  'tc_no',
+  'tc_kimlik',
+  'tc_kimlik_no',
+  'kimlik_no',
   'tax_id',
   'passport',
   'passport_number',
@@ -60,9 +110,11 @@ const SENSITIVE_KEY_EXACT = new Set([
   'date_of_birth',
   'dob',
   'customer_birth_date',
+  'dogum_tarihi',
   'password',
   'passwd',
   'passcode',
+  'sifre',
   'pin',
   'secret',
   'client_secret',
@@ -94,11 +146,30 @@ const SENSITIVE_KEY_EXACT = new Set([
   'remote_ip',
 ])
 
+const PERSON_PARENT_KEYS = new Set([
+  'customer',
+  'user',
+  'buyer',
+  'recipient',
+  'contact',
+  'billing',
+  'shipping',
+  'person',
+  'owner',
+  'holder',
+  'subscriber',
+  'patient',
+  'member',
+  'client',
+  'musteri',
+])
+
 const SENSITIVE_KEY_SUFFIX_RE =
-  /(^|_)(email|e_mail|phone|phone_number|mobile|ssn|password|passwd|secret|token|api_key|apikey|private_key|session_id|recovery_code|backup_code|birth_date|birthdate|date_of_birth|national_id|personal_identifier|client_identifier|payment_reference|card_number|cvv|cvc|iban|account_number|authorization|cookie|signature|ip_address)($|_)/i
+  /(^|_)(email|e_mail|eposta|phone|phone_number|telefon|mobile|gsm|first_name|firstname|last_name|lastname|surname|full_name|fullname|given_name|family_name|middle_name|customer_name|contact_name|recipient_name|billing_name|shipping_name|city|town|district|neighborhood|sehir|ilce|adres|address|address1|address2|address_line1|address_line2|zip_code|postal_code|ssn|tckn|tc_kimlik|tc_no|kimlik_no|identity_number|citizen_id|password|passwd|secret|token|api_key|apikey|private_key|session_id|recovery_code|backup_code|birth_date|birthdate|date_of_birth|national_id|personal_identifier|client_identifier|payment_reference|card_number|cvv|cvc|iban|account_number|authorization|cookie|signature|ip_address)($|_)/i
 
 const EMAIL_RE = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi
 const PHONE_RE = /(?<!\w)(?:\+?\d[\d\s().-]{7,18}\d)(?!\w)/g
+const TCKN_RE = /(?<!\d)[1-9]\d{10}(?!\d)/g
 const BEARER_RE = /\bBearer\s+[A-Za-z0-9._~+/=-]{10,}/gi
 const DB_URL_RE = /\bpostgres(?:ql)?:\/\/[^\s"'<>]+/gi
 const PRIVATE_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g
@@ -125,6 +196,26 @@ export function normalizeFieldKey(key: string): string {
     .replace(/_+/g, '_')
     .replace(/^_+|_+$/g, '')
     .toLowerCase()
+}
+
+export function isValidTckn(value: string): boolean {
+  if (!/^[1-9]\d{10}$/.test(value)) return false
+  const digits = Array.from(value, (ch) => ch.charCodeAt(0) - 48)
+  const oddSum = digits[0] + digits[2] + digits[4] + digits[6] + digits[8]
+  const evenSum = digits[1] + digits[3] + digits[5] + digits[7]
+  const d10 = (((oddSum * 7 - evenSum) % 10) + 10) % 10
+  if (digits[9] !== d10) return false
+  const firstTenSum = digits.slice(0, 10).reduce((sum, d) => sum + d, 0)
+  return digits[10] === firstTenSum % 10
+}
+
+function isSensitiveKeyWithContext(key: string, parentKey?: string): boolean {
+  if (isSensitiveKey(key)) return true
+  const normalized = normalizeFieldKey(key)
+  if (normalized === 'name' && parentKey && PERSON_PARENT_KEYS.has(normalizeFieldKey(parentKey))) {
+    return true
+  }
+  return false
 }
 
 export function isSensitiveKey(key: string): boolean {
@@ -203,6 +294,7 @@ export function redactFreeText(text: string): string {
     .replace(BEARER_RE, 'Bearer [REDACTED_TOKEN]')
     .replace(EMAIL_RE, '[REDACTED_EMAIL]')
     .replace(CARD_DIGIT_RE, (candidate) => (luhnLikeCard(candidate) ? '[REDACTED_CARD]' : candidate))
+    .replace(TCKN_RE, (candidate) => (isValidTckn(candidate) ? '[REDACTED_TCKN]' : candidate))
     .replace(PHONE_RE, (candidate) => {
       const digits = candidate.replace(/\D/g, '')
       return digits.length >= 9 && digits.length <= 15 ? '[REDACTED_PHONE]' : candidate
@@ -257,6 +349,13 @@ function maskNode(
   if (typeof value === 'string') {
     return redactFreeText(value)
   }
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) {
+    const asText = String(value)
+    if (isValidTckn(asText)) {
+      return '[REDACTED_TCKN]'
+    }
+    return value
+  }
   if (value === null || typeof value !== 'object') {
     return value
   }
@@ -276,10 +375,14 @@ function maskNode(
       })
     }
 
+    const parentKey = segments.length > 0 ? segments[segments.length - 1] : undefined
     const output: Record<string, unknown> = {}
     for (const [key, entry] of Object.entries(value)) {
       const nextSegments = [...segments, key]
-      if (isSensitiveKey(key) || matchesCustomPath(nextSegments, state.compiledPaths)) {
+      if (
+        isSensitiveKeyWithContext(key, parentKey) ||
+        matchesCustomPath(nextSegments, state.compiledPaths)
+      ) {
         output[key] = '[REDACTED]'
       } else {
         output[key] = maskNode(entry, depth + 1, nextSegments, seen, state)
@@ -303,6 +406,13 @@ export function collectSensitiveValues(value: unknown, customPaths: string[] = [
       }
       return
     }
+    if (typeof node === 'number' && Number.isFinite(node)) {
+      const asText = String(node)
+      if ((forceSensitive && asText.length >= 6) || isValidTckn(asText)) {
+        found.add(asText)
+      }
+      return
+    }
     if (!node || typeof node !== 'object' || seen.has(node)) return
     seen.add(node)
     if (Array.isArray(node)) {
@@ -312,9 +422,13 @@ export function collectSensitiveValues(value: unknown, customPaths: string[] = [
       }
       return
     }
+    const parentKey = segments.length > 0 ? segments[segments.length - 1] : undefined
     for (const [key, entry] of Object.entries(node)) {
       const next = [...segments, key]
-      const sensitive = forceSensitive || isSensitiveKey(key) || matchesCustomPath(next, compiledPaths)
+      const sensitive =
+        forceSensitive ||
+        isSensitiveKeyWithContext(key, parentKey) ||
+        matchesCustomPath(next, compiledPaths)
       walk(entry, depth + 1, next, sensitive)
     }
   }

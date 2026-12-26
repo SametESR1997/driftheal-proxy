@@ -52,14 +52,18 @@ function extractIdempotencyKey(
   headers: Headers,
   payload: unknown,
 ): string | null {
-  const fromHeader =
+  const fromHeader = (
     provider === 'shopify'
       ? headers.get('x-shopify-webhook-id')
       : headers.get('x-idempotency-key')
-  if (fromHeader && fromHeader.length <= MAX_IDEMPOTENCY_KEY_LENGTH) {
+  )?.trim()
+  if (fromHeader && fromHeader.length > 0 && fromHeader.length <= MAX_IDEMPOTENCY_KEY_LENGTH) {
     return fromHeader
   }
-  if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+  // Only Stripe guarantees payload.id is a unique event delivery identifier (evt_...).
+  // For other providers payload.id is usually an entity ID (e.g. order_1), so using it
+  // would silently drop subsequent updates like order_1/paid.
+  if (provider === 'stripe' && payload && typeof payload === 'object' && !Array.isArray(payload)) {
     const candidate = (payload as Record<string, unknown>).id
     if (
       typeof candidate === 'string' &&

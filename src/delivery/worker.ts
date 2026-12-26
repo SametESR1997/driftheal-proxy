@@ -1,6 +1,7 @@
+import { randomUUID } from 'node:crypto'
 import type { RuleSuggester } from '../ai/suggest.ts'
-import { decryptSecret, sha256Hex } from '../crypto/secrets.ts'
-import { defaultLogger, type Logger } from '../observability/logger.ts'
+import { decryptSecretWithKeyRing, sha256Hex } from '../crypto/secrets.ts'
+import { defaultLogger, sanitizeErrorCode, type Logger } from '../observability/logger.ts'
 import { defaultMetrics, type MetricsRegistry } from '../observability/metrics.ts'
 import type { DriftNotifier } from '../notify/telegram.ts'
 import {
@@ -18,6 +19,7 @@ export type DeliverFn = (input: {
   body: Uint8Array
   contentType: string
   eventId: string
+  safeHeaders?: Record<string, string>
   targetSecret?: string
   policy?: TargetUrlPolicy
 }) => Promise<DeliveryResponse>
@@ -25,10 +27,12 @@ export type DeliverFn = (input: {
 export interface WorkerOptions {
   store: DriftHealStore
   masterKey: Buffer
+  previousMasterKeys?: Buffer[]
   maxAttempts?: number
   baseRetryDelayMs?: number
   leaseMs?: number
   leaseOwner?: string
+  skipSingleHeartbeat?: boolean
   deliver?: DeliverFn
   urlPolicy?: TargetUrlPolicy
   suggestRule?: RuleSuggester
@@ -69,8 +73,9 @@ export async function processSingleEvent(
   const clearedLease = { leaseExpiresAtIso: null, leaseOwner: null } as const
 
   // Renew the lease periodically while a long-running transformation or HTTP call is in flight.
+  // Skipped when processDueEvents manages a batch-wide heartbeat for all claimed events.
   let heartbeat: NodeJS.Timeout | null = null
-  if (event.leaseOwner) {
+  if (event.leaseOwner && !options.skipSingleHeartbeat) {
     const owner = event.leaseOwner
     const renewEveryMs = Math.max(500, Math.floor(leaseMs / 3))
     heartbeat = setInterval(() => {
@@ -111,9 +116,34 @@ export async function processSingleEvent(
     let fingerprint = schemaFingerprint(parsedPayload)
 
     if (endpoint.goldenSchema) {
-      const check = validateAgainstGoldenSchema(endpoint.goldenSchema, parsedPayload)
+      let check
+      try {
+        check = validateAgainstGoldenSchema(endpoint.goldenSchema, parsedPayload)
+      } catch (err) {
+        logger.error({
+          component: 'worker',
+          operation: 'validate_schema',
+          eventId: event.id,
+          outcome: 'error',
+          errorCode: sanitizeErrorCode(err),
+        })
+        await store.updateEvent(event.id, {
+          status: 'drift_detected',
+          schemaFingerprint: fingerprint,
+          healDecision: null,
+          nextAttemptAtIso: null,
+          ...clearedLease,
+          lastError: 'invalid_golden_schema',
+        })
+        return 'drift_detected'
+      }
       fingerprint = check.fingerprint
-      if (!check.valid) {
+      if (check.valid) {
+        // Clear any stale declined heal decision once the payload validates directly against the schema.
+        healDecision = null
+        appliedRuleId = null
+        transformedBody = null
+      } else {
         let approvedRule = await store.findApprovedRule(endpoint.id, fingerprint)
         let ruleOrigin: HealDecision['origin'] = approvedRule ? 'approved_rule' : 'none'
 
@@ -221,6 +251,7 @@ export async function processSingleEvent(
               }
               if (options.notifyDrift) {
                 await options.notifyDrift({
+                  ownerId: endpoint.ownerId,
                   endpointName: endpoint.name,
                   provider: endpoint.provider,
                   rule,
@@ -324,11 +355,36 @@ export async function processSingleEvent(
         outgoingBytes = new TextEncoder().encode(JSON.stringify(transform.value))
         await store.incrementRuleUsage(approvedRule.id)
       }
+    } else {
+      healDecision = null
+      appliedRuleId = null
+      transformedBody = null
     }
 
     let targetSecret: string | undefined
     if (endpoint.targetSecretEncrypted) {
-      targetSecret = decryptSecret(endpoint.targetSecretEncrypted, masterKey)
+      try {
+        targetSecret = decryptSecretWithKeyRing(
+          endpoint.targetSecretEncrypted,
+          masterKey,
+          options.previousMasterKeys,
+        )
+      } catch (err) {
+        logger.error({
+          component: 'worker',
+          operation: 'decrypt_target_secret',
+          eventId: event.id,
+          outcome: 'dlq',
+          errorCode: sanitizeErrorCode(err),
+        })
+        await store.updateEvent(event.id, {
+          status: 'dlq',
+          nextAttemptAtIso: null,
+          ...clearedLease,
+          lastError: 'target_secret_decrypt_failed',
+        })
+        return 'dlq'
+      }
     }
 
     const attemptNumber = event.attemptCount + 1
@@ -337,6 +393,7 @@ export async function processSingleEvent(
       body: outgoingBytes,
       contentType: event.contentType ?? 'application/json',
       eventId: event.id,
+      safeHeaders: event.safeHeaders,
       targetSecret,
       policy: options.urlPolicy,
     })
@@ -441,13 +498,103 @@ export async function processDueEvents(
   options: WorkerOptions,
   limit = 25,
 ): Promise<{ processed: number; retrying: number }> {
-  const nowIso = new Date((options.nowMs ?? Date.now)()).toISOString()
+  const getNowMs = options.nowMs ?? Date.now
+  const nowIso = new Date(getNowMs()).toISOString()
   const leaseMs = options.leaseMs ?? DEFAULT_LEASE_MS
-  const due = await options.store.listDueEvents(nowIso, limit, leaseMs, options.leaseOwner)
+  const leaseOwner = options.leaseOwner ?? randomUUID()
+  const maxAttempts = options.maxAttempts ?? DEFAULT_MAX_ATTEMPTS
+  const baseDelay = options.baseRetryDelayMs ?? DEFAULT_BASE_RETRY_DELAY_MS
+  const logger = options.logger ?? defaultLogger
+  const metrics = options.metrics ?? defaultMetrics
+
+  const due = await options.store.listDueEvents(nowIso, limit, leaseMs, leaseOwner)
+  if (due.length === 0) {
+    return { processed: 0, retrying: 0 }
+  }
+
+  // Maintain a single heartbeat renewing every still-unprocessed event in the claimed batch
+  // so queued events never lose their lease while earlier items in the batch are running.
+  const remainingIds = new Set(due.map((ev) => ev.id))
+  const renewEveryMs = Math.max(500, Math.floor(leaseMs / 3))
+  const batchHeartbeat = setInterval(() => {
+    const ids = Array.from(remainingIds)
+    if (ids.length === 0) return
+    void options.store
+      .renewEventLeases(ids, leaseOwner, new Date(getNowMs()).toISOString(), leaseMs)
+      .catch(() => {})
+  }, renewEveryMs)
+  batchHeartbeat.unref()
+
   let retrying = 0
-  for (const event of due) {
-    const outcome = await processSingleEvent(event, options)
-    if (outcome === 'retrying') retrying += 1
+  try {
+    for (const event of due) {
+      try {
+        const outcome = await processSingleEvent(event, {
+          ...options,
+          leaseOwner,
+          skipSingleHeartbeat: true,
+        })
+        if (outcome === 'retrying') retrying += 1
+      } catch (err) {
+        // Isolate poison events so one unexpected error never stalls other events or tenants.
+        const errCode = sanitizeErrorCode(err)
+        logger.error({
+          component: 'worker',
+          operation: 'process_event',
+          eventId: event.id,
+          outcome: 'error',
+          errorCode: errCode,
+          meta: { provider: event.provider },
+        })
+        metrics.incCounter('driftheal_deliveries_failed_total', {
+          provider: event.provider,
+          error_code: 'worker_exception',
+        })
+        const errNowMs = getNowMs()
+        const attemptNumber = event.attemptCount + 1
+        try {
+          if (attemptNumber >= maxAttempts) {
+            await options.store.updateEvent(event.id, {
+              status: 'dlq',
+              attemptCount: attemptNumber,
+              nextAttemptAtIso: null,
+              leaseExpiresAtIso: null,
+              leaseOwner: null,
+              lastError: `worker_error:${errCode}`,
+            })
+            metrics.incCounter('driftheal_dlq_total', {
+              provider: event.provider,
+              error_code: 'worker_exception',
+            })
+          } else {
+            const nextAttemptAtIso = new Date(
+              errNowMs + computeBackoffMs(attemptNumber, baseDelay),
+            ).toISOString()
+            await options.store.updateEvent(event.id, {
+              status: 'retrying',
+              attemptCount: attemptNumber,
+              nextAttemptAtIso,
+              leaseExpiresAtIso: null,
+              leaseOwner: null,
+              lastError: `worker_error:${errCode}`,
+            })
+            retrying += 1
+          }
+        } catch (updateErr) {
+          logger.error({
+            component: 'worker',
+            operation: 'release_failed_event',
+            eventId: event.id,
+            outcome: 'error',
+            errorCode: sanitizeErrorCode(updateErr),
+          })
+        }
+      } finally {
+        remainingIds.delete(event.id)
+      }
+    }
+  } finally {
+    clearInterval(batchHeartbeat)
   }
   return { processed: due.length, retrying }
 }

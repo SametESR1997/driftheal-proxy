@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { safeEqual } from '../webhook/auth.ts'
 import type { NewWebhookEvent } from '../webhook/ingest.ts'
 import type {
   AuditLogRecord,
@@ -139,6 +140,33 @@ export class MemoryStore implements DriftHealStore {
     const existing = this.resetCodes.get(codeId)
     if (!existing) return
     this.resetCodes.set(codeId, { ...existing, usedAtIso })
+  }
+
+  async consumePasswordResetAttempt(
+    userId: string,
+    expectedCodeHash: string,
+    nowIso: string,
+    maxAttempts: number,
+  ): Promise<'ok' | 'invalid' | 'exhausted' | 'not_found'> {
+    const active = Array.from(this.resetCodes.values())
+      .filter((c) => c.userId === userId && c.usedAtIso === null && c.expiresAtIso > nowIso)
+      .sort((a, b) => b.createdAtIso.localeCompare(a.createdAtIso))[0]
+    if (!active) return 'not_found'
+    if (active.attempts >= maxAttempts) {
+      this.resetCodes.set(active.id, { ...active, usedAtIso: nowIso })
+      return 'exhausted'
+    }
+    if (!safeEqual(expectedCodeHash, active.codeHash)) {
+      const nextAttempts = active.attempts + 1
+      this.resetCodes.set(active.id, {
+        ...active,
+        attempts: nextAttempts,
+        usedAtIso: nextAttempts >= maxAttempts ? nowIso : null,
+      })
+      return 'invalid'
+    }
+    this.resetCodes.set(active.id, { ...active, usedAtIso: nowIso })
+    return 'ok'
   }
 
   async createEndpoint(input: CreateEndpointInput): Promise<EndpointRecord> {
@@ -352,6 +380,71 @@ export class MemoryStore implements DriftHealStore {
       leaseExpiresAtIso: new Date(Date.parse(nowIso) + leaseMs).toISOString(),
     })
     return true
+  }
+
+  async renewEventLeases(
+    eventIds: string[],
+    leaseOwner: string,
+    nowIso: string,
+    leaseMs: number,
+  ): Promise<number> {
+    if (eventIds.length === 0) return 0
+    const nextLeaseIso = new Date(Date.parse(nowIso) + leaseMs).toISOString()
+    let renewed = 0
+    for (const eventId of eventIds) {
+      const existing = this.events.get(eventId)
+      if (
+        existing &&
+        existing.leaseOwner === leaseOwner &&
+        (existing.status === 'accepted' || existing.status === 'retrying')
+      ) {
+        this.events.set(eventId, { ...existing, leaseExpiresAtIso: nextLeaseIso })
+        renewed += 1
+      }
+    }
+    return renewed
+  }
+
+  async requeueDriftedEventsForRule(
+    endpointId: string,
+    ownerId: string,
+    schemaFingerprint: string,
+    nowIso: string,
+  ): Promise<number> {
+    let requeued = 0
+    for (const [id, ev] of this.events.entries()) {
+      if (
+        ev.endpointId === endpointId &&
+        ev.ownerId === ownerId &&
+        ev.schemaFingerprint === schemaFingerprint &&
+        ev.status === 'drift_detected' &&
+        (ev.leaseExpiresAtIso === null || ev.leaseExpiresAtIso <= nowIso)
+      ) {
+        this.events.set(id, {
+          ...ev,
+          status: 'accepted',
+          nextAttemptAtIso: nowIso,
+          lastError: null,
+        })
+        requeued += 1
+      }
+    }
+    return requeued
+  }
+
+  async findNextDueEventAt(nowIso: string): Promise<string | null> {
+    let earliest: string | null = null
+    for (const ev of this.events.values()) {
+      if (ev.status !== 'accepted' && ev.status !== 'retrying') continue
+      const candidate =
+        ev.leaseExpiresAtIso !== null && ev.leaseExpiresAtIso > nowIso
+          ? ev.leaseExpiresAtIso
+          : (ev.nextAttemptAtIso ?? nowIso)
+      if (earliest === null || candidate < earliest) {
+        earliest = candidate
+      }
+    }
+    return earliest
   }
 
   async recoverExpiredLeases(nowIso: string): Promise<number> {

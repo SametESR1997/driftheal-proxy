@@ -9,7 +9,7 @@ import { timeout } from 'hono/timeout'
 import type { RuleSuggester } from './ai/suggest.ts'
 import { verifyTurnstileToken, type TurnstileConfig } from './auth/turnstile.ts'
 import {
-  decryptSecret,
+  decryptSecretWithKeyRing,
   encryptSecret,
   generateSessionToken,
   hashPassword,
@@ -28,6 +28,13 @@ import { validateTargetUrlSyntax, type TargetUrlPolicy } from './delivery/ssrf.t
 import { processDueEvents, replayEvent, type DeliverFn } from './delivery/worker.ts'
 import { inferGoldenSchema, isValidJsonSchema, type JsonSchema } from './schema/drift.ts'
 import { createRateLimiter } from './middleware/rateLimit.ts'
+import {
+  GITHUB_REPO_URL,
+  MAINTENANCE_HTML,
+  MAINTENANCE_MESSAGE,
+  MAINTENANCE_RETRY_AFTER_SEC,
+  isJsonMaintenancePath,
+} from './maintenance.ts'
 import { defaultLogger, sanitizeErrorCode, type Logger } from './observability/logger.ts'
 import { defaultMetrics, type MetricsRegistry } from './observability/metrics.ts'
 import type { DriftHealStore, EndpointMode, EndpointRecord, EventStatus, WebhookEventRecord } from './store/types.ts'
@@ -57,6 +64,7 @@ const VALID_EVENT_STATUSES = new Set<EventStatus>([
 export interface AppConfig {
   store: DriftHealStore
   masterKey: Buffer
+  previousMasterKeys?: Buffer[]
   secureCookies?: boolean
   urlPolicy?: TargetUrlPolicy
   deliver?: DeliverFn
@@ -69,12 +77,14 @@ export interface AppConfig {
   processImmediately?: boolean
   onEventAccepted?: () => void
   trustProxy?: boolean
+  trustedProxyHops?: number
   authRateLimitMax?: number
   webhookRateLimitMax?: number
   checkReady?: () => Promise<boolean>
   metricsToken?: string
   metrics?: MetricsRegistry
   logger?: Logger
+  maintenanceMode?: boolean
 }
 
 type AppEnv = {
@@ -199,9 +209,16 @@ async function readJsonBody(c: { req: { text(): Promise<string> } }): Promise<Re
 
 export function createApp(config: AppConfig): Hono<AppEnv> {
   const { store, masterKey } = config
+  const previousMasterKeys = config.previousMasterKeys ?? []
   const nowMs = config.nowMs ?? Date.now
   const secureCookies = config.secureCookies ?? false
   const trustProxy = config.trustProxy ?? false
+  const trustedProxyHops =
+    typeof config.trustedProxyHops === 'number' &&
+    Number.isFinite(config.trustedProxyHops) &&
+    config.trustedProxyHops >= 1
+      ? Math.floor(config.trustedProxyHops)
+      : 1
   const metrics = config.metrics ?? defaultMetrics
   const logger = config.logger ?? defaultLogger
   const authRateLimit = createRateLimiter({
@@ -219,10 +236,20 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
     maxRequests: 60,
     nowMs,
   })
+  // Read from the right side of X-Forwarded-For using trustedProxyHops so spoofed
+  // client-supplied leftmost entries cannot bypass IP rate limits.
   const clientKeyOf = (headers: Headers): string => {
     if (!trustProxy) return 'direct'
     const forwarded = headers.get('x-forwarded-for')
-    if (forwarded) return forwarded.split(',')[0].trim() || 'direct'
+    if (forwarded) {
+      const parts = forwarded
+        .split(',')
+        .map((entry) => entry.trim())
+        .filter(Boolean)
+      if (parts.length > 0) {
+        return parts[Math.max(0, parts.length - trustedProxyHops)]
+      }
+    }
     return headers.get('x-real-ip')?.trim() || 'direct'
   }
   const app = new Hono<AppEnv>()
@@ -268,6 +295,27 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
   })
 
   app.get('/health', (c) => c.json({ status: 'ok' }))
+
+  if (config.maintenanceMode) {
+    app.all('*', (c) => {
+      c.header('Cache-Control', 'no-store')
+      c.header('Retry-After', String(MAINTENANCE_RETRY_AFTER_SEC))
+      const path = new URL(c.req.url).pathname
+      const accept = c.req.header('accept') ?? ''
+      if (isJsonMaintenancePath(path, c.req.method, accept)) {
+        return c.json(
+          {
+            status: 'maintenance',
+            message: MAINTENANCE_MESSAGE,
+            moreInfo: GITHUB_REPO_URL,
+          },
+          503,
+        )
+      }
+      return c.html(MAINTENANCE_HTML, 503)
+    })
+    return app
+  }
 
   app.get('/ready', async (c) => {
     if (!config.checkReady) {
@@ -318,7 +366,9 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
         return c.json({ status: 'error', reason: 'auth_not_configured' }, 500)
       }
       try {
-        auth = JSON.parse(decryptSecret(record.authConfigEncrypted, masterKey)) as EndpointAuthConfig
+        auth = JSON.parse(
+          decryptSecretWithKeyRing(record.authConfigEncrypted, masterKey, previousMasterKeys),
+        ) as EndpointAuthConfig
       } catch {
         return c.json({ status: 'error', reason: 'auth_not_configured' }, 500)
       }
@@ -367,6 +417,7 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
           await processDueEvents({
             store,
             masterKey,
+            previousMasterKeys,
             deliver: config.deliver,
             urlPolicy: config.urlPolicy,
             suggestRule: config.suggestRule,
@@ -413,7 +464,7 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
         return c.json({ status: 'ignored' }, 200)
       }
       const rule = await store.findHealingRuleById(parsed.ruleId)
-      if (!rule) {
+      if (!rule || (config.telegram.ownerId && rule.ownerId !== config.telegram.ownerId)) {
         await answerTelegramCallback(config.telegram, parsed.callbackQueryId, 'Rule not found')
         return c.json({ status: 'not_found' }, 200)
       }
@@ -428,14 +479,45 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
       const nextStatus = parsed.action === 'approve' ? 'approved' : 'rejected'
       const approvedBy = nextStatus === 'approved' ? rule.ownerId : null
       await store.setHealingRuleStatus(rule.id, rule.ownerId, nextStatus, approvedBy)
+      let requeuedEvents = 0
+      if (nextStatus === 'approved') {
+        requeuedEvents = await store.requeueDriftedEventsForRule(
+          rule.endpointId,
+          rule.ownerId,
+          rule.schemaFingerprint,
+          new Date(nowMs()).toISOString(),
+        )
+        if (requeuedEvents > 0) {
+          if (config.processImmediately) {
+            await processDueEvents({
+              store,
+              masterKey,
+              previousMasterKeys,
+              deliver: config.deliver,
+              urlPolicy: config.urlPolicy,
+              suggestRule: config.suggestRule,
+              notifyDrift: config.notifyDrift,
+              nowMs,
+              metrics,
+              logger,
+            })
+          } else {
+            config.onEventAccepted?.()
+          }
+        }
+      }
       await store.recordAudit({
         userRef: sha256Hex(rule.ownerId),
         action: nextStatus === 'approved' ? 'rule.approved_telegram' : 'rule.rejected_telegram',
         resourceType: 'healing_rule',
         resourceId: rule.id,
       })
-      await answerTelegramCallback(config.telegram, parsed.callbackQueryId, `Rule ${nextStatus}`)
-      return c.json({ status: nextStatus, ruleId: rule.id }, 200)
+      await answerTelegramCallback(
+        config.telegram,
+        parsed.callbackQueryId,
+        requeuedEvents > 0 ? `Rule ${nextStatus} (${requeuedEvents} requeued)` : `Rule ${nextStatus}`,
+      )
+      return c.json({ status: nextStatus, ruleId: rule.id, requeuedEvents }, 200)
     },
   )
 
@@ -623,18 +705,19 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
       return c.json({ error: 'invalid_or_expired_code' }, 400)
     }
     const nowIso = new Date(nowMs()).toISOString()
-    const record = await store.findActivePasswordResetCode(user.id, nowIso)
-    if (!record || record.attempts >= RESET_CODE_MAX_ATTEMPTS) {
-      return c.json({ error: 'invalid_or_expired_code' }, 400)
-    }
     const expectedHash = sha256Hex(`${user.id}:${code}`)
-    if (!safeEqual(expectedHash, record.codeHash)) {
-      await store.incrementPasswordResetAttempts(record.id)
+    // Atomically verify, increment attempts, and mark used so parallel requests cannot bypass max attempts.
+    const outcome = await store.consumePasswordResetAttempt(
+      user.id,
+      expectedHash,
+      nowIso,
+      RESET_CODE_MAX_ATTEMPTS,
+    )
+    if (outcome !== 'ok') {
       return c.json({ error: 'invalid_or_expired_code' }, 400)
     }
 
     const passwordHash = await hashPassword(password)
-    await store.markPasswordResetCodeUsed(record.id, nowIso)
     await store.updateUserPassword(user.id, passwordHash)
     await store.deleteSessionsByUser(user.id)
     await store.recordAudit({
@@ -847,6 +930,7 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
     const res = await replayEvent(c.req.param('id'), c.var.userId, {
       store,
       masterKey,
+      previousMasterKeys,
       deliver: config.deliver,
       urlPolicy: config.urlPolicy,
       suggestRule: config.suggestRule,
@@ -896,13 +980,37 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
     const rule = await store.findHealingRuleForOwner(c.req.param('id'), c.var.userId)
     if (!rule) return c.json({ error: 'not_found' }, 404)
     const updated = await store.setHealingRuleStatus(rule.id, c.var.userId, 'approved', c.var.userId)
+    const requeuedEvents = await store.requeueDriftedEventsForRule(
+      rule.endpointId,
+      c.var.userId,
+      rule.schemaFingerprint,
+      new Date(nowMs()).toISOString(),
+    )
+    if (requeuedEvents > 0) {
+      if (config.processImmediately) {
+        await processDueEvents({
+          store,
+          masterKey,
+          previousMasterKeys,
+          deliver: config.deliver,
+          urlPolicy: config.urlPolicy,
+          suggestRule: config.suggestRule,
+          notifyDrift: config.notifyDrift,
+          nowMs,
+          metrics,
+          logger,
+        })
+      } else {
+        config.onEventAccepted?.()
+      }
+    }
     await store.recordAudit({
       userRef: sha256Hex(c.var.userId),
       action: 'rule.approved',
       resourceType: 'healing_rule',
       resourceId: rule.id,
     })
-    return c.json({ rule: updated })
+    return c.json({ rule: updated, requeuedEvents })
   })
 
   api.post('/rules/:id/reject', async (c) => {

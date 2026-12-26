@@ -1,4 +1,4 @@
-import type { ErrorObject } from 'ajv'
+import type { ErrorObject, ValidateFunction } from 'ajv'
 import { Ajv2020 } from 'ajv/dist/2020.js'
 import { createHash } from 'node:crypto'
 
@@ -17,11 +17,53 @@ export interface ValidationOutcome {
   errors: DriftFieldChange[]
 }
 
-const ajv = new Ajv2020({
-  allErrors: true,
-  strict: false,
-  validateFormats: false,
-})
+const MAX_SCHEMA_CACHE_SIZE = 200
+const compiledSchemaCache = new Map<string, ValidateFunction>()
+
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') {
+    return JSON.stringify(value)
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalJson(item)).join(',')}]`
+  }
+  const obj = value as Record<string, unknown>
+  const entries = Object.keys(obj)
+    .sort()
+    .map((key) => `${JSON.stringify(key)}:${canonicalJson(obj[key])}`)
+  return `{${entries.join(',')}}`
+}
+
+function getCompiledValidator(schema: JsonSchema): ValidateFunction {
+  const key = createHash('sha256').update(canonicalJson(schema)).digest('hex')
+  const cached = compiledSchemaCache.get(key)
+  if (cached) {
+    // Refresh LRU order.
+    compiledSchemaCache.delete(key)
+    compiledSchemaCache.set(key, cached)
+    return cached
+  }
+  // Use a fresh Ajv instance per cache miss so DB-deserialized objects never leak memory
+  // and repeated schemas declaring the same $id never collide.
+  const compiler = new Ajv2020({
+    allErrors: true,
+    strict: false,
+    validateFormats: false,
+  })
+  const validate = compiler.compile(schema)
+  if (compiledSchemaCache.size >= MAX_SCHEMA_CACHE_SIZE) {
+    const oldestKey = compiledSchemaCache.keys().next().value
+    if (oldestKey !== undefined) {
+      compiledSchemaCache.delete(oldestKey)
+    }
+  }
+  compiledSchemaCache.set(key, validate)
+  return validate
+}
+
+export function __getCompiledSchemaCacheSizeForTest(): number {
+  return compiledSchemaCache.size
+}
 
 const MAX_INFER_DEPTH = 10
 
@@ -154,7 +196,7 @@ export function isValidJsonSchema(schema: unknown): schema is JsonSchema {
     return false
   }
   try {
-    ajv.compile(schema as JsonSchema)
+    getCompiledValidator(schema as JsonSchema)
     return true
   } catch {
     return false
@@ -203,7 +245,7 @@ export function validateAgainstGoldenSchema(
   payload: unknown,
 ): ValidationOutcome {
   const fingerprint = schemaFingerprint(payload)
-  const validate = ajv.compile(schema)
+  const validate = getCompiledValidator(schema)
   const valid = Boolean(validate(payload))
   return {
     valid,

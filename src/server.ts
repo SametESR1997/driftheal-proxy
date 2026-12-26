@@ -20,176 +20,252 @@ import type { DriftHealStore } from './store/types.ts'
 const port = Number(process.env.PORT ?? 3000)
 const isProd = process.env.NODE_ENV === 'production'
 const allowHttpForDev = !isProd && process.env.ALLOW_HTTP_TARGETS === '1'
+// Default to maintenance mode in production until v0.2.1 data-loss fixes are released.
+const maintenanceMode =
+  process.env.MAINTENANCE_MODE === undefined ? isProd : process.env.MAINTENANCE_MODE === '1'
+const logger = defaultLogger
 
-const masterKey = process.env.DRIFTHEAL_MASTER_KEY
-  ? parseMasterKey(process.env.DRIFTHEAL_MASTER_KEY)
-  : (() => {
-      if (isProd) {
-        throw new Error('DRIFTHEAL_MASTER_KEY is required in production')
-      }
-      console.warn('Warning: using ephemeral DRIFTHEAL_MASTER_KEY for development')
-      return generateMasterKey()
-    })()
-
-const previousMasterKeys = parsePreviousMasterKeys(process.env.DRIFTHEAL_PREVIOUS_MASTER_KEYS)
-const payloadKeyRing = createPayloadKeyRing(masterKey, previousMasterKeys)
-
-let store: DriftHealStore
-let pgPool: pg.Pool | null = null
-if (process.env.DATABASE_URL) {
-  pgPool = new pg.Pool({ connectionString: normalizeDatabaseUrl(process.env.DATABASE_URL) })
-  await pgPool.query('SELECT 1')
-  store = new PostgresStore(pgPool, payloadKeyRing)
-} else {
-  console.warn('Warning: DATABASE_URL not set; using in-memory store for development')
-  store = new MemoryStore()
-}
-
-const rawPollMs = Number(process.env.WORKER_POLL_INTERVAL_MS ?? 15_000)
-const workerPollIntervalMs =
-  Number.isFinite(rawPollMs) && rawPollMs >= 1_000 ? Math.floor(rawPollMs) : 15_000
-const rawLeaseMs = Number(process.env.WORKER_LEASE_MS ?? 60_000)
-const workerLeaseMs =
-  Number.isFinite(rawLeaseMs) && rawLeaseMs >= 5_000 ? Math.floor(rawLeaseMs) : 60_000
-
-let shuttingDown = false
-let workerRunning = false
-let workerRescheduleTimer: NodeJS.Timeout | null = null
-let workerPendingKick = false
-let activeWorkerPromise: Promise<void> | null = null
-
-const scheduleWorker = (delayMs: number) => {
-  if (shuttingDown || workerRescheduleTimer) return
-  workerRescheduleTimer = setTimeout(() => {
-    workerRescheduleTimer = null
-    void runWorker()
-  }, delayMs)
-  workerRescheduleTimer.unref()
-}
-
-const suggestRule = loadAiRuleSuggesterFromEnv()
-const telegram = loadTelegramConfigFromEnv()
-const notifyDrift = telegram ? createTelegramNotifier(telegram) : undefined
-const turnstile = loadTurnstileConfigFromEnv()
-const brevoConfig = loadBrevoEmailConfigFromEnv()
-const sendPasswordResetEmail = brevoConfig ? createBrevoPasswordResetSender(brevoConfig) : undefined
-
-const runWorker = async () => {
-  if (shuttingDown) return
-  if (workerRunning) {
-    workerPendingKick = true
-    return
+if (maintenanceMode) {
+  const app = createApp({
+    store: new MemoryStore(),
+    masterKey: generateMasterKey(),
+    secureCookies: isProd,
+    trustProxy: process.env.TRUST_PROXY === '1',
+    logger,
+    maintenanceMode: true,
+  })
+  const server = serve({ fetch: app.fetch, port, hostname: '0.0.0.0' }, (info) => {
+    logger.info({
+      component: 'server',
+      operation: 'startup',
+      outcome: 'maintenance_mode',
+      message: `DriftHeal Proxy maintenance page listening on http://0.0.0.0:${info.port}`,
+    })
+  })
+  const shutdown = () => {
+    server.close(() => process.exit(0))
   }
-  workerRunning = true
-  let hasImmediateWork = false
-  const work = (async () => {
-    try {
-      await store.recoverExpiredLeases(new Date().toISOString())
-      const result = await processDueEvents({
-        store,
-        masterKey,
-        leaseMs: workerLeaseMs,
-        urlPolicy: { allowHttpForDev },
-        suggestRule,
-        notifyDrift,
-      })
-      hasImmediateWork = result.processed > 0
-      defaultMetrics.setQueueDepth(result.retrying)
-    } catch (err) {
+  process.once('SIGTERM', shutdown)
+  process.once('SIGINT', shutdown)
+} else {
+  const masterKey = process.env.DRIFTHEAL_MASTER_KEY
+    ? parseMasterKey(process.env.DRIFTHEAL_MASTER_KEY)
+    : (() => {
+        if (isProd) {
+          throw new Error('DRIFTHEAL_MASTER_KEY is required in production')
+        }
+        console.warn('Warning: using ephemeral DRIFTHEAL_MASTER_KEY for development')
+        return generateMasterKey()
+      })()
+
+  const previousMasterKeys = parsePreviousMasterKeys(process.env.DRIFTHEAL_PREVIOUS_MASTER_KEYS)
+  const payloadKeyRing = createPayloadKeyRing(masterKey, previousMasterKeys)
+
+  let store: DriftHealStore
+  let pgPool: pg.Pool | null = null
+  if (process.env.DATABASE_URL) {
+    pgPool = new pg.Pool({ connectionString: normalizeDatabaseUrl(process.env.DATABASE_URL) })
+    pgPool.on('error', (err) => {
       logger.error({
-        component: 'worker',
-        operation: 'poll',
+        component: 'db',
+        operation: 'pool_error',
         outcome: 'error',
         errorCode: sanitizeErrorCode(err),
       })
-      hasImmediateWork = false
-    } finally {
-      workerRunning = false
-      activeWorkerPromise = null
-    }
-  })()
-  activeWorkerPromise = work
-  await work
-
-  if (shuttingDown) return
-  if (workerPendingKick || hasImmediateWork) {
-    workerPendingKick = false
-    scheduleWorker(100)
-  }
-}
-
-const logger = defaultLogger
-const metricsToken = process.env.METRICS_TOKEN?.trim() || undefined
-
-const app = createApp({
-  store,
-  masterKey,
-  secureCookies: isProd,
-  trustProxy: process.env.TRUST_PROXY === '1',
-  urlPolicy: { allowHttpForDev },
-  suggestRule,
-  notifyDrift,
-  telegram,
-  turnstile,
-  sendPasswordResetEmail,
-  metricsToken,
-  metrics: defaultMetrics,
-  logger,
-  checkReady: pgPool
-    ? async () => {
-        await pgPool.query('SELECT 1')
-        return true
-      }
-    : undefined,
-  onEventAccepted: () => {
-    void runWorker()
-  },
-})
-
-if (existsSync('dist/public/index.html')) {
-  app.use('/*', serveStatic({ root: './dist/public' }))
-  app.get('*', serveStatic({ path: './dist/public/index.html' }))
-}
-
-// Recover abandoned leases on startup and poll on a bounded interval so retries always run.
-const recoveredAtStartup = await store.recoverExpiredLeases(new Date().toISOString())
-if (recoveredAtStartup > 0) {
-  console.log(`Recovered ${recoveredAtStartup} expired event lease(s) on startup`)
-}
-scheduleWorker(250)
-
-const workerPollTimer = setInterval(() => {
-  void runWorker()
-}, workerPollIntervalMs)
-workerPollTimer.unref()
-
-const retentionTimer = setInterval(() => {
-  void store.purgeExpiredEvents(new Date().toISOString())
-}, 6 * 60 * 60 * 1000)
-retentionTimer.unref()
-
-const server = serve({ fetch: app.fetch, port, hostname: '0.0.0.0' }, (info) => {
-  console.log(`DriftHeal Proxy listening on http://0.0.0.0:${info.port}`)
-})
-
-const shutdown = () => {
-  if (shuttingDown) return
-  shuttingDown = true
-  if (workerRescheduleTimer) clearTimeout(workerRescheduleTimer)
-  clearInterval(workerPollTimer)
-  clearInterval(retentionTimer)
-  server.close(() => {
-    const drain = activeWorkerPromise
-      ? Promise.race([activeWorkerPromise, new Promise((resolve) => setTimeout(resolve, 5000))])
-      : Promise.resolve()
-    void drain.finally(() => {
-      if (pgPool) {
-        void pgPool.end().finally(() => process.exit(0))
-      } else {
-        process.exit(0)
-      }
     })
+    await pgPool.query('SELECT 1')
+    store = new PostgresStore(pgPool, payloadKeyRing)
+  } else {
+    if (isProd) {
+      throw new Error('DATABASE_URL is required in production')
+    }
+    console.warn('Warning: DATABASE_URL not set; using in-memory store for development')
+    store = new MemoryStore()
+  }
+
+  const rawIdleRecoveryMs = Number(process.env.WORKER_IDLE_RECOVERY_INTERVAL_MS ?? 0)
+  const workerIdleRecoveryMs =
+    Number.isFinite(rawIdleRecoveryMs) && rawIdleRecoveryMs >= 5_000
+      ? Math.floor(rawIdleRecoveryMs)
+      : 0
+  const rawLeaseMs = Number(process.env.WORKER_LEASE_MS ?? 60_000)
+  const workerLeaseMs =
+    Number.isFinite(rawLeaseMs) && rawLeaseMs >= 5_000 ? Math.floor(rawLeaseMs) : 60_000
+  const rawProxyHops = Number(process.env.TRUSTED_PROXY_HOPS ?? 1)
+  const trustedProxyHops =
+    Number.isFinite(rawProxyHops) && rawProxyHops >= 1 ? Math.floor(rawProxyHops) : 1
+
+  let shuttingDown = false
+  let workerRunning = false
+  let workerRescheduleTimer: NodeJS.Timeout | null = null
+  let workerPendingKick = false
+  let activeWorkerPromise: Promise<void> | null = null
+
+  const scheduleWorker = (delayMs: number) => {
+    if (shuttingDown) return
+    if (workerRescheduleTimer) {
+      clearTimeout(workerRescheduleTimer)
+      workerRescheduleTimer = null
+    }
+    const clamped = Math.max(100, Math.min(delayMs, 24 * 60 * 60 * 1000))
+    workerRescheduleTimer = setTimeout(() => {
+      workerRescheduleTimer = null
+      void runWorker()
+    }, clamped)
+    workerRescheduleTimer.unref()
+  }
+
+  const suggestRule = loadAiRuleSuggesterFromEnv()
+  const telegram = loadTelegramConfigFromEnv()
+  const notifyDrift = telegram ? createTelegramNotifier(telegram) : undefined
+  const turnstile = loadTurnstileConfigFromEnv()
+  const brevoConfig = loadBrevoEmailConfigFromEnv()
+  const sendPasswordResetEmail = brevoConfig ? createBrevoPasswordResetSender(brevoConfig) : undefined
+
+  const runWorker = async () => {
+    if (shuttingDown) return
+    if (workerRunning) {
+      workerPendingKick = true
+      return
+    }
+    workerRunning = true
+    let hasImmediateWork = false
+    let nextWakeMs: number | null = null
+    const work = (async () => {
+      try {
+        const nowIso = new Date().toISOString()
+        await store.recoverExpiredLeases(nowIso)
+        const result = await processDueEvents({
+          store,
+          masterKey,
+          previousMasterKeys,
+          leaseMs: workerLeaseMs,
+          urlPolicy: { allowHttpForDev },
+          suggestRule,
+          notifyDrift,
+        })
+        hasImmediateWork = result.processed > 0
+        defaultMetrics.setQueueDepth(result.retrying)
+        if (!hasImmediateWork) {
+          const nextAt = await store.findNextDueEventAt(new Date().toISOString())
+          if (nextAt) {
+            nextWakeMs = Math.max(1_000, Date.parse(nextAt) - Date.now())
+          }
+        }
+      } catch (err) {
+        logger.error({
+          component: 'worker',
+          operation: 'poll',
+          outcome: 'error',
+          errorCode: sanitizeErrorCode(err),
+        })
+        hasImmediateWork = false
+        nextWakeMs = 15_000
+      } finally {
+        workerRunning = false
+        activeWorkerPromise = null
+      }
+    })()
+    activeWorkerPromise = work
+    await work
+
+    if (shuttingDown) return
+    if (workerPendingKick || hasImmediateWork) {
+      workerPendingKick = false
+      scheduleWorker(100)
+    } else if (nextWakeMs !== null) {
+      // Schedule a single timer aligned with the earliest retrying/leased event.
+      scheduleWorker(nextWakeMs)
+    }
+    // When the queue is completely empty, stay idle so serverless Postgres (e.g. Neon) can sleep.
+  }
+
+  const metricsToken = process.env.METRICS_TOKEN?.trim() || undefined
+
+  const app = createApp({
+    store,
+    masterKey,
+    previousMasterKeys,
+    secureCookies: isProd,
+    trustProxy: process.env.TRUST_PROXY === '1',
+    trustedProxyHops,
+    urlPolicy: { allowHttpForDev },
+    suggestRule,
+    notifyDrift,
+    telegram,
+    turnstile,
+    sendPasswordResetEmail,
+    metricsToken,
+    metrics: defaultMetrics,
+    logger,
+    checkReady: pgPool
+      ? async () => {
+          await pgPool.query('SELECT 1')
+          return true
+        }
+      : undefined,
+    onEventAccepted: () => {
+      void runWorker()
+    },
   })
+
+  if (existsSync('dist/public/index.html')) {
+    app.use('/*', serveStatic({ root: './dist/public' }))
+    app.get('*', serveStatic({ path: './dist/public/index.html' }))
+  }
+
+  // Recover abandoned leases on startup and drain any due/retrying events.
+  const recoveredAtStartup = await store.recoverExpiredLeases(new Date().toISOString())
+  if (recoveredAtStartup > 0) {
+    console.log(`Recovered ${recoveredAtStartup} expired event lease(s) on startup`)
+  }
+  scheduleWorker(250)
+
+  // Optional periodic idle sweep for multi-instance always-on PostgreSQL deployments.
+  // Disabled (0) by default so serverless PostgreSQL can scale to zero when the queue is empty.
+  const workerPollTimer =
+    workerIdleRecoveryMs > 0
+      ? setInterval(() => {
+          void runWorker()
+        }, workerIdleRecoveryMs)
+      : null
+  workerPollTimer?.unref()
+
+  const retentionTimer = setInterval(() => {
+    void store.purgeExpiredEvents(new Date().toISOString()).catch((err) => {
+      logger.error({
+        component: 'retention',
+        operation: 'purge_expired',
+        outcome: 'error',
+        errorCode: sanitizeErrorCode(err),
+      })
+    })
+  }, 6 * 60 * 60 * 1000)
+  retentionTimer.unref()
+
+  const server = serve({ fetch: app.fetch, port, hostname: '0.0.0.0' }, (info) => {
+    console.log(`DriftHeal Proxy listening on http://0.0.0.0:${info.port}`)
+  })
+
+  const shutdown = () => {
+    if (shuttingDown) return
+    shuttingDown = true
+    if (workerRescheduleTimer) clearTimeout(workerRescheduleTimer)
+    if (workerPollTimer) clearInterval(workerPollTimer)
+    clearInterval(retentionTimer)
+    server.close(() => {
+      const drain = activeWorkerPromise
+        ? Promise.race([activeWorkerPromise, new Promise((resolve) => setTimeout(resolve, 5000))])
+        : Promise.resolve()
+      void drain.finally(() => {
+        if (pgPool) {
+          void pgPool.end().finally(() => process.exit(0))
+        } else {
+          process.exit(0)
+        }
+      })
+    })
+  }
+  process.once('SIGTERM', shutdown)
+  process.once('SIGINT', shutdown)
 }
-process.once('SIGTERM', shutdown)
-process.once('SIGINT', shutdown)

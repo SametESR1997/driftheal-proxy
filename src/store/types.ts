@@ -171,6 +171,12 @@ export interface DriftHealStore extends WebhookStore {
   findActivePasswordResetCode(userId: string, nowIso: string): Promise<PasswordResetCodeRecord | null>
   incrementPasswordResetAttempts(codeId: string): Promise<void>
   markPasswordResetCodeUsed(codeId: string, usedAtIso: string): Promise<void>
+  consumePasswordResetAttempt(
+    userId: string,
+    expectedCodeHash: string,
+    nowIso: string,
+    maxAttempts: number,
+  ): Promise<'ok' | 'invalid' | 'exhausted' | 'not_found'>
 
   createEndpoint(input: CreateEndpointInput): Promise<EndpointRecord>
   listEndpointsByOwner(ownerId: string): Promise<EndpointRecord[]>
@@ -216,6 +222,19 @@ export interface DriftHealStore extends WebhookStore {
     nowIso: string,
     leaseMs: number,
   ): Promise<boolean>
+  renewEventLeases(
+    eventIds: string[],
+    leaseOwner: string,
+    nowIso: string,
+    leaseMs: number,
+  ): Promise<number>
+  requeueDriftedEventsForRule(
+    endpointId: string,
+    ownerId: string,
+    schemaFingerprint: string,
+    nowIso: string,
+  ): Promise<number>
+  findNextDueEventAt(nowIso: string): Promise<string | null>
   recoverExpiredLeases(nowIso: string): Promise<number>
   updateEvent(
     eventId: string,

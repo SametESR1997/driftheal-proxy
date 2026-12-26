@@ -1027,9 +1027,14 @@ export function App() {
           <RulesTab
             rules={rules}
             onApprove={async (id) => {
-              await api.approveRule(id)
+              const res = await api.approveRule(id)
               await refreshData()
-              showMessage('Rule approved.')
+              const requeued = res.requeuedEvents ?? 0
+              showMessage(
+                requeued > 0
+                  ? `Rule approved. ${requeued} waiting event${requeued === 1 ? '' : 's'} queued for delivery.`
+                  : 'Rule approved.',
+              )
             }}
             onReject={async (id) => {
               await api.rejectRule(id)

@@ -126,6 +126,27 @@ describe('PostgresStore live integration', { skip: !databaseUrl && !requireLiveP
       // Renewal works only for the active lease owner.
       assert.equal(await store.renewEventLease(eventId, 'wrong-owner', claimNowIso, 30_000), false)
       assert.equal(await store.renewEventLease(eventId, activeOwner, claimNowIso, 30_000), true)
+      assert.equal(await store.renewEventLeases([eventId], activeOwner, claimNowIso, 30_000), 1)
+      assert.ok(await store.findNextDueEventAt(claimNowIso))
+
+      // Atomic password reset attempt counter caps parallel guesses at 5.
+      await store.createPasswordResetCode({
+        userId: userA.id,
+        codeHash: sha256Hex(`${userA.id}:654321`),
+        expiresAtIso: new Date(Date.now() + 600_000).toISOString(),
+      })
+      const resetOutcomes = await Promise.all(
+        Array.from({ length: 8 }, () =>
+          store.consumePasswordResetAttempt(
+            userA.id,
+            sha256Hex(`${userA.id}:000000`),
+            new Date().toISOString(),
+            5,
+          ),
+        ),
+      )
+      assert.equal(resetOutcomes.filter((r) => r === 'invalid').length, 5)
+      assert.equal(resetOutcomes.filter((r) => r === 'not_found').length, 3)
 
       // Replay while leased must return busy.
       const busyReplay = await store.claimEventForReplay(eventId, userA.id, claimNowIso, 30_000, 'replay-1')
@@ -134,6 +155,25 @@ describe('PostgresStore live integration', { skip: !databaseUrl && !requireLiveP
       // Recover after lease expires, then race two concurrent replays: only one wins.
       const afterLeaseIso = new Date(Date.parse(claimNowIso) + 60_000).toISOString()
       assert.ok((await store.recoverExpiredLeases(afterLeaseIso)) >= 1)
+
+      // Approving a rule requeues matching drift_detected events atomically.
+      await store.updateEvent(eventId, {
+        status: 'drift_detected',
+        schemaFingerprint: 'fp-requeue',
+        leaseExpiresAtIso: null,
+        leaseOwner: null,
+      })
+      assert.equal(
+        await store.requeueDriftedEventsForRule(
+          endpoint.id,
+          userA.id,
+          'fp-requeue',
+          afterLeaseIso,
+        ),
+        1,
+      )
+      assert.equal((await store.findEventById(eventId))?.status, 'accepted')
+
       const [r1, r2] = await Promise.all([
         store.claimEventForReplay(eventId, userA.id, afterLeaseIso, 30_000, 'replay-a'),
         store.claimEventForReplay(eventId, userA.id, afterLeaseIso, 30_000, 'replay-b'),

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import {
+  __getCompiledSchemaCacheSizeForTest,
   inferGoldenSchema,
   suggestSimpleRenameRule,
   validateAgainstGoldenSchema,
@@ -25,6 +26,28 @@ describe('schema drift & golden schema', () => {
     const suggestion = suggestSimpleRenameRule(schema, { id: '3', total_amount: 30 })
     assert.ok(suggestion)
     assert.ok(suggestion.expression.includes('total_amount'))
+  })
+
+  it('caches compiled schemas by content hash without $id collisions or unbounded growth', () => {
+    const makeSchema = (idx: number) => ({
+      $id: `https://example.com/schemas/order-${idx}.json`,
+      type: 'object',
+      additionalProperties: false,
+      required: ['id'],
+      properties: { id: { type: 'string' } },
+    })
+
+    // Fresh object instances with identical $id must validate without throwing duplicate-key errors.
+    const r1 = validateAgainstGoldenSchema(makeSchema(1), { id: 'a' })
+    const r2 = validateAgainstGoldenSchema(makeSchema(1), { id: 'b' })
+    assert.equal(r1.valid, true)
+    assert.equal(r2.valid, true)
+
+    // Cache must remain bounded even with many distinct schemas.
+    for (let i = 0; i < 230; i += 1) {
+      assert.equal(validateAgainstGoldenSchema(makeSchema(i), { id: 'x' }).valid, true)
+    }
+    assert.ok(__getCompiledSchemaCacheSizeForTest() <= 200)
   })
 })
 

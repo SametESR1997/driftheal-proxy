@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import {
   decryptSecret,
+  decryptSecretWithKeyRing,
   encryptSecret,
   generateMasterKey,
   hashPassword,
@@ -18,6 +19,17 @@ describe('secrets crypto', () => {
 
     const tampered = `${encrypted.slice(0, -1)}${encrypted.endsWith('A') ? 'B' : 'A'}`
     assert.throws(() => decryptSecret(tampered, key))
+  })
+
+  it('decrypts endpoint secrets with previous master keys during rotation', () => {
+    const oldKey = generateMasterKey()
+    const newKey = generateMasterKey()
+    const wrongKey = generateMasterKey()
+    const encryptedWithOld = encryptSecret('shpss_rotated', oldKey)
+
+    assert.throws(() => decryptSecret(encryptedWithOld, newKey))
+    assert.equal(decryptSecretWithKeyRing(encryptedWithOld, newKey, [oldKey]), 'shpss_rotated')
+    assert.throws(() => decryptSecretWithKeyRing(encryptedWithOld, wrongKey, [newKey]))
   })
 
   it('parses hex and base64 32-byte master keys', () => {

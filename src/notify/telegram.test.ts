@@ -135,4 +135,78 @@ describe('Telegram alerts & secure callback authorization', () => {
     assert.equal((await store.findHealingRuleById(rule.id))?.status, 'approved')
     assert.ok(answered.length >= 2)
   })
+
+  it('scopes Telegram alerts and callbacks strictly to ownerId to prevent cross-tenant leaks', async () => {
+    const store = new MemoryStore()
+    const masterKey = generateMasterKey()
+    const ownerA = await store.createUser({ email: 'a@tg.com', name: 'A', passwordHash: 'a:b' })
+    const ownerB = await store.createUser({ email: 'b@tg.com', name: 'B', passwordHash: 'a:b' })
+    const sent: string[] = []
+
+    const telegramConfig = {
+      botToken: '12345:test-token',
+      chatId: '987654321',
+      webhookSecret: 'tg-secret',
+      ownerId: ownerA.id,
+      fetchImpl: async (url: string | URL | Request) => {
+        if (String(url).includes('/sendMessage')) sent.push('sent')
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      },
+    }
+    const notify = createTelegramNotifier(telegramConfig)
+    const app = createApp({ store, masterKey, telegram: telegramConfig, notifyDrift: notify })
+
+    const epB = await store.createEndpoint({
+      ownerId: ownerB.id,
+      name: 'B EP',
+      provider: 'custom',
+      targetUrl: 'https://hooks.example.com/b',
+      authType: 'shared_secret',
+      authConfigEncrypted: encryptSecret(
+        JSON.stringify({ type: 'shared_secret', headerName: 'x-webhook-secret', secret: 's' }),
+        masterKey,
+      ),
+      targetSecretEncrypted: null,
+      mode: 'safe',
+      goldenSchema: null,
+      retentionDays: 30,
+      maxBodyBytes: 1024 * 1024,
+    })
+    const ruleB = await store.createHealingRule({
+      endpointId: epB.id,
+      ownerId: ownerB.id,
+      schemaFingerprint: 'fp_b',
+      jsonataExpression: '{}',
+      explanation: 'b',
+      sampleDiffMasked: [],
+      status: 'proposed',
+    })
+
+    await notify({
+      ownerId: ownerB.id,
+      endpointName: 'B EP',
+      provider: 'custom',
+      rule: ruleB,
+      driftErrors: [],
+    })
+    assert.equal(sent.length, 0)
+
+    const cbRes = await app.request('/webhooks/telegram', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-telegram-bot-api-secret-token': 'tg-secret',
+      },
+      body: JSON.stringify({
+        callback_query: {
+          id: 'cq_b',
+          data: `approve:${ruleB.id}`,
+          message: { chat: { id: 987654321 } },
+        },
+      }),
+    })
+    assert.equal(cbRes.status, 200)
+    assert.equal(((await cbRes.json()) as { status: string }).status, 'not_found')
+    assert.equal((await store.findHealingRuleById(ruleB.id))?.status, 'proposed')
+  })
 })

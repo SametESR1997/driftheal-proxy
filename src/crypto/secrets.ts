@@ -63,6 +63,23 @@ export function decryptSecret(encoded: string, masterKey: Buffer): string {
   return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8')
 }
 
+export function decryptSecretWithKeyRing(
+  encoded: string,
+  masterKey: Buffer,
+  previousKeys: Buffer[] = [],
+): string {
+  const keys = [masterKey, ...previousKeys]
+  let lastError: unknown
+  for (const key of keys) {
+    try {
+      return decryptSecret(encoded, key)
+    } catch (err) {
+      lastError = err
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error('Secret decryption failed')
+}
+
 export function sha256Hex(value: string | Uint8Array): string {
   return createHash('sha256').update(value).digest('hex')
 }
