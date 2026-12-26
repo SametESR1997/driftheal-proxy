@@ -6,9 +6,11 @@ import { encryptSecret, generateMasterKey, sha256Hex } from '../crypto/secrets.t
 import { PostgresStore } from './postgres.ts'
 
 const databaseUrl = process.env.DATABASE_URL
+const requireLivePg = process.env.REQUIRE_LIVE_PG === '1'
 
-describe('PostgresStore live integration', { skip: !databaseUrl }, () => {
+describe('PostgresStore live integration', { skip: !databaseUrl && !requireLivePg }, () => {
   it('supports encrypted payloads, atomic replay/lease concurrency, idempotency, rule versioning, tenant isolation, retention purge, and GDPR erasure', async () => {
+    assert.ok(databaseUrl, 'DATABASE_URL must be set when REQUIRE_LIVE_PG=1')
     const pool = new pg.Pool({ connectionString: databaseUrl })
     const masterKey = generateMasterKey()
     const keyRing = createPayloadKeyRing(masterKey)
