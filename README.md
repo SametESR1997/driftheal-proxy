@@ -52,14 +52,14 @@ Destination Service
 - **Optional Turnstile & Brevo password reset**: Confirm-password validation on Sign Up and Reset Password, optional Cloudflare Turnstile bot protection on authentication endpoints, and optional Brevo 6-digit email password reset codes (hashed at rest, 10 min TTL, single-use, anti-enumeration).
 - **SSRF & privacy controls**: HTTPS-only destination policy by default, private/loopback/link-local/metadata IP blocking (IPv4 & IPv6), DNS pinning against rebinding, blocked `3xx` redirects, AES-256-GCM secret encryption, `scrypt` password hashing, opaque `HttpOnly` session cookies, PII masking, retention purging, and account erasure (`NULL`-based erasure + pseudonymized `audit_logs`).
 - **Endpoint-level privacy controls**: Configure custom JSON Pointer `maskPaths` when creating or editing an endpoint, including wildcard segments such as `/users/*/nationalId`.
-- **Responsive React 19 PWA dashboard**: Mobile bottom navigation and desktop sidebar layout with endpoint drift controls, searchable cursor-paged Events, batch replay preview, Rules, and Privacy controls.
+- **Responsive React 19 PWA dashboard**: Mobile bottom navigation and desktop sidebar layout with endpoint drift controls, searchable cursor-paged Events, batch replay preview, Rules, Privacy controls, and appearance settings. Optional Liquid Glass UI effects are enabled by default and can be switched off for solid, lower-cost rendering.
 
 ## Tech Stack
 
 - **API**: TypeScript, Hono v5, `@hono/node-server`
 - **Database**: PostgreSQL (tested with PostgreSQL 18 and Neon serverless Postgres with pooled/direct URLs)
 - **Schema & Transforms**: Ajv 2020-12, JSONata inside a bounded pool of isolated Node `worker_threads`
-- **Frontend**: React 19, Vite, Progressive Web App (`manifest.webmanifest` + shell-only service worker)
+- **Frontend**: React 19, Vite, Tailwind CSS v4, Liquid Glass UI, Progressive Web App (`manifest.webmanifest` + shell-only service worker)
 - **Package Manager**: `pnpm`
 
 ## Quick Start
