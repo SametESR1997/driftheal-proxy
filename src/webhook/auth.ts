@@ -1,6 +1,8 @@
-import { createHash, createHmac, timingSafeEqual } from 'node:crypto'
+import { createHash, createHmac, createPublicKey, timingSafeEqual, verify } from 'node:crypto'
 
-export type Provider = 'custom' | 'n8n' | 'make' | 'zapier' | 'shopify' | 'stripe'
+export type Provider = 'custom' | 'n8n' | 'make' | 'zapier' | 'shopify' | 'stripe' | 'standard_webhooks'
+
+export type StandardWebhookAlgorithm = 'v1' | 'v2a'
 
 export type EndpointAuthConfig =
   | { type: 'shared_secret'; headerName: string; secret: string }
@@ -8,6 +10,14 @@ export type EndpointAuthConfig =
   | { type: 'basic'; username: string; password: string }
   | { type: 'shopify_hmac'; secret: string }
   | { type: 'stripe_signature'; secret: string; toleranceSec?: number }
+  | {
+      type: 'standard_webhooks'
+      algorithm: StandardWebhookAlgorithm
+      currentKey: string
+      previousKeys?: string[]
+      endpointId?: string
+      toleranceSec?: number
+    }
 
 export type AuthResult =
   | { ok: true; method: EndpointAuthConfig['type'] }
@@ -16,6 +26,123 @@ export type AuthResult =
 const DEFAULT_STRIPE_TOLERANCE_SEC = 300
 const STRICT_BASE64_RE = /^[A-Za-z0-9+/]*={0,2}$/
 const DIGITS_RE = /^\d+$/
+const STANDARD_WEBHOOK_DEFAULT_TOLERANCE_SEC = 300
+const STANDARD_WEBHOOK_MAX_HEADER_BYTES = 8192
+const STANDARD_WEBHOOK_MAX_SIGNATURES = 16
+const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex')
+
+function decodeCanonicalBase64(value: string): Buffer | null {
+  if (!value || value.length > 1024 || !STRICT_BASE64_RE.test(value) || value.length % 4 !== 0) {
+    return null
+  }
+  const decoded = Buffer.from(value, 'base64')
+  return decoded.toString('base64') === value ? decoded : null
+}
+
+function standardSecretBytes(value: string): Buffer | null {
+  if (!value.startsWith('whsec_')) return null
+  const decoded = decodeCanonicalBase64(value.slice(6))
+  return decoded && decoded.byteLength >= 24 && decoded.byteLength <= 64 ? decoded : null
+}
+
+function standardPublicKey(value: string): ReturnType<typeof createPublicKey> | null {
+  if (!value.startsWith('whpk_')) return null
+  const raw = decodeCanonicalBase64(value.slice(5))
+  if (!raw || (raw.byteLength !== 32 && raw.byteLength !== ED25519_SPKI_PREFIX.byteLength + 32)) return null
+  try {
+    return createPublicKey({
+      key: raw.byteLength === 32 ? Buffer.concat([ED25519_SPKI_PREFIX, raw]) : raw,
+      format: 'der',
+      type: 'spki',
+    })
+  } catch {
+    return null
+  }
+}
+
+export function isValidStandardWebhooksConfig(
+  config: Extract<EndpointAuthConfig, { type: 'standard_webhooks' }>,
+): boolean {
+  const keys = [config.currentKey, ...(config.previousKeys ?? [])]
+  if (keys.length < 1 || keys.length > 3 || keys.some((key) => typeof key !== 'string')) return false
+  if (config.toleranceSec !== undefined &&
+      (!Number.isSafeInteger(config.toleranceSec) || config.toleranceSec < 1 || config.toleranceSec > 3600)) {
+    return false
+  }
+  if (config.algorithm === 'v1') {
+    return !config.endpointId && keys.every((key) => standardSecretBytes(key) !== null)
+  }
+  if (config.algorithm !== 'v2a' || typeof config.endpointId !== 'string' ||
+      config.endpointId.length < 1 || config.endpointId.length > 255 || config.endpointId.includes('.')) {
+    return false
+  }
+  return keys.every((key) => standardPublicKey(key) !== null)
+}
+
+function verifyStandardWebhooks(
+  rawBody: Uint8Array,
+  headers: Headers,
+  config: Extract<EndpointAuthConfig, { type: 'standard_webhooks' }>,
+  nowSec: number,
+): AuthResult {
+  const messageId = headers.get('webhook-id')
+  const timestampRaw = headers.get('webhook-timestamp')
+  const signatureHeader = headers.get('webhook-signature')
+  if (!messageId || messageId.length > 255 || messageId.includes('.') || !timestampRaw || !signatureHeader ||
+      Buffer.byteLength(signatureHeader, 'utf8') > STANDARD_WEBHOOK_MAX_HEADER_BYTES ||
+      !/^\d{1,16}$/.test(timestampRaw)) {
+    return { ok: false, reason: 'invalid_credentials' }
+  }
+  const timestamp = Number(timestampRaw)
+  const toleranceSec = config.toleranceSec ?? STANDARD_WEBHOOK_DEFAULT_TOLERANCE_SEC
+  if (!Number.isSafeInteger(timestamp) || Math.abs(nowSec - timestamp) > toleranceSec) {
+    return { ok: false, reason: 'invalid_credentials' }
+  }
+
+  const signedPrefix = config.algorithm === 'v2a'
+    ? `${config.endpointId}.${messageId}.${timestampRaw}.`
+    : `${messageId}.${timestampRaw}.`
+  const signedContent = Buffer.concat([Buffer.from(signedPrefix, 'utf8'), Buffer.from(rawBody)])
+  const signatures = signatureHeader.trim().split(/\s+/).slice(0, STANDARD_WEBHOOK_MAX_SIGNATURES)
+  let matched = false
+
+  if (config.algorithm === 'v1') {
+    const expectedKeys = [config.currentKey, ...(config.previousKeys ?? [])]
+      .map(standardSecretBytes)
+      .filter((key): key is Buffer => key !== null)
+    for (const entry of signatures) {
+      const comma = entry.indexOf(',')
+      if (comma <= 0 || entry.slice(0, comma) !== 'v1') continue
+      const candidate = decodeCanonicalBase64(entry.slice(comma + 1))
+      if (!candidate || candidate.byteLength !== 32) continue
+      for (const key of expectedKeys) {
+        const expected = createHmac('sha256', key).update(signedContent).digest()
+        if (safeEqual(candidate, expected)) matched = true
+      }
+    }
+  } else {
+    const publicKeys = [config.currentKey, ...(config.previousKeys ?? [])]
+      .map(standardPublicKey)
+      .filter((key): key is NonNullable<typeof key> => key !== null)
+    const digest = createHash('sha256').update(signedContent).digest()
+    for (const entry of signatures) {
+      const comma = entry.indexOf(',')
+      if (comma <= 0 || entry.slice(0, comma) !== 'v2a') continue
+      const candidate = decodeCanonicalBase64(entry.slice(comma + 1))
+      if (!candidate || candidate.byteLength !== 64) continue
+      for (const key of publicKeys) {
+        try {
+          if (verify(null, digest, key, candidate)) matched = true
+        } catch {
+          // Invalid signatures are ignored; the request is rejected if none match.
+        }
+      }
+    }
+  }
+  return matched
+    ? { ok: true, method: 'standard_webhooks' }
+    : { ok: false, reason: 'invalid_credentials' }
+}
 
 export function safeEqual(a: string | Uint8Array, b: string | Uint8Array): boolean {
   // Hash both sides to fixed 32-byte digests so timingSafeEqual never throws or leaks length.
@@ -171,5 +298,8 @@ export function verifyEndpointRequest(
       return verifyShopifyHmac(rawBody, headers, auth.secret)
     case 'stripe_signature':
       return verifyStripeSignature(rawBody, headers, auth.secret, nowSec, auth.toleranceSec)
+    case 'standard_webhooks':
+      if (!isValidStandardWebhooksConfig(auth)) return { ok: false, reason: 'not_configured' }
+      return verifyStandardWebhooks(rawBody, headers, auth, nowSec)
   }
 }

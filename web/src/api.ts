@@ -2,20 +2,24 @@ export interface User {
   id: string
   name: string
   email: string
+  failOpenEnabled: boolean
 }
 
 export interface Endpoint {
   id: string
   name: string
-  provider: 'custom' | 'n8n' | 'make' | 'zapier' | 'shopify' | 'stripe'
+  provider: 'custom' | 'n8n' | 'make' | 'zapier' | 'shopify' | 'stripe' | 'standard_webhooks'
   proxyPath: string
   targetUrl: string
   authType: string
+  authAlgorithm?: 'v1' | 'v2a'
+  authEndpointId?: string
   authConfigured: boolean
   targetSecretConfigured: boolean
   mode: 'safe' | 'auto_heal'
   goldenSchema: Record<string, unknown> | null
   maskPaths: string[]
+  driftPolicy: 'hold' | 'deliver_original'
   active: boolean
   retentionDays: number
 }
@@ -87,6 +91,7 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 }
 
 export interface AppPublicConfig {
+  appVersion: string
   turnstileSiteKey: string | null
   passwordResetEnabled: boolean
 }
@@ -129,6 +134,7 @@ export const api = {
     mode: Endpoint['mode']
     auth: Record<string, unknown>
     maskPaths: string[]
+    driftPolicy?: Endpoint['driftPolicy']
   }) => request<{ endpoint: Endpoint }>('/api/endpoints', { method: 'POST', body: JSON.stringify(payload) }),
   inferSchema: (endpointId: string, samples: unknown[]) =>
     request<{ suggestedSchema: Record<string, unknown> }>(`/api/endpoints/${endpointId}/schema/infer`, {
@@ -150,18 +156,35 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify({ mode }),
     }),
-  updateEndpointSettings: (endpointId: string, targetUrl: string, maskPaths: string[]) =>
+  updateEndpointSettings: (endpointId: string, targetUrl: string, maskPaths: string[], driftPolicy?: Endpoint['driftPolicy']) =>
     request<{ endpoint: Endpoint }>(`/api/endpoints/${endpointId}`, {
       method: 'PATCH',
-      body: JSON.stringify({ targetUrl, maskPaths }),
+      body: JSON.stringify({ targetUrl, maskPaths, ...(driftPolicy ? { driftPolicy } : {}) }),
+    }),
+  updateEndpointAuth: (endpointId: string, auth: Record<string, unknown>) =>
+    request<{ endpoint: Endpoint }>(`/api/endpoints/${endpointId}`, {
+      method: 'PATCH', body: JSON.stringify({ auth }),
+    }),
+  setFailOpenEnabled: (enabled: boolean) =>
+    request<{ failOpenEnabled: boolean }>('/api/settings/fail-open', {
+      method: 'PATCH', body: JSON.stringify({ enabled }),
     }),
   deleteEndpoint: (endpointId: string) =>
     request<{ status: string }>(`/api/endpoints/${endpointId}`, { method: 'DELETE' }),
 
-  listEvents: (status?: string) => {
-    const query = status ? `?status=${encodeURIComponent(status)}` : ''
-    return request<{ events: WebhookEvent[] }>(`/api/events${query}`)
+  listEvents: (options: { status?: string; query?: string; cursor?: string | null; limit?: number } = {}) => {
+    const params = new URLSearchParams()
+    if (options.status) params.set('status', options.status)
+    if (options.query) params.set('q', options.query)
+    if (options.cursor) params.set('cursor', options.cursor)
+    if (options.limit) params.set('limit', String(options.limit))
+    const suffix = params.size ? `?${params.toString()}` : ''
+    return request<{ events: WebhookEvent[]; nextCursor: string | null }>(`/api/events${suffix}`)
   },
+  replayBatch: (eventIds: string[], dryRun = false) =>
+    request<{ dryRun: boolean; acceptedCount?: number; eligibleCount?: number; skippedCount: number; events: Array<Record<string, unknown>> }>(
+      '/api/events/replay-batch', { method: 'POST', body: JSON.stringify({ eventIds, dryRun }) },
+    ),
   listEventAttempts: (eventId: string) =>
     request<{ attempts: DeliveryAttempt[] }>(`/api/events/${eventId}/attempts`),
   replayEvent: (eventId: string) =>

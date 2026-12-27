@@ -4,6 +4,7 @@ const ALLOWED_METADATA_HEADERS = new Set([
   'user-agent',
   'x-request-id',
   'x-idempotency-key',
+  'webhook-id',
   'x-shopify-topic',
   'x-shopify-shop-domain',
   'x-shopify-webhook-id',

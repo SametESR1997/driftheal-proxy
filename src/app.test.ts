@@ -89,6 +89,40 @@ describe('Hono app integration', () => {
     assert.ok(!JSON.stringify(createdJson).includes('source-secret'))
     assert.ok(!JSON.stringify(createdJson).includes('downstream-secret'))
     const endpointId = String(createdJson.endpoint.id)
+    const mismatchedStandardAuth = await app.request(`/api/endpoints/${endpointId}`, {
+      method: 'PATCH',
+      headers: { cookie: cookieA, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        auth: {
+          type: 'standard_webhooks',
+          algorithm: 'v1',
+          currentKey: `whsec_${Buffer.alloc(32, 1).toString('base64')}`,
+        },
+      }),
+    })
+    assert.equal(mismatchedStandardAuth.status, 400)
+    const standardEndpointResponse = await app.request('/api/endpoints', {
+      method: 'POST',
+      headers: { cookie: cookieA, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Standard receiver',
+        provider: 'standard_webhooks',
+        targetUrl: 'https://hooks.example.com/standard',
+        auth: {
+          type: 'standard_webhooks',
+          algorithm: 'v1',
+          currentKey: `whsec_${Buffer.alloc(32, 2).toString('base64')}`,
+        },
+      }),
+    })
+    assert.equal(standardEndpointResponse.status, 201, await standardEndpointResponse.clone().text())
+    const standardEndpoint = (await standardEndpointResponse.json() as { endpoint: { id: string } }).endpoint
+    const mismatchedLegacyAuth = await app.request(`/api/endpoints/${standardEndpoint.id}`, {
+      method: 'PATCH',
+      headers: { cookie: cookieA, 'content-type': 'application/json' },
+      body: JSON.stringify({ auth: { type: 'shared_secret', secret: 'new-secret' } }),
+    })
+    assert.equal(mismatchedLegacyAuth.status, 400)
 
     // Tenant isolation: User B cannot read User A's endpoints or events.
     const regB = await app.request('/api/auth/register', {
@@ -182,6 +216,135 @@ describe('Hono app integration', () => {
 
     const audits = await store.listAuditLogs()
     assert.ok(audits.some((a) => a.action === 'account.erased' && a.userRef === sha256Hex(userA.id)))
+  })
+
+  it('limits fail-open to Golden Schema drift and supports signed cursor plus race-safe batch replay', async () => {
+    const store = new MemoryStore()
+    const masterKey = generateMasterKey()
+    const deliveries: Array<{ body: string; driftContext?: { severity: string; driftId: string } }> = []
+    const app = createApp({
+      store,
+      masterKey,
+      nowMs: () => 1_700_000_000_000,
+      processImmediately: true,
+      deliver: async (input) => {
+        deliveries.push({ body: new TextDecoder().decode(input.body), driftContext: input.driftContext })
+        return { ok: true, statusCode: 200, errorCode: null, durationMs: 1 }
+      },
+    })
+    const publicConfig = await app.request('/api/config')
+    assert.equal((await publicConfig.json() as { appVersion: string }).appVersion, '0.4.0')
+    const unauthenticatedToggle = await app.request('/api/settings/fail-open', {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ enabled: false }),
+    })
+    assert.equal(unauthenticatedToggle.status, 401)
+    const registration = await app.request('/api/auth/register', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Policy User',
+        email: 'policy@example.com',
+        password: 'password123',
+        confirmPassword: 'password123',
+      }),
+    })
+    const cookie = extractSessionCookie(registration)
+    const registeredUser = await store.findUserByEmail('policy@example.com')
+    assert.ok(registeredUser)
+    const me = await app.request('/api/auth/me', { headers: { cookie } })
+    assert.equal(me.status, 200)
+    assert.equal(((await me.json()) as { user: { id: string } }).user.id, registeredUser.id)
+    const endpointResponse = await app.request('/api/endpoints', {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Policy endpoint',
+        provider: 'custom',
+        targetUrl: 'https://hooks.example.com/policy',
+        mode: 'safe',
+        driftPolicy: 'deliver_original',
+        auth: { type: 'shared_secret', headerName: 'x-webhook-secret', secret: 'source-secret' },
+        goldenSchema: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['id', 'amount'],
+          properties: { id: { type: 'string' }, amount: { type: 'number' } },
+        },
+      }),
+    })
+    assert.equal(endpointResponse.status, 201)
+    const endpointJson = await endpointResponse.json() as { endpoint: { id: string } }
+    const endpointId = endpointJson.endpoint.id
+    const send = (body: string) => app.request(`/w/${endpointId}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-webhook-secret': 'source-secret' },
+      body,
+    })
+
+    const first = await send('{"id":"evt_1","amount":"wrong"}')
+    assert.equal(first.status, 202)
+    assert.equal(deliveries.length, 1)
+    assert.equal(deliveries[0].body, '{"id":"evt_1","amount":"wrong"}')
+    assert.equal(deliveries[0].driftContext?.severity, 'high')
+
+    const toggleOff = await app.request('/api/settings/fail-open', {
+      method: 'PATCH',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ enabled: false }),
+    })
+    assert.equal(toggleOff.status, 200, await toggleOff.clone().text())
+    const second = await send('{"id":"evt_2","amount":"wrong"}')
+    assert.equal(second.status, 202)
+    assert.equal(deliveries.length, 1)
+    const secondJson = await second.json() as { eventId: string }
+
+    const firstPage = await app.request('/api/events?limit=1', { headers: { cookie } })
+    const firstPageJson = await firstPage.json() as { events: Array<{ id: string }>; nextCursor: string | null }
+    assert.equal(firstPageJson.events.length, 1)
+    assert.ok(firstPageJson.nextCursor)
+    const secondPage = await app.request(`/api/events?limit=1&cursor=${encodeURIComponent(firstPageJson.nextCursor!)}`, {
+      headers: { cookie },
+    })
+    const secondPageJson = await secondPage.json() as { events: Array<{ id: string }>; nextCursor: string | null }
+    assert.equal(secondPageJson.events.length, 1)
+    assert.notEqual(firstPageJson.events[0].id, secondPageJson.events[0].id)
+    const otherUser = await app.request('/api/auth/register', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Other User', email: 'other-policy@example.com',
+        password: 'password123', confirmPassword: 'password123',
+      }),
+    })
+    const otherCookie = extractSessionCookie(otherUser)
+    const crossTenantCursor = await app.request(
+      `/api/events?limit=1&cursor=${encodeURIComponent(firstPageJson.nextCursor!)}`,
+      { headers: { cookie: otherCookie } },
+    )
+    assert.equal(crossTenantCursor.status, 400)
+
+    const dryRun = await app.request('/api/events/replay-batch', {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ eventIds: [secondJson.eventId], dryRun: true }),
+    })
+    assert.equal(dryRun.status, 200)
+    assert.equal((await dryRun.json() as { eligibleCount: number }).eligibleCount, 1)
+    const batchRequest = () => app.request('/api/events/replay-batch', {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ eventIds: [secondJson.eventId] }),
+    })
+    const concurrent = await Promise.all([batchRequest(), batchRequest()])
+    const replayCounts = await Promise.all(concurrent.map(async (response) => {
+      assert.equal(response.status, 200)
+      return (await response.json() as { acceptedCount: number; skippedCount: number })
+    }))
+    assert.equal(replayCounts.reduce((sum, item) => sum + item.acceptedCount, 0), 1)
+    assert.equal(replayCounts.reduce((sum, item) => sum + item.skippedCount, 0), 1)
+    assert.ok((await store.listAuditLogs()).some((entry) => entry.action === 'event.replay_batch_queued'))
   })
 
   it('matches official Stripe SDK constructEvent and Shopify HMAC-SHA256 base64 vectors', () => {

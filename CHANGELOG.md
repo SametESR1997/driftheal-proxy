@@ -4,6 +4,28 @@ All notable changes to DriftHeal Proxy are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-27
+
+### Added
+
+- Standard Webhooks receiver support for per-endpoint HMAC-SHA256 `v1` or Ed25519 `v2a`, exact raw-byte signing, timestamp replay protection, and same-algorithm current/previous-key rotation. A configured endpoint accepts only its selected signature algorithm.
+- Golden Schema drift policies (`hold` or `deliver_original`) with an owner-level emergency switch. Original delivery is limited to schema drift, carries severity and drift ID headers, and is audited and counted.
+- Tenant-bound signed event cursors, status/provider/date/ID searches, event detail, and race-safe batch replay with dry-run previews and owner rate limits.
+- Lease fencing generations and expiry checks, bounded jittered retries with both Retry-After formats, and queue/DLQ depth plus lease/fence metrics.
+- PostgreSQL migrations `007` and `008` (including separately validated provider and auth-type constraints), idempotency conflict detection, and migration-on-start for Docker deployments. `/health` and `/api/config` expose the application version.
+- Separate local load-test scenarios for Standard Webhooks `v1` and `v2a`.
+
+### Changed
+
+- Standard Webhooks `webhook-id` is used as the idempotency key, scoped by endpoint. Reusing an ID with a different raw body returns `409 idempotency_conflict`.
+- Docker startup applies idempotent SQL migrations before starting the API. CI runs migrations twice against PostgreSQL 18.
+- Delivery requests identify themselves as `DriftHeal-Proxy/0.4.0`.
+
+### Security
+
+- Old workers cannot update events or record delivery attempts after their lease expires or a newer generation has claimed the event. The worker checks lease ownership immediately before starting outbound HTTP.
+- SSRF checks continue to pin the validated destination IP through connection establishment; redirect following remains disabled.
+
 ## [0.3.0] - 2026-12-27
 
 ### Added

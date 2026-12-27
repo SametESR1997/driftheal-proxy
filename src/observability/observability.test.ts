@@ -49,9 +49,11 @@ describe('structured logging and metrics', () => {
     })
     registry.observeDuration('driftheal_delivery_duration_ms', 42)
     registry.setQueueDepth(3)
+    registry.setDeadLetterDepth(2)
 
     const output = registry.formatPrometheus()
     assert.ok(output.includes('driftheal_queue_depth 3'))
+    assert.ok(output.includes('driftheal_dlq_depth 2'))
     assert.ok(output.includes('driftheal_webhooks_received_total{outcome="accepted",provider="stripe"} 1'))
     assert.ok(!output.includes('must-be-dropped'))
     assert.ok(!output.includes('alice@example.com'))
@@ -70,6 +72,7 @@ describe('structured logging and metrics', () => {
 
     const health = await appNoToken.request('/health')
     assert.equal(health.status, 200)
+    assert.deepEqual(await health.json(), { status: 'ok', version: '0.4.0' })
 
     const notReady = await appNoToken.request('/ready')
     assert.equal(notReady.status, 503)

@@ -115,10 +115,12 @@ describe('Confirm password, Turnstile, and password reset flow', () => {
     })
 
     const cfg = (await (await app.request('/api/config')).json()) as {
+      appVersion: string
       turnstileSiteKey: string | null
       passwordResetEnabled: boolean
     }
     assert.deepEqual(cfg, {
+      appVersion: '0.4.0',
       turnstileSiteKey: 'public-site-key',
       passwordResetEnabled: true,
     })

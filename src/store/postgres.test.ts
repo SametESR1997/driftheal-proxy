@@ -80,4 +80,33 @@ describe('PostgresStore SQL contract', () => {
       /email_already_exists/,
     )
   })
+
+  it('builds tenant-scoped ID/idempotency search and adds lease generation, owner, and expiry fences', async () => {
+    const calls: Array<{ text: string; values: unknown[] }> = []
+    const fakePool: PgQueryable = {
+      async query(text, values = []) {
+        calls.push({ text, values })
+        return { rows: [], rowCount: 0 }
+      },
+    }
+    const store = new PostgresStore(fakePool, createPayloadKeyRing(generateMasterKey()))
+    const ownerId = '00000000-0000-4000-8000-000000000001'
+    const eventId = '00000000-0000-4000-8000-000000000002'
+    await store.listEventsForOwner(ownerId, { query: eventId, limit: 50 })
+    assert.ok(calls[0].text.includes('owner_id = $1'))
+    assert.ok(calls[0].text.includes('id = $2::uuid OR idempotency_key = $3::text'))
+
+    await store.listEventsForOwner(ownerId, { query: 'wh-123', limit: 50 })
+    assert.ok(calls[1].text.includes('idempotency_key = $2::text'))
+
+    await store.updateEvent(eventId, {
+      status: 'delivered',
+      expectedLeaseGeneration: 7,
+      expectedLeaseOwner: 'worker-a',
+      expectedLeaseAtIso: '2026-12-27T00:00:00.000Z',
+    })
+    assert.ok(calls[2].text.includes('lease_generation = $3'))
+    assert.ok(calls[2].text.includes('lease_owner = $4'))
+    assert.ok(calls[2].text.includes('lease_expires_at > $5::timestamptz'))
+  })
 })

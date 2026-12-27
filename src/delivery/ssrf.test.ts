@@ -213,6 +213,7 @@ describe('response stream handling', () => {
       contentType: 'application/json',
       bodyLength: 2,
       eventId: 'evt_hdr_1',
+      idempotencyKey: 'source-message-42',
       targetSecret: 'dst-secret',
       safeHeaders: {
         'x-shopify-topic': 'orders/paid\r\nX-Injected: bad',
@@ -228,11 +229,17 @@ describe('response stream handling', () => {
     assert.equal(built['x-shopify-shop-domain'], 'shop.myshopify.com')
     assert.equal(built['x-request-id'], 'req_42')
     assert.equal(built['x-driftheal-event-id'], 'evt_hdr_1')
+    assert.equal(built['x-idempotency-key'], 'source-message-42')
     assert.equal(built['x-driftheal-target-secret'], 'dst-secret')
     assert.equal('authorization' in built, false)
     assert.equal('cookie' in built, false)
     assert.equal('stripe-signature' in built, false)
     assert.equal('x-webhook-secret' in built, false)
+
+    const invalidIdempotencyKey = buildDeliveryHeaders({
+      contentType: 'application/json', bodyLength: 2, eventId: 'evt_hdr_2', idempotencyKey: 'bad\r\nkey',
+    })
+    assert.equal('x-idempotency-key' in invalidIdempotencyKey, false)
 
     const blocked = await deliverWebhookSafely({
       targetUrl: 'http://127.0.0.1:9999/hook',
