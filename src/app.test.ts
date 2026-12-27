@@ -20,7 +20,7 @@ describe('Hono app integration', () => {
     const app = createApp({
       store: new MemoryStore(),
       masterKey: generateMasterKey(),
-      sendPasswordResetEmail: async () => {},
+      sendPasswordResetEmail: async () => true,
       nowMs: () => 1_700_000_000_000,
     })
     const requestReset = () => app.request('/api/auth/forgot-password', {
