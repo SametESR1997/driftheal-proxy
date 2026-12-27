@@ -16,6 +16,28 @@ function extractSessionCookie(res: Response): string {
 }
 
 describe('Hono app integration', () => {
+  it('limits password reset code requests and returns a retry delay', async () => {
+    const app = createApp({
+      store: new MemoryStore(),
+      masterKey: generateMasterKey(),
+      sendPasswordResetEmail: async () => {},
+      nowMs: () => 1_700_000_000_000,
+    })
+    const requestReset = () => app.request('/api/auth/forgot-password', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'nobody@example.com' }),
+    })
+
+    assert.equal((await requestReset()).status, 200)
+    assert.equal((await requestReset()).status, 200)
+    assert.equal((await requestReset()).status, 200)
+    const limited = await requestReset()
+    assert.equal(limited.status, 429)
+    assert.equal((await limited.json() as { error: string }).error, 'rate_limited')
+    assert.equal(limited.headers.get('retry-after'), '900')
+  })
+
   it('supports auth, secret hiding, tenant isolation, drift healing, replay, and GDPR erasure', async () => {
     const store = new MemoryStore()
     const masterKey = generateMasterKey()
@@ -233,7 +255,7 @@ describe('Hono app integration', () => {
       },
     })
     const publicConfig = await app.request('/api/config')
-    assert.equal((await publicConfig.json() as { appVersion: string }).appVersion, '0.5.1')
+    assert.equal((await publicConfig.json() as { appVersion: string }).appVersion, '0.5.2')
     const unauthenticatedToggle = await app.request('/api/settings/fail-open', {
       method: 'PATCH',
       headers: { 'content-type': 'application/json' },

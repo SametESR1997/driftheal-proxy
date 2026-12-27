@@ -265,7 +265,7 @@ export function buildDeliveryHeaders(input: {
   }
   headers['content-type'] = input.contentType
   headers['content-length'] = input.bodyLength
-  headers['user-agent'] = 'DriftHeal-Proxy/0.5.1'
+  headers['user-agent'] = 'DriftHeal-Proxy/0.5.2'
   headers['x-driftheal-event-id'] = input.eventId
   if (input.idempotencyKey && /^[\x20-\x7e]{1,255}$/.test(input.idempotencyKey)) {
     headers['x-idempotency-key'] = input.idempotencyKey

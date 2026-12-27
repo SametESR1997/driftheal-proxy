@@ -1,6 +1,5 @@
 import { useActionState, useEffect, useId, useState, type ReactNode } from 'react'
 import { GlassButton } from '@/components/liquid-glass/glass-button'
-import { GlassCard } from '@/components/liquid-glass/glass-card'
 import { Switch as LiquidGlassSwitch } from '@/components/liquid-glass/controls/Switch'
 import {
   api,
@@ -15,6 +14,7 @@ import { TurnstileWidget } from './components/TurnstileWidget.tsx'
 import { validateMaskPathsInput } from './maskPaths.ts'
 
 const GITHUB_REPO_URL = 'https://github.com/SametESR1997/driftheal-proxy'
+const SUPPORT_EMAIL = 'driftheal-help@outlook.com'
 const LIQUID_GLASS_STORAGE_KEY = 'driftheal-liquid-glass-effects'
 
 function readLiquidGlassPreference() {
@@ -30,6 +30,14 @@ function GitHubIcon() {
     <svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor" aria-hidden="true">
       <path d="M8 0C3.58 0 0 3.58 0 8a8 8 0 0 0 5.47 7.59c.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.5 7.5 0 0 1 4 0c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z" />
     </svg>
+  )
+}
+
+function SupportLink() {
+  return (
+    <a className="github-link support-link" href={`mailto:${SUPPORT_EMAIL}?subject=DriftHeal%20Proxy%20Support`}>
+      Email support
+    </a>
   )
 }
 
@@ -203,7 +211,7 @@ function AuthView({
 }) {
   const [mode, setMode] = useState<AuthMode>('login')
   const [publicConfig, setPublicConfig] = useState<AppPublicConfig>({
-    appVersion: '0.5.1',
+    appVersion: '0.5.2',
     turnstileSiteKey: null,
     passwordResetEnabled: false,
   })
@@ -211,6 +219,10 @@ function AuthView({
   const [turnstileResetKey, setTurnstileResetKey] = useState(0)
   const [resetEmail, setResetEmail] = useState('')
   const [info, setInfo] = useState<string | null>(null)
+  const [resendCount, setResendCount] = useState(0)
+  const [resendVerificationRequired, setResendVerificationRequired] = useState(false)
+  const [resendError, setResendError] = useState<string | null>(null)
+  const [resending, setResending] = useState(false)
 
   const nameId = useId()
   const emailId = useId()
@@ -228,10 +240,14 @@ function AuthView({
   const needsTurnstile =
     Boolean(publicConfig.turnstileSiteKey) &&
     (mode === 'login' || mode === 'register' || mode === 'forgot')
+  const showTurnstile = needsTurnstile ||
+    (mode === 'reset' && resendVerificationRequired && Boolean(publicConfig.turnstileSiteKey))
 
   const switchMode = (next: AuthMode, keepInfo = false) => {
     setMode(next)
     if (!keepInfo) setInfo(null)
+    setResendError(null)
+    setResendVerificationRequired(false)
     setTurnstileToken('')
     setTurnstileResetKey((k) => k + 1)
   }
@@ -277,6 +293,7 @@ function AuthView({
             turnstileToken: turnstileToken || undefined,
           })
           setResetEmail(email)
+          setResendCount(1)
           setInfo('If an account exists for that email, a 6-digit reset code has been sent.')
           switchMode('reset', true)
           return null
@@ -297,11 +314,54 @@ function AuthView({
         if (msg === 'captcha_failed') return 'Verification check failed. Please try again.'
         if (msg === 'passwords_do_not_match') return 'Passwords do not match.'
         if (msg === 'invalid_or_expired_code') return 'Invalid or expired reset code.'
+        if (msg === 'invalid_credentials') return 'The email or password is incorrect. Check your details or reset your password.'
+        if (msg === 'email_in_use') return 'An account with this email address already exists. Try signing in or reset your password.'
+        if (msg === 'invalid_registration') return 'Please check your name, email, and password requirements.'
+        if (msg === 'email_not_configured') return 'Password reset is temporarily unavailable. Please contact support.'
+        if (msg === 'rate_limited') return 'Too many attempts. Please wait a moment and try again.'
         return msg
       }
     },
     null,
   )
+
+  const resendResetCode = async () => {
+    if (resendCount >= 3) return
+    if (publicConfig.turnstileSiteKey && !turnstileToken) {
+      setResendVerificationRequired(true)
+      setResendError('Complete the human verification check, then request another code.')
+      return
+    }
+    setResending(true)
+    setResendError(null)
+    try {
+      await api.forgotPassword({
+        email: resetEmail,
+        turnstileToken: turnstileToken || undefined,
+      })
+      const nextCount = resendCount + 1
+      setResendCount(nextCount)
+      setTurnstileToken('')
+      setTurnstileResetKey((key) => key + 1)
+      setResendVerificationRequired(false)
+      setInfo(nextCount >= 3
+        ? 'The maximum of 3 reset code requests has been reached. Please contact support if you still need help.'
+        : 'If an account exists for that email, a new 6-digit reset code has been sent.')
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Request failed'
+      setResendError(msg === 'captcha_failed'
+        ? 'Verification check failed. Please try again.'
+        : msg === 'rate_limited'
+          ? 'Too many attempts. Please wait a moment and try again.'
+          : 'The reset code could not be sent. Please try again or contact support.')
+      if (msg === 'captcha_failed') {
+        setTurnstileToken('')
+        setTurnstileResetKey((key) => key + 1)
+      }
+    } finally {
+      setResending(false)
+    }
+  }
 
   const authContent = (
     <>
@@ -389,7 +449,7 @@ function AuthView({
           </div>
         ) : null}
 
-        {needsTurnstile && publicConfig.turnstileSiteKey ? (
+        {showTurnstile && publicConfig.turnstileSiteKey ? (
           <TurnstileWidget
             siteKey={publicConfig.turnstileSiteKey}
             onToken={setTurnstileToken}
@@ -415,7 +475,7 @@ function AuthView({
           </PrimaryActionButton>
           <button
             type="button"
-            className="secondary"
+            className={mode === 'login' ? 'auth-mode-switch' : 'secondary'}
             onClick={() => switchMode(mode === 'register' ? 'login' : mode === 'login' ? 'register' : 'login')}
           >
             {mode === 'login' ? 'Sign up' : 'Back to sign in'}
@@ -427,32 +487,39 @@ function AuthView({
             <button
               type="button"
               className="link-button"
+              aria-label="Open password reset form"
               onClick={() => switchMode('forgot')}
             >
               Forgot password?
             </button>
           </div>
         ) : null}
+        {mode === 'reset' ? (
+          <div className="auth-link-row reset-resend-row">
+            {resendCount < 3 ? (
+              <button type="button" className="link-button" onClick={() => void resendResetCode()} disabled={resending}>
+                {resending ? 'Sending...' : 'Didn’t receive the email? Resend code'}
+              </button>
+            ) : null}
+            {resendError ? <p className="input-error" role="alert">{resendError}</p> : null}
+          </div>
+        ) : null}
       </form>
       <div className="auth-footer">
         <LiquidGlassPreference enabled={glassEnabled} onChange={onGlassEnabledChange} compact />
+        <SupportLink />
         <a className="github-link" href={GITHUB_REPO_URL} target="_blank" rel="noopener noreferrer">
           <GitHubIcon />
           View on GitHub
         </a>
+        <span className="auth-version">Version {publicConfig.appVersion}</span>
       </div>
     </>
   )
 
   return (
     <main className="auth-shell" data-glass-effects={glassEnabled ? 'on' : 'off'}>
-      {glassEnabled ? (
-        <GlassCard className="card auth-card" surface="hybrid" tintAmount={0.78} tintColor="#0b1828">
-          {authContent}
-        </GlassCard>
-      ) : (
-        <div className="card auth-card">{authContent}</div>
-      )}
+      <div className="card auth-card">{authContent}</div>
     </main>
   )
 }
@@ -1310,6 +1377,13 @@ function SettingsTab({
       <div className="settings-preference-row">
         <LiquidGlassPreference enabled={glassEnabled} onChange={onGlassEnabledChange} />
       </div>
+      <div className="settings-support-row">
+        <div>
+          <h3>Need help?</h3>
+          <p className="muted">Contact us about sign-in, password reset, or product feedback.</p>
+        </div>
+        <SupportLink />
+      </div>
     </section>
   )
 }
@@ -1385,7 +1459,15 @@ export function App() {
   if (loading) {
     return (
       <main className="app-shell" data-glass-effects={glassEnabled ? 'on' : 'off'}>
-        <p className="muted">Loading...</p>
+        <section className="loading-screen" role="status" aria-live="polite">
+          <div className="loading-mark">
+            <img src="/logo.png" alt="" width="38" height="38" />
+            <span className="loading-spinner" aria-hidden="true" />
+          </div>
+          <h1>DriftHeal Proxy</h1>
+          <p className="muted">Loading your workspace...</p>
+          <span className="loading-version">Version 0.5.2</span>
+        </section>
       </main>
     )
   }

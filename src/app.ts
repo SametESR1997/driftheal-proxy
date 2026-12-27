@@ -288,6 +288,11 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
     maxRequests: config.authRateLimitMax ?? 20,
     nowMs,
   })
+  const passwordResetRequestLimit = createRateLimiter({
+    windowMs: 15 * 60_000,
+    maxRequests: 3,
+    nowMs,
+  })
   const webhookRateLimit = createRateLimiter({
     windowMs: 60_000,
     maxRequests: config.webhookRateLimitMax ?? 120,
@@ -739,6 +744,11 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
     const email = typeof body?.email === 'string' ? body.email.trim().toLowerCase() : ''
     if (!email.includes('@')) {
       return c.json({ error: 'invalid_email' }, 400)
+    }
+    const limit = passwordResetRequestLimit('password_reset', clientKeyOf(c.req.raw.headers))
+    if (!limit.allowed) {
+      c.header('Retry-After', String(limit.retryAfterSec))
+      return c.json({ error: 'rate_limited' }, 429)
     }
 
     const user = await store.findUserByEmail(email)
