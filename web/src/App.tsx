@@ -1,4 +1,7 @@
-import { useActionState, useEffect, useId, useState } from 'react'
+import { useActionState, useEffect, useId, useState, type ReactNode } from 'react'
+import { GlassButton } from '@/components/liquid-glass/glass-button'
+import { GlassCard } from '@/components/liquid-glass/glass-card'
+import { Switch as LiquidGlassSwitch } from '@/components/liquid-glass/controls/Switch'
 import {
   api,
   type AppPublicConfig,
@@ -12,6 +15,15 @@ import { TurnstileWidget } from './components/TurnstileWidget.tsx'
 import { validateMaskPathsInput } from './maskPaths.ts'
 
 const GITHUB_REPO_URL = 'https://github.com/SametESR1997/driftheal-proxy'
+const LIQUID_GLASS_STORAGE_KEY = 'driftheal-liquid-glass-effects'
+
+function readLiquidGlassPreference() {
+  try {
+    return window.localStorage.getItem(LIQUID_GLASS_STORAGE_KEY) !== 'off'
+  } catch {
+    return true
+  }
+}
 
 function GitHubIcon() {
   return (
@@ -21,7 +33,83 @@ function GitHubIcon() {
   )
 }
 
-type Tab = 'endpoints' | 'events' | 'rules' | 'privacy'
+function LiquidGlassPreference({
+  enabled,
+  onChange,
+  compact = false,
+}: {
+  enabled: boolean
+  onChange: (enabled: boolean) => void
+  compact?: boolean
+}) {
+  if (enabled) {
+    return (
+      <div className={`liquid-glass-preference${compact ? ' compact' : ''}`}>
+        <LiquidGlassSwitch
+          label="Liquid Glass Effects"
+          description={compact ? undefined : 'Use animated glass refraction and frosted surfaces.'}
+          theme="dark"
+          checked
+          onChange={onChange}
+        />
+      </div>
+    )
+  }
+
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked="false"
+      className={`solid-glass-switch${compact ? ' compact' : ''}`}
+      onClick={() => onChange(true)}
+    >
+      <span className="solid-glass-switch-copy">
+        <strong>Liquid Glass Effects</strong>
+        {!compact ? <span>Use animated glass refraction and frosted surfaces.</span> : null}
+      </span>
+      <span aria-hidden="true" className="solid-glass-switch-track" />
+    </button>
+  )
+}
+
+function PrimaryActionButton({
+  glassEnabled,
+  children,
+  className = '',
+  type = 'button',
+  disabled = false,
+}: {
+  glassEnabled: boolean
+  children: ReactNode
+  className?: string
+  type?: 'button' | 'submit' | 'reset'
+  disabled?: boolean
+}) {
+  if (glassEnabled) {
+    return (
+      <GlassButton
+        material="tinted"
+        surface="hybrid"
+        size="md"
+        type={type}
+        disabled={disabled}
+        aria-label={typeof children === 'string' ? children : undefined}
+        className={`bg-cyan-300 text-slate-950 ${className}`}
+      >
+        {children}
+      </GlassButton>
+    )
+  }
+
+  return (
+    <button className={`primary-action ${className}`} type={type} disabled={disabled}>
+      {children}
+    </button>
+  )
+}
+
+type Tab = 'endpoints' | 'events' | 'rules' | 'privacy' | 'settings'
 
 type DriftItem = { path: string; kind: string; expected?: string; actual?: string }
 
@@ -104,10 +192,18 @@ function MaskPathsEditor({
   )
 }
 
-function AuthView({ onAuthenticated }: { onAuthenticated: (user: User) => void }) {
+function AuthView({
+  onAuthenticated,
+  glassEnabled,
+  onGlassEnabledChange,
+}: {
+  onAuthenticated: (user: User) => void
+  glassEnabled: boolean
+  onGlassEnabledChange: (enabled: boolean) => void
+}) {
   const [mode, setMode] = useState<AuthMode>('login')
   const [publicConfig, setPublicConfig] = useState<AppPublicConfig>({
-    appVersion: '0.4.0',
+    appVersion: '0.5.0',
     turnstileSiteKey: null,
     passwordResetEnabled: false,
   })
@@ -208,7 +304,7 @@ function AuthView({ onAuthenticated }: { onAuthenticated: (user: User) => void }
   )
 
   return (
-    <main className="auth-shell">
+    <main className="auth-shell" data-glass-effects={glassEnabled ? 'on' : 'off'}>
       <div className="card auth-card">
         <h1 className="auth-brand">
           <img className="brand-logo lg" src="/logo.png" alt="DriftHeal Proxy logo" width="36" height="36" />
@@ -303,7 +399,11 @@ function AuthView({ onAuthenticated }: { onAuthenticated: (user: User) => void }
           ) : null}
 
           <div className="row">
-            <button type="submit" disabled={isPending || (needsTurnstile && !turnstileToken)}>
+            <PrimaryActionButton
+              glassEnabled={glassEnabled}
+              type="submit"
+              disabled={isPending || (needsTurnstile && !turnstileToken)}
+            >
               {isPending
                 ? 'Please wait...'
                 : mode === 'register'
@@ -313,7 +413,7 @@ function AuthView({ onAuthenticated }: { onAuthenticated: (user: User) => void }
                     : mode === 'forgot'
                       ? 'Send reset code'
                       : 'Reset password'}
-            </button>
+            </PrimaryActionButton>
             <button
               type="button"
               className="secondary"
@@ -336,6 +436,7 @@ function AuthView({ onAuthenticated }: { onAuthenticated: (user: User) => void }
           ) : null}
         </form>
         <div className="auth-footer">
+          <LiquidGlassPreference enabled={glassEnabled} onChange={onGlassEnabledChange} compact />
           <a className="github-link" href={GITHUB_REPO_URL} target="_blank" rel="noopener noreferrer">
             <GitHubIcon />
             View on GitHub
@@ -575,12 +676,14 @@ function EndpointCard({
 function EndpointsTab({
   endpoints,
   user,
+  glassEnabled,
   onUserChanged,
   onChanged,
   onMessage,
 }: {
   endpoints: Endpoint[]
   user: User
+  glassEnabled: boolean
   onUserChanged: (user: User) => void
   onChanged: () => Promise<void>
   onMessage: (msg: string, isError?: boolean) => void
@@ -771,9 +874,9 @@ function EndpointsTab({
               </select>
             </div>
             <MaskPathsEditor value={newMaskPaths} onChange={setNewMaskPaths} />
-            <button type="submit" disabled={creating}>
+            <PrimaryActionButton glassEnabled={glassEnabled} type="submit" disabled={creating}>
               {creating ? 'Saving...' : 'Create endpoint'}
-            </button>
+            </PrimaryActionButton>
           </form>
         </section>
 
@@ -1180,10 +1283,32 @@ function PrivacyTab({
   )
 }
 
+function SettingsTab({
+  glassEnabled,
+  onGlassEnabledChange,
+}: {
+  glassEnabled: boolean
+  onGlassEnabledChange: (enabled: boolean) => void
+}) {
+  return (
+    <section className="card settings-card">
+      <div className="settings-heading">
+        <span className="eyebrow">Appearance</span>
+        <h2>Interface preferences</h2>
+        <p className="muted">Choose the visual effects that work best on this device.</p>
+      </div>
+      <div className="settings-preference-row">
+        <LiquidGlassPreference enabled={glassEnabled} onChange={onGlassEnabledChange} />
+      </div>
+    </section>
+  )
+}
+
 export function App() {
   const [user, setUser] = useState<User | null>(null)
   const [loading, setLoading] = useState(true)
   const [tab, setTab] = useState<Tab>('endpoints')
+  const [glassEnabled, setGlassEnabled] = useState(readLiquidGlassPreference)
   const [endpoints, setEndpoints] = useState<Endpoint[]>([])
   const [events, setEvents] = useState<WebhookEvent[]>([])
   const [eventsNextCursor, setEventsNextCursor] = useState<string | null>(null)
@@ -1191,6 +1316,15 @@ export function App() {
   const [statusFilter, setStatusFilter] = useState('')
   const [eventQuery, setEventQuery] = useState('')
   const [notice, setNotice] = useState<{ text: string; isError: boolean } | null>(null)
+
+  const updateGlassPreference = (enabled: boolean) => {
+    setGlassEnabled(enabled)
+    try {
+      window.localStorage.setItem(LIQUID_GLASS_STORAGE_KEY, enabled ? 'on' : 'off')
+    } catch {
+      // The in-memory preference still applies when browser storage is unavailable.
+    }
+  }
 
   const refreshData = async (filterStatus = statusFilter, query = eventQuery) => {
     const [epRes, evRes, ruleRes] = await Promise.all([
@@ -1240,7 +1374,7 @@ export function App() {
 
   if (loading) {
     return (
-      <main className="app-shell">
+      <main className="app-shell" data-glass-effects={glassEnabled ? 'on' : 'off'}>
         <p className="muted">Loading...</p>
       </main>
     )
@@ -1249,6 +1383,8 @@ export function App() {
   if (!user) {
     return (
       <AuthView
+        glassEnabled={glassEnabled}
+        onGlassEnabledChange={updateGlassPreference}
         onAuthenticated={(u) => {
           setUser(u)
           void refreshData()
@@ -1262,8 +1398,8 @@ export function App() {
   const pendingRulesCount = rules.filter((r) => r.status === 'proposed').length
 
   return (
-    <div className="app-layout">
-      <main className="app-shell">
+    <div className="app-layout" data-glass-effects={glassEnabled ? 'on' : 'off'}>
+      <main className="app-shell" data-glass-effects={glassEnabled ? 'on' : 'off'}>
         <header className="topbar">
           <h1 className="topbar-brand">
             <img className="brand-logo" src="/logo.png" alt="" width="28" height="28" />
@@ -1292,22 +1428,30 @@ export function App() {
           </div>
         </header>
 
-        <section className="stats-grid" aria-label="Overview metrics">
-          <div className="stat-card">
-            <div className="stat-value">{endpoints.length}</div>
-            <div className="stat-label">Endpoints</div>
-          </div>
-          <div className="stat-card">
-            <div className="stat-value ok">{deliveredCount}</div>
-            <div className="stat-label">Delivered</div>
-          </div>
-          <div className="stat-card">
-            <div className="stat-value warn">{driftCount}</div>
-            <div className="stat-label">Drift</div>
-          </div>
-          <div className="stat-card">
-            <div className="stat-value warn">{pendingRulesCount}</div>
-            <div className="stat-label">Pending</div>
+        <section className="stats-stage" aria-label="Overview metrics">
+          <div className="stats-grid">
+            {[
+              { label: 'Endpoints', value: endpoints.length, tone: '' },
+              { label: 'Delivered', value: deliveredCount, tone: 'ok' },
+              { label: 'Drift', value: driftCount, tone: 'warn' },
+              { label: 'Pending', value: pendingRulesCount, tone: 'warn' },
+            ].map(({ label, value, tone }) => {
+              const content = (
+                <>
+                  <div className={`stat-value ${tone}`}>{value}</div>
+                  <div className="stat-label">{label}</div>
+                </>
+              )
+              return glassEnabled ? (
+                <GlassCard key={label} role="group" aria-label={`${label}: ${value}`} className="stat-card rounded-2xl">
+                  {content}
+                </GlassCard>
+              ) : (
+                <div key={label} className="stat-card stat-card-solid">
+                  {content}
+                </div>
+              )
+            })}
           </div>
         </section>
 
@@ -1319,6 +1463,7 @@ export function App() {
           <EndpointsTab
             endpoints={endpoints}
             user={user}
+            glassEnabled={glassEnabled}
             onUserChanged={setUser}
             onChanged={refreshData}
             onMessage={showMessage}
@@ -1392,6 +1537,9 @@ export function App() {
             }}
           />
         ) : null}
+        {tab === 'settings' ? (
+          <SettingsTab glassEnabled={glassEnabled} onGlassEnabledChange={updateGlassPreference} />
+        ) : null}
 
         <footer className="app-footer">
           <span>DriftHeal Proxy · Safe Mode webhook recovery</span>
@@ -1407,17 +1555,20 @@ export function App() {
           <img className="brand-logo" src="/logo.png" alt="" width="28" height="28" />
           DriftHeal
         </div>
-        <button className={tab === 'endpoints' ? 'active' : ''} onClick={() => setTab('endpoints')}>
+        <button type="button" className={tab === 'endpoints' ? 'active' : ''} onClick={() => setTab('endpoints')}>
           Endpoints
         </button>
-        <button className={tab === 'events' ? 'active' : ''} onClick={() => setTab('events')}>
+        <button type="button" className={tab === 'events' ? 'active' : ''} onClick={() => setTab('events')}>
           Events
         </button>
-        <button className={tab === 'rules' ? 'active' : ''} onClick={() => setTab('rules')}>
+        <button type="button" className={tab === 'rules' ? 'active' : ''} onClick={() => setTab('rules')}>
           Rules
         </button>
-        <button className={tab === 'privacy' ? 'active' : ''} onClick={() => setTab('privacy')}>
+        <button type="button" className={tab === 'privacy' ? 'active' : ''} onClick={() => setTab('privacy')}>
           Privacy
+        </button>
+        <button type="button" className={tab === 'settings' ? 'active' : ''} onClick={() => setTab('settings')}>
+          Settings
         </button>
       </nav>
     </div>

@@ -4,6 +4,19 @@ All notable changes to DriftHeal Proxy are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-27
+
+### Added
+
+- A responsive Liquid Glass UI layer using the official Liquid Glass UI `GlassButton`, `GlassCard`, and `Switch` components, with a higher-contrast dark palette and refreshed dashboard surfaces.
+- A persistent **Liquid Glass Effects** preference on the sign-in/sign-up screen and in Settings. It defaults to on; switching it off replaces the glass components with solid controls and cards for lower-end devices.
+- Tailwind CSS v4 and the official Liquid Glass UI dependencies required by the installed components.
+
+### Changed
+
+- Bumped the app, API, and delivery user-agent version to `0.5.0`.
+- Incremented the PWA shell cache so the new interface is picked up after deployment.
+
 ## [0.4.0] - 2026-12-27
 
 ### Added
