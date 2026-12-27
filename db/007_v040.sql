@@ -38,6 +38,21 @@ BEGIN
   END IF;
 END $$;
 
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'endpoints'::regclass
+      AND conname = 'endpoints_auth_type_allowed_check'
+  ) THEN
+    ALTER TABLE endpoints DROP CONSTRAINT IF EXISTS endpoints_auth_type_check;
+    ALTER TABLE endpoints
+      ADD CONSTRAINT endpoints_auth_type_allowed_check
+      CHECK (auth_type IN ('shared_secret', 'bearer', 'basic', 'shopify_hmac', 'stripe_signature', 'standard_webhooks'))
+      NOT VALID;
+  END IF;
+END $$;
+
 ALTER TABLE webhook_events
   ADD COLUMN IF NOT EXISTS lease_generation bigint NOT NULL DEFAULT 0;
 

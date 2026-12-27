@@ -48,8 +48,8 @@ A global JSON parser middleware is **not** applied to webhook routes (`POST /w/:
 - `004_payload_encryption.sql`: `raw_body_encrypted` and `transformed_body_encrypted` columns while preserving legacy plaintext columns during phased migration.
 - `005_auto_heal.sql`: `healing_rules.source` (`manual` | `deterministic` | `ai`) and `webhook_events.heal_decision` (`jsonb`).
 - `006_mask_rules.sql`: `endpoints.mask_paths` (`jsonb`) for custom JSON Pointer masking rules (with `*` wildcard support).
-- `007_v040.sql`: owner fail-open setting, endpoint drift policy, Standard Webhooks provider constraint, per-event lease generation, audit metadata, and cursor/queue indexes.
-- `008_validate_v040_provider.sql`: validates the provider constraint in a separate migration transaction.
+- `007_v040.sql`: owner fail-open setting, endpoint drift policy, Standard Webhooks provider/auth-type constraints, per-event lease generation, audit metadata, and cursor/queue indexes. Provider and auth-type checks are added as `NOT VALID` so old rows are not scanned during the main migration.
+- `008_validate_v040_provider.sql`: validates both provider and auth-type constraints in a separate migration transaction.
 
 - `users`: `id`, `email` (`NULL` on erasure), `name` (`NULL` on erasure), `password_hash` (`NULL` on erasure), `fail_open_enabled`, `created_at`, `erased_at`.
 - `sessions`: `token_hash` (`sha256` of opaque cookie token), `user_id`, `created_at`, `expires_at`.

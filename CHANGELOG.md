@@ -12,7 +12,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Golden Schema drift policies (`hold` or `deliver_original`) with an owner-level emergency switch. Original delivery is limited to schema drift, carries severity and drift ID headers, and is audited and counted.
 - Tenant-bound signed event cursors, status/provider/date/ID searches, event detail, and race-safe batch replay with dry-run previews and owner rate limits.
 - Lease fencing generations and expiry checks, bounded jittered retries with both Retry-After formats, and queue/DLQ depth plus lease/fence metrics.
-- PostgreSQL migrations `007` and `008`, idempotency conflict detection, and migration-on-start for Docker deployments. `/health` and `/api/config` expose the application version.
+- PostgreSQL migrations `007` and `008` (including separately validated provider and auth-type constraints), idempotency conflict detection, and migration-on-start for Docker deployments. `/health` and `/api/config` expose the application version.
 - Separate local load-test scenarios for Standard Webhooks `v1` and `v2a`.
 
 ### Changed
