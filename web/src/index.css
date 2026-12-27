@@ -201,16 +201,13 @@ a {
   }
 }
 
-.stat-card {
+.stat-card-solid {
   min-height: 86px;
   border: 1px solid rgba(223, 239, 255, 0.24);
-  padding: 14px 10px;
-  text-align: center;
-}
-
-.stat-card-solid {
   border-radius: 16px;
   background: var(--surface);
+  padding: 14px 10px;
+  text-align: center;
 }
 
 .stat-value {
@@ -732,7 +729,7 @@ button.danger:not([data-glass-host]) {
     margin-bottom: 20px;
   }
 
-  .stat-card {
+  .stat-card-solid {
     padding: 18px 14px;
   }
 

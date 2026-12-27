@@ -1443,7 +1443,12 @@ export function App() {
                 </>
               )
               return glassEnabled ? (
-                <GlassCard key={label} role="group" aria-label={`${label}: ${value}`} className="stat-card rounded-2xl">
+                <GlassCard
+                  key={label}
+                  role="group"
+                  aria-label={`${label}: ${value}`}
+                  className="flex min-h-[86px] flex-col items-center justify-center rounded-2xl p-3 text-center sm:p-4"
+                >
                   {content}
                 </GlassCard>
               ) : (
