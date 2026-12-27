@@ -4,6 +4,22 @@ All notable changes to DriftHeal Proxy are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.2] - 2026-12-27
+
+### Added
+
+- A refreshed workspace loading screen and version display.
+- An email support link on authentication screens and in Settings.
+- A reset-code resend action, capped at three requests per reset flow, with a clear message when the cap is reached.
+
+### Changed
+
+- Kept the authentication form and Cloudflare Turnstile mounted when the Liquid Glass preference changes, preventing an unnecessary CAPTCHA restart.
+- Styled the Sign up action as a rounded blue button consistent with Sign in.
+- Replaced raw sign-in and registration error codes with clear guidance.
+- Added contained glass surfaces to reduce repaint work while keeping the current visual design.
+- Bumped the app, API, and delivery user-agent version to `0.5.2`; incremented the PWA shell cache to `v8`.
+
 ## [0.5.1] - 2026-12-27
 
 ### Changed
