@@ -4,6 +4,16 @@ All notable changes to DriftHeal Proxy are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.1] - 2026-12-27
+
+### Changed
+
+- Applied a shared Liquid Glass visual system across authentication screens, forms and controls, endpoint and event panels, alerts, settings, and responsive navigation.
+- Added consistent glass surfaces, rim highlights, layered shadows, and focused interaction states through centralized design tokens.
+- Kept the persisted effects preference on by default; turning it off removes blur and transparency from app surfaces and controls.
+- Improved compact mobile navigation sizing and safe-area spacing for Android Chrome.
+- Bumped the app, API, and delivery user-agent version to `0.5.1`; incremented the PWA shell cache to `v7`.
+
 ## [0.5.0] - 2026-12-27
 
 ### Added

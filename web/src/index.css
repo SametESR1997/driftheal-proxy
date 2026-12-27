@@ -12,6 +12,16 @@
   --ok: #34d399;
   --warn: #fbbf24;
   --danger: #f87171;
+  --glass-blur: 16px;
+  --glass-saturation: 150%;
+  --glass-panel: rgba(14, 30, 49, 0.68);
+  --glass-panel-strong: rgba(10, 23, 39, 0.84);
+  --glass-control: rgba(7, 18, 32, 0.62);
+  --glass-rim: rgba(190, 225, 255, 0.22);
+  --glass-rim-bright: rgba(222, 244, 255, 0.42);
+  --glass-highlight: rgba(255, 255, 255, 0.075);
+  --glass-shadow: 0 18px 44px rgba(0, 0, 0, 0.2), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  --glass-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
   font-family: system-ui, -apple-system, sans-serif;
 }
 
@@ -761,6 +771,435 @@ button.danger:not([data-glass-host]) {
 
 @media (prefers-reduced-motion: reduce) {
   .solid-glass-switch-track::after {
+    transition: none;
+  }
+}
+
+/* Shared interface tokens: one set drives every screen and every glass surface. */
+[data-glass-effects="on"] {
+  --surface: var(--glass-panel);
+  --surface-2: rgba(22, 45, 69, 0.7);
+  --border: var(--glass-rim);
+  --glass-panel: rgba(14, 30, 49, 0.68);
+  --glass-panel-strong: rgba(10, 23, 39, 0.84);
+  --glass-control: rgba(7, 18, 32, 0.62);
+  --glass-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+}
+
+[data-glass-effects="off"] {
+  --surface: #101d30;
+  --surface-2: #162841;
+  --border: #263d5a;
+  --glass-panel: #101d30;
+  --glass-panel-strong: #0d1a2b;
+  --glass-control: #07111f;
+  --glass-rim: #263d5a;
+  --glass-rim-bright: #38506b;
+  --glass-highlight: transparent;
+  --glass-shadow: 0 12px 28px rgba(0, 0, 0, 0.18);
+  --glass-filter: none;
+}
+
+[data-glass-effects="on"] .card {
+  @apply backdrop-blur-md backdrop-saturate-150;
+  --tw-backdrop-blur: blur(var(--glass-blur));
+  --tw-backdrop-saturate: saturate(var(--glass-saturation));
+  background:
+    linear-gradient(145deg, rgba(255, 255, 255, 0.075), transparent 36%),
+    linear-gradient(125deg, rgba(18, 42, 65, 0.84), rgba(12, 26, 44, 0.7));
+  border-color: var(--glass-rim);
+  box-shadow: var(--glass-shadow), 0 10px 32px rgba(0, 0, 0, 0.14);
+}
+
+[data-glass-effects="off"] .card {
+  @apply backdrop-blur-none backdrop-saturate-100;
+  background: var(--glass-panel);
+  border-color: var(--border);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.18);
+}
+
+[data-glass-effects="on"] .auth-card {
+  background:
+    linear-gradient(150deg, rgba(255, 255, 255, 0.1), transparent 44%),
+    rgba(10, 24, 41, 0.76);
+  border-color: var(--glass-rim-bright);
+}
+
+[data-glass-effects="on"] .stats-stage {
+  @apply backdrop-blur-md backdrop-saturate-150;
+  --tw-backdrop-blur: blur(var(--glass-blur));
+  --tw-backdrop-saturate: saturate(var(--glass-saturation));
+  border-color: rgba(160, 214, 255, 0.26);
+  background:
+    radial-gradient(ellipse at 12% 0%, rgba(43, 154, 224, 0.34), transparent 46%),
+    radial-gradient(ellipse at 92% 100%, rgba(106, 84, 212, 0.3), transparent 50%),
+    linear-gradient(125deg, rgba(16, 38, 58, 0.74), rgba(21, 29, 60, 0.72) 55%, rgba(24, 43, 64, 0.74));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), 0 18px 40px rgba(0, 0, 0, 0.16);
+}
+
+[data-glass-effects="off"] .stats-stage {
+  @apply backdrop-blur-none backdrop-saturate-100;
+  background: #101d30;
+  border-color: var(--border);
+  box-shadow: none;
+}
+
+[data-glass-effects="on"] .stat-card-solid {
+  @apply backdrop-blur-md backdrop-saturate-150;
+  --tw-backdrop-blur: blur(var(--glass-blur));
+  --tw-backdrop-saturate: saturate(var(--glass-saturation));
+  background: linear-gradient(145deg, rgba(255, 255, 255, 0.1), rgba(18, 39, 60, 0.68));
+  border-color: var(--glass-rim-bright);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.13), 0 10px 24px rgba(0, 0, 0, 0.12);
+}
+
+[data-glass-effects="on"] .endpoint-settings-editor,
+[data-glass-effects="on"] .diff-item,
+[data-glass-effects="on"] .code-block {
+  @apply backdrop-blur-md backdrop-saturate-150;
+  --tw-backdrop-blur: blur(10px);
+  --tw-backdrop-saturate: saturate(135%);
+  background:
+    linear-gradient(135deg, rgba(255, 255, 255, 0.045), transparent 56%),
+    rgba(5, 17, 31, 0.58);
+  border-color: rgba(164, 203, 238, 0.2);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.055);
+}
+
+[data-glass-effects="off"] .endpoint-settings-editor,
+[data-glass-effects="off"] .diff-item,
+[data-glass-effects="off"] .code-block {
+  @apply backdrop-blur-none backdrop-saturate-100;
+  background: var(--bg);
+  border-color: var(--border);
+  box-shadow: none;
+}
+
+[data-glass-effects="on"] input:not([type="checkbox"]),
+[data-glass-effects="on"] select,
+[data-glass-effects="on"] textarea {
+  @apply backdrop-blur-md backdrop-saturate-150;
+  --tw-backdrop-blur: blur(12px);
+  --tw-backdrop-saturate: saturate(140%);
+  border-color: rgba(169, 209, 245, 0.24);
+  background:
+    linear-gradient(145deg, rgba(255, 255, 255, 0.065), transparent 58%),
+    var(--glass-control);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 4px 12px rgba(0, 0, 0, 0.08);
+  transition: border-color 160ms ease, box-shadow 160ms ease, background-color 160ms ease;
+}
+
+[data-glass-effects="off"] input:not([type="checkbox"]),
+[data-glass-effects="off"] select,
+[data-glass-effects="off"] textarea {
+  @apply backdrop-blur-none backdrop-saturate-100;
+  background: var(--bg);
+  border-color: var(--border);
+  box-shadow: none;
+}
+
+[data-glass-effects="on"] input:not([type="checkbox"]):hover,
+[data-glass-effects="on"] select:hover,
+[data-glass-effects="on"] textarea:hover {
+  border-color: rgba(180, 224, 255, 0.4);
+}
+
+input:not([type="checkbox"]):focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+button:focus-visible,
+a:focus-visible {
+  outline: 2px solid rgba(114, 216, 255, 0.78);
+  outline-offset: 2px;
+}
+
+input[type="checkbox"] {
+  appearance: none;
+  width: 20px;
+  height: 20px;
+  min-height: 20px;
+  flex: 0 0 20px;
+  margin: 0 2px 0 0;
+  padding: 0;
+  border-radius: 6px;
+  border: 1px solid var(--glass-rim-bright);
+  background: var(--glass-control);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.22), 0 2px 6px rgba(0, 0, 0, 0.12);
+  cursor: pointer;
+}
+
+input[type="checkbox"]:checked {
+  border-color: rgba(149, 226, 255, 0.76);
+  background: linear-gradient(145deg, #9ae8ff, #52b9ed);
+}
+
+input[type="checkbox"]:checked::after {
+  content: "";
+  display: block;
+  width: 5px;
+  height: 9px;
+  margin: 2px 0 0 6px;
+  border: solid #092134;
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg);
+}
+
+[data-glass-effects="off"] input[type="checkbox"] {
+  background: #07111f;
+  border-color: #526a85;
+  box-shadow: none;
+}
+
+[data-glass-effects="off"] input[type="checkbox"]:checked {
+  background: #72d8ff;
+  border-color: #72d8ff;
+}
+
+button:not([data-glass-host]):not([role="switch"]):not(.link-button) {
+  @apply backdrop-blur-md backdrop-saturate-150;
+  --tw-backdrop-blur: blur(12px);
+  --tw-backdrop-saturate: saturate(145%);
+  min-height: 44px;
+  border-color: rgba(190, 225, 255, 0.26);
+  background:
+    linear-gradient(145deg, rgba(255, 255, 255, 0.16), rgba(255, 255, 255, 0.025) 44%),
+    linear-gradient(135deg, rgba(42, 112, 153, 0.72), rgba(24, 61, 91, 0.78));
+  color: #eaf7ff;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16), 0 8px 20px rgba(0, 0, 0, 0.16);
+  transition: transform 140ms ease, border-color 140ms ease, background 140ms ease, box-shadow 140ms ease;
+}
+
+[data-glass-effects="on"] button:not([data-glass-host]):not([role="switch"]):not(.link-button):hover:not(:disabled) {
+  border-color: rgba(199, 235, 255, 0.5);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.2), 0 10px 24px rgba(0, 0, 0, 0.2);
+  transform: translateY(-1px);
+}
+
+[data-glass-effects="on"] button.secondary:not([data-glass-host]) {
+  border-color: var(--glass-rim);
+  background:
+    linear-gradient(145deg, rgba(255, 255, 255, 0.09), transparent 48%),
+    rgba(29, 54, 79, 0.68);
+  color: var(--text);
+}
+
+[data-glass-effects="on"] button.danger:not([data-glass-host]) {
+  border-color: rgba(255, 155, 155, 0.36);
+  background:
+    linear-gradient(145deg, rgba(255, 255, 255, 0.1), transparent 48%),
+    rgba(126, 44, 56, 0.48);
+  color: #ffc1c1;
+}
+
+[data-glass-effects="off"] button:not([data-glass-host]):not([role="switch"]):not(.link-button) {
+  @apply backdrop-blur-none backdrop-saturate-100;
+  border-color: transparent;
+  background: var(--accent);
+  color: #062134;
+  box-shadow: none;
+  transform: none;
+}
+
+[data-glass-effects="off"] button.secondary:not([data-glass-host]) {
+  background: var(--surface-2);
+  color: var(--text);
+  border-color: var(--border);
+}
+
+[data-glass-effects="off"] button.danger:not([data-glass-host]) {
+  background: rgba(248, 113, 113, 0.16);
+  color: var(--danger);
+  border-color: rgba(248, 113, 113, 0.4);
+}
+
+button.link-button {
+  min-height: 36px;
+  padding: 4px 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--accent);
+  box-shadow: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+[data-glass-effects="on"] button.link-button:hover:not(:disabled) {
+  background: transparent;
+  box-shadow: none;
+  transform: none;
+}
+
+[data-glass-effects="on"] .notice {
+  @apply backdrop-blur-md backdrop-saturate-150;
+  --tw-backdrop-blur: blur(14px);
+  --tw-backdrop-saturate: saturate(145%);
+  border-color: var(--glass-rim);
+  background:
+    linear-gradient(135deg, rgba(255, 255, 255, 0.085), transparent 52%),
+    rgba(19, 43, 66, 0.72);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 8px 22px rgba(0, 0, 0, 0.12);
+}
+
+[data-glass-effects="on"] .notice.error {
+  border-color: rgba(255, 137, 147, 0.42);
+  background:
+    linear-gradient(135deg, rgba(255, 255, 255, 0.08), transparent 54%),
+    rgba(94, 33, 45, 0.72);
+  color: #ffc3c9;
+}
+
+[data-glass-effects="off"] .notice {
+  @apply backdrop-blur-none backdrop-saturate-100;
+  background: var(--surface-2);
+  border-color: var(--border);
+  box-shadow: none;
+}
+
+[data-glass-effects="on"] .github-link {
+  @apply backdrop-blur-md backdrop-saturate-150;
+  --tw-backdrop-blur: blur(14px);
+  --tw-backdrop-saturate: saturate(145%);
+  border-color: var(--glass-rim);
+  background:
+    linear-gradient(145deg, rgba(255, 255, 255, 0.1), transparent 48%),
+    rgba(20, 43, 65, 0.62);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.1);
+}
+
+[data-glass-effects="on"] .bottom-nav {
+  @apply backdrop-blur-md backdrop-saturate-150;
+  --tw-backdrop-blur: blur(22px);
+  --tw-backdrop-saturate: saturate(155%);
+  background:
+    linear-gradient(180deg, rgba(17, 40, 61, 0.88), rgba(7, 17, 30, 0.9)),
+    var(--bg);
+  border-color: rgba(181, 222, 255, 0.2);
+  box-shadow: 0 -12px 36px rgba(0, 0, 0, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.09);
+}
+
+[data-glass-effects="off"] .bottom-nav {
+  @apply backdrop-blur-none backdrop-saturate-100;
+  background: #091522;
+  border-color: var(--border);
+  box-shadow: none;
+}
+
+.bottom-nav button {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  touch-action: manipulation;
+}
+
+[data-glass-effects="on"] .bottom-nav button:not(.active) {
+  border-color: transparent;
+  background: transparent;
+  box-shadow: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  color: #aebfd2;
+}
+
+[data-glass-effects="on"] .bottom-nav button.active {
+  border-color: rgba(169, 226, 255, 0.34);
+  background:
+    linear-gradient(145deg, rgba(255, 255, 255, 0.16), rgba(255, 255, 255, 0.035)),
+    rgba(31, 88, 120, 0.72);
+  color: #b6edff;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 5px 14px rgba(0, 0, 0, 0.15);
+}
+
+.brand-logo {
+  background: linear-gradient(145deg, rgba(255, 255, 255, 0.16), rgba(255, 255, 255, 0.035));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.2), 0 4px 14px rgba(28, 166, 229, 0.18);
+}
+
+[data-glass-effects="off"] .brand-logo {
+  background: transparent;
+  box-shadow: none;
+}
+
+[data-glass-effects="on"] .solid-glass-switch {
+  @apply backdrop-blur-md backdrop-saturate-150;
+  --tw-backdrop-blur: blur(12px);
+  --tw-backdrop-saturate: saturate(145%);
+  border-radius: 12px !important;
+  border: 1px solid var(--glass-rim) !important;
+  background:
+    linear-gradient(145deg, rgba(255, 255, 255, 0.075), transparent 54%),
+    rgba(15, 33, 52, 0.56) !important;
+  padding: 8px 12px !important;
+}
+
+[data-glass-effects="on"] .liquid-glass-preference {
+  border-radius: 12px;
+}
+
+[data-glass-effects="on"] .primary-action {
+  border-color: rgba(183, 244, 255, 0.5) !important;
+  background: linear-gradient(135deg, #7ce3ff, #76baff) !important;
+  color: #071625 !important;
+  box-shadow: 0 8px 24px rgba(54, 170, 229, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.55);
+}
+
+[data-glass-effects="off"] .primary-action {
+  border-color: #5bbbe5 !important;
+  background: #72d8ff !important;
+  box-shadow: none;
+}
+
+@media (min-width: 900px) {
+  [data-glass-effects="on"] .bottom-nav {
+    background:
+      linear-gradient(155deg, rgba(25, 51, 75, 0.92), rgba(9, 21, 36, 0.9)),
+      var(--bg);
+    border-right-color: rgba(181, 222, 255, 0.2);
+  }
+
+  [data-glass-effects="off"] .bottom-nav {
+    background: var(--surface);
+    border-right-color: var(--border);
+  }
+}
+
+@media (max-width: 420px) {
+  .bottom-nav {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 2px;
+    padding-left: 5px;
+    padding-right: 5px;
+  }
+
+  .bottom-nav button {
+    min-height: 48px;
+    font-size: clamp(0.6rem, 2.75vw, 0.66rem);
+    letter-spacing: -0.01em;
+  }
+}
+
+[data-glass-effects="on"] .bottom-nav button:not([data-glass-host]):not([role="switch"]),
+[data-glass-effects="off"] .bottom-nav button:not([data-glass-host]):not([role="switch"]) {
+  min-height: 48px;
+  padding: 0 4px;
+  font-size: clamp(0.6rem, 2.75vw, 0.66rem);
+}
+
+@media (min-width: 900px) {
+  [data-glass-effects="on"] .bottom-nav button:not([data-glass-host]):not([role="switch"]),
+  [data-glass-effects="off"] .bottom-nav button:not([data-glass-host]):not([role="switch"]) {
+    min-height: 44px;
+    padding: 0 12px;
+    font-size: 0.9rem;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-glass-effects="on"] button:not([data-glass-host]),
+  [data-glass-effects="on"] input:not([type="checkbox"]),
+  [data-glass-effects="on"] select,
+  [data-glass-effects="on"] textarea {
     transition: none;
   }
 }

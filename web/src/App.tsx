@@ -203,7 +203,7 @@ function AuthView({
 }) {
   const [mode, setMode] = useState<AuthMode>('login')
   const [publicConfig, setPublicConfig] = useState<AppPublicConfig>({
-    appVersion: '0.5.0',
+    appVersion: '0.5.1',
     turnstileSiteKey: null,
     passwordResetEnabled: false,
   })
@@ -303,146 +303,156 @@ function AuthView({
     null,
   )
 
-  return (
-    <main className="auth-shell" data-glass-effects={glassEnabled ? 'on' : 'off'}>
-      <div className="card auth-card">
-        <h1 className="auth-brand">
-          <img className="brand-logo lg" src="/logo.png" alt="DriftHeal Proxy logo" width="36" height="36" />
-          DriftHeal Proxy
-        </h1>
-        <p className="muted">
-          {mode === 'forgot'
-            ? 'Enter your email address to receive a 6-digit reset code.'
-            : mode === 'reset'
-              ? 'Enter the 6-digit code from your email and choose a new password.'
-              : 'Detect webhook schema drift, mask sensitive data, and recover safely.'}
-        </p>
-        {info ? <div className="notice">{info}</div> : null}
-        {error ? <div className="notice error">{error}</div> : null}
-        <form action={submitAction}>
-          {mode === 'register' ? (
-            <div className="field">
-              <label htmlFor={nameId}>Name</label>
-              <input id={nameId} name="name" required autoComplete="name" />
-            </div>
-          ) : null}
-
+  const authContent = (
+    <>
+      <h1 className="auth-brand">
+        <img className="brand-logo lg" src="/logo.png" alt="DriftHeal Proxy logo" width="36" height="36" />
+        DriftHeal Proxy
+      </h1>
+      <p className="muted">
+        {mode === 'forgot'
+          ? 'Enter your email address to receive a 6-digit reset code.'
+          : mode === 'reset'
+            ? 'Enter the 6-digit code from your email and choose a new password.'
+            : 'Detect webhook schema drift, mask sensitive data, and recover safely.'}
+      </p>
+      {info ? <div className="notice">{info}</div> : null}
+      {error ? <div className="notice error">{error}</div> : null}
+      <form action={submitAction}>
+        {mode === 'register' ? (
           <div className="field">
-            <label htmlFor={emailId}>Email</label>
+            <label htmlFor={nameId}>Name</label>
+            <input id={nameId} name="name" required autoComplete="name" />
+          </div>
+        ) : null}
+
+        <div className="field">
+          <label htmlFor={emailId}>Email</label>
+          <input
+            id={emailId}
+            name="email"
+            type="email"
+            required
+            autoComplete="email"
+            defaultValue={mode === 'reset' ? resetEmail : undefined}
+            key={mode === 'reset' ? `reset-${resetEmail}` : mode}
+          />
+        </div>
+
+        {mode === 'reset' ? (
+          <div className="field">
+            <label htmlFor={codeId}>6-digit verification code</label>
             <input
-              id={emailId}
-              name="email"
-              type="email"
+              id={codeId}
+              name="code"
+              inputMode="numeric"
+              pattern="\d{6}"
+              maxLength={6}
               required
-              autoComplete="email"
-              defaultValue={mode === 'reset' ? resetEmail : undefined}
-              key={mode === 'reset' ? `reset-${resetEmail}` : mode}
+              autoComplete="one-time-code"
+              placeholder="123456"
             />
           </div>
+        ) : null}
 
-          {mode === 'reset' ? (
-            <div className="field">
-              <label htmlFor={codeId}>6-digit verification code</label>
-              <input
-                id={codeId}
-                name="code"
-                inputMode="numeric"
-                pattern="\d{6}"
-                maxLength={6}
-                required
-                autoComplete="one-time-code"
-                placeholder="123456"
-              />
-            </div>
-          ) : null}
-
-          {mode !== 'forgot' ? (
-            <div className="field">
-              <label htmlFor={passwordId}>
-                {mode === 'reset' ? 'New password (at least 8 characters)' : 'Password (at least 8 characters)'}
-              </label>
-              <input
-                id={passwordId}
-                name="password"
-                type="password"
-                minLength={8}
-                maxLength={256}
-                required
-                autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
-              />
-            </div>
-          ) : null}
-
-          {mode === 'register' || mode === 'reset' ? (
-            <div className="field">
-              <label htmlFor={confirmPasswordId}>
-                {mode === 'reset' ? 'Confirm new password' : 'Confirm password'}
-              </label>
-              <input
-                id={confirmPasswordId}
-                name="confirmPassword"
-                type="password"
-                minLength={8}
-                maxLength={256}
-                required
-                autoComplete="new-password"
-              />
-            </div>
-          ) : null}
-
-          {needsTurnstile && publicConfig.turnstileSiteKey ? (
-            <TurnstileWidget
-              siteKey={publicConfig.turnstileSiteKey}
-              onToken={setTurnstileToken}
-              resetKey={turnstileResetKey}
+        {mode !== 'forgot' ? (
+          <div className="field">
+            <label htmlFor={passwordId}>
+              {mode === 'reset' ? 'New password (at least 8 characters)' : 'Password (at least 8 characters)'}
+            </label>
+            <input
+              id={passwordId}
+              name="password"
+              type="password"
+              minLength={8}
+              maxLength={256}
+              required
+              autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
             />
-          ) : null}
+          </div>
+        ) : null}
 
-          <div className="row">
-            <PrimaryActionButton
-              glassEnabled={glassEnabled}
-              type="submit"
-              disabled={isPending || (needsTurnstile && !turnstileToken)}
-            >
-              {isPending
-                ? 'Please wait...'
-                : mode === 'register'
-                  ? 'Create account'
-                  : mode === 'login'
-                    ? 'Sign in'
-                    : mode === 'forgot'
-                      ? 'Send reset code'
-                      : 'Reset password'}
-            </PrimaryActionButton>
+        {mode === 'register' || mode === 'reset' ? (
+          <div className="field">
+            <label htmlFor={confirmPasswordId}>
+              {mode === 'reset' ? 'Confirm new password' : 'Confirm password'}
+            </label>
+            <input
+              id={confirmPasswordId}
+              name="confirmPassword"
+              type="password"
+              minLength={8}
+              maxLength={256}
+              required
+              autoComplete="new-password"
+            />
+          </div>
+        ) : null}
+
+        {needsTurnstile && publicConfig.turnstileSiteKey ? (
+          <TurnstileWidget
+            siteKey={publicConfig.turnstileSiteKey}
+            onToken={setTurnstileToken}
+            resetKey={turnstileResetKey}
+          />
+        ) : null}
+
+        <div className="row">
+          <PrimaryActionButton
+            glassEnabled={glassEnabled}
+            type="submit"
+            disabled={isPending || (needsTurnstile && !turnstileToken)}
+          >
+            {isPending
+              ? 'Please wait...'
+              : mode === 'register'
+                ? 'Create account'
+                : mode === 'login'
+                  ? 'Sign in'
+                  : mode === 'forgot'
+                    ? 'Send reset code'
+                    : 'Reset password'}
+          </PrimaryActionButton>
+          <button
+            type="button"
+            className="secondary"
+            onClick={() => switchMode(mode === 'register' ? 'login' : mode === 'login' ? 'register' : 'login')}
+          >
+            {mode === 'login' ? 'Sign up' : 'Back to sign in'}
+          </button>
+        </div>
+
+        {mode === 'login' && publicConfig.passwordResetEnabled ? (
+          <div className="auth-link-row">
             <button
               type="button"
-              className="secondary"
-              onClick={() => switchMode(mode === 'register' ? 'login' : mode === 'login' ? 'register' : 'login')}
+              className="link-button"
+              onClick={() => switchMode('forgot')}
             >
-              {mode === 'login' ? 'Sign up' : 'Back to sign in'}
+              Forgot password?
             </button>
           </div>
-
-          {mode === 'login' && publicConfig.passwordResetEnabled ? (
-            <div className="auth-link-row">
-              <button
-                type="button"
-                className="link-button"
-                onClick={() => switchMode('forgot')}
-              >
-                Forgot password?
-              </button>
-            </div>
-          ) : null}
-        </form>
-        <div className="auth-footer">
-          <LiquidGlassPreference enabled={glassEnabled} onChange={onGlassEnabledChange} compact />
-          <a className="github-link" href={GITHUB_REPO_URL} target="_blank" rel="noopener noreferrer">
-            <GitHubIcon />
-            View on GitHub
-          </a>
-        </div>
+        ) : null}
+      </form>
+      <div className="auth-footer">
+        <LiquidGlassPreference enabled={glassEnabled} onChange={onGlassEnabledChange} compact />
+        <a className="github-link" href={GITHUB_REPO_URL} target="_blank" rel="noopener noreferrer">
+          <GitHubIcon />
+          View on GitHub
+        </a>
       </div>
+    </>
+  )
+
+  return (
+    <main className="auth-shell" data-glass-effects={glassEnabled ? 'on' : 'off'}>
+      {glassEnabled ? (
+        <GlassCard className="card auth-card" surface="hybrid" tintAmount={0.78} tintColor="#0b1828">
+          {authContent}
+        </GlassCard>
+      ) : (
+        <div className="card auth-card">{authContent}</div>
+      )}
     </main>
   )
 }
@@ -1447,6 +1457,7 @@ export function App() {
                   key={label}
                   role="group"
                   aria-label={`${label}: ${value}`}
+                  surface="hybrid"
                   className="flex min-h-[86px] flex-col items-center justify-center rounded-2xl p-3 text-center sm:p-4"
                 >
                   {content}
