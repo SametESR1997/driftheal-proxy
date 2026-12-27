@@ -1269,15 +1269,21 @@ button.link-button {
   box-shadow: none;
 }
 
-[data-glass-effects="on"] .auth-mode-switch {
+[data-glass-effects="on"] button:not([data-glass-host]):not([role="switch"]).auth-mode-switch {
   @apply backdrop-blur-md backdrop-saturate-150;
+  min-height: 44px;
+  border-radius: 14px;
+  padding: 0 14px;
   background:
     linear-gradient(145deg, rgba(255, 255, 255, 0.18), rgba(255, 255, 255, 0.025) 48%),
     linear-gradient(135deg, rgba(35, 123, 176, 0.94), rgba(36, 92, 145, 0.96));
   border-color: rgba(155, 225, 255, 0.55);
 }
 
-[data-glass-effects="off"] .auth-mode-switch {
+[data-glass-effects="off"] button:not([data-glass-host]):not([role="switch"]).auth-mode-switch {
+  min-height: 44px;
+  border-radius: 14px;
+  padding: 0 14px;
   background: linear-gradient(135deg, #237bb0, #245c91);
   border-color: #418ec1;
   color: #f1f9ff;
