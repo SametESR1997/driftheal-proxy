@@ -19,9 +19,11 @@ export type DeliverFn = (input: {
   body: Uint8Array
   contentType: string
   eventId: string
+  idempotencyKey?: string | null
   safeHeaders?: Record<string, string>
   targetSecret?: string
   policy?: TargetUrlPolicy
+  driftContext?: { severity: 'critical' | 'high' | 'low'; driftId: string }
 }) => Promise<DeliveryResponse>
 
 export interface WorkerOptions {
@@ -40,6 +42,7 @@ export interface WorkerOptions {
   nowMs?: () => number
   metrics?: MetricsRegistry
   logger?: Logger
+  random?: () => number
 }
 
 const DEFAULT_MAX_ATTEMPTS = 5
@@ -49,6 +52,30 @@ const DEFAULT_LEASE_MS = 60_000
 
 export function computeBackoffMs(attempt: number, baseMs = DEFAULT_BASE_RETRY_DELAY_MS): number {
   return Math.min(baseMs * Math.pow(2, Math.max(attempt - 1, 0)), MAX_RETRY_DELAY_MS)
+}
+
+export function computeJitteredBackoffMs(
+  attempt: number,
+  baseMs = DEFAULT_BASE_RETRY_DELAY_MS,
+  random = Math.random,
+): number {
+  const jitterFactor = 0.5 + Math.max(0, Math.min(1, random()))
+  return Math.min(Math.round(computeBackoffMs(attempt, baseMs) * jitterFactor), MAX_RETRY_DELAY_MS)
+}
+
+export function parseRetryAfterMs(value: string | null | undefined, nowMs = Date.now()): number | null {
+  if (!value) return null
+  const trimmed = value.trim()
+  if (/^\d{1,9}$/.test(trimmed)) return Math.min(Number(trimmed) * 1000, 300_000)
+  const dateMs = Date.parse(trimmed)
+  if (!Number.isFinite(dateMs)) return null
+  return Math.max(0, Math.min(dateMs - nowMs, 300_000))
+}
+
+function getDriftSeverity(errors: Array<{ kind: string }>): 'critical' | 'high' | 'low' {
+  if (errors.some((error) => error.kind === 'missing_required')) return 'critical'
+  if (errors.some((error) => error.kind === 'type_mismatch')) return 'high'
+  return 'low'
 }
 
 export async function processSingleEvent(
@@ -71,6 +98,17 @@ export async function processSingleEvent(
   const workerStart = Date.now()
 
   const clearedLease = { leaseExpiresAtIso: null, leaseOwner: null } as const
+  const updateEvent = (patch: Parameters<DriftHealStore['updateEvent']>[1]) =>
+    store.updateEvent(event.id, event.leaseOwner
+      ? {
+          ...patch,
+          expectedLeaseGeneration: event.leaseGeneration,
+          expectedLeaseOwner: event.leaseOwner,
+          expectedLeaseAtIso: new Date(getNowMs()).toISOString(),
+        }
+      : patch)
+  let driftFailOpenContext: { severity: 'critical' | 'high' | 'low'; driftId: string } | null = null
+  let driftChanges: WebhookEventRecord['driftSummary'] = null
 
   // Renew the lease periodically while a long-running transformation or HTTP call is in flight.
   // Skipped when processDueEvents manages a batch-wide heartbeat for all claimed events.
@@ -79,7 +117,11 @@ export async function processSingleEvent(
     const owner = event.leaseOwner
     const renewEveryMs = Math.max(500, Math.floor(leaseMs / 3))
     heartbeat = setInterval(() => {
-      void store.renewEventLease(event.id, owner, new Date(getNowMs()).toISOString(), leaseMs).catch(() => {})
+      void store.renewEventLease(event.id, owner, new Date(getNowMs()).toISOString(), leaseMs)
+        .then((renewed) => {
+          if (renewed) metrics.incCounter('driftheal_lease_renewals_total')
+        })
+        .catch(() => {})
     }, renewEveryMs)
     heartbeat.unref()
   }
@@ -87,7 +129,7 @@ export async function processSingleEvent(
   try {
     const endpoint = await store.findEndpointById(event.endpointId)
     if (!endpoint || !endpoint.active) {
-      await store.updateEvent(event.id, {
+      await updateEvent({
         status: 'dlq',
         nextAttemptAtIso: null,
         ...clearedLease,
@@ -100,7 +142,7 @@ export async function processSingleEvent(
     try {
       parsedPayload = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(event.rawBody))
     } catch {
-      await store.updateEvent(event.id, {
+      await updateEvent({
         status: 'dlq',
         nextAttemptAtIso: null,
         ...clearedLease,
@@ -127,7 +169,7 @@ export async function processSingleEvent(
           outcome: 'error',
           errorCode: sanitizeErrorCode(err),
         })
-        await store.updateEvent(event.id, {
+        await updateEvent({
           status: 'drift_detected',
           schemaFingerprint: fingerprint,
           healDecision: null,
@@ -144,6 +186,38 @@ export async function processSingleEvent(
         appliedRuleId = null
         transformedBody = null
       } else {
+        driftChanges = check.errors
+        const owner = await store.findUserById(endpoint.ownerId)
+        const onlyGoldenDriftKinds = check.errors.length > 0 && check.errors.every((error) =>
+          error.kind === 'missing_required' || error.kind === 'type_mismatch' || error.kind === 'additional_property')
+        if (endpoint.driftPolicy === 'deliver_original' && owner?.failOpenEnabled && onlyGoldenDriftKinds) {
+          const severity = getDriftSeverity(check.errors)
+          driftFailOpenContext = { severity, driftId: event.id }
+          healDecision = {
+            mode: endpoint.mode,
+            applied: false,
+            origin: 'none',
+            ruleId: null,
+            reason: 'golden_schema_drift_delivered_original',
+            checks: [...new Set(check.errors.map((error) => error.kind))],
+            decidedAtIso: nowIso,
+          }
+          metrics.incCounter('driftheal_fail_open_total', { provider: event.provider, outcome: severity })
+          await store.recordAudit({
+            userRef: sha256Hex(endpoint.ownerId),
+            action: 'event.fail_open_delivered_original',
+            resourceType: 'webhook_event',
+            resourceId: event.id,
+            metadata: { severity, driftKinds: [...new Set(check.errors.map((error) => error.kind))] },
+          })
+          logger.warn({
+            component: 'worker',
+            operation: 'golden_schema_fail_open',
+            eventId: event.id,
+            outcome: 'deliver_original',
+            meta: { provider: event.provider, severity },
+          })
+        } else {
         let approvedRule = await store.findApprovedRule(endpoint.id, fingerprint)
         let ruleOrigin: HealDecision['origin'] = approvedRule ? 'approved_rule' : 'none'
 
@@ -273,7 +347,7 @@ export async function processSingleEvent(
               decidedAtIso: nowIso,
             }
           }
-          await store.updateEvent(event.id, {
+          await updateEvent({
             status: 'drift_detected',
             schemaFingerprint: fingerprint,
             driftSummary: check.errors,
@@ -323,7 +397,7 @@ export async function processSingleEvent(
             provider: event.provider,
             error_code: transform.reason,
           })
-          await store.updateEvent(event.id, {
+          await updateEvent({
             status: 'drift_detected',
             schemaFingerprint: fingerprint,
             driftSummary: check.errors,
@@ -360,6 +434,7 @@ export async function processSingleEvent(
         }
         outgoingBytes = new TextEncoder().encode(JSON.stringify(transform.value))
         await store.incrementRuleUsage(approvedRule.id)
+        }
       }
     } else {
       healDecision = null
@@ -383,7 +458,7 @@ export async function processSingleEvent(
           outcome: 'dlq',
           errorCode: sanitizeErrorCode(err),
         })
-        await store.updateEvent(event.id, {
+        await updateEvent({
           status: 'dlq',
           nextAttemptAtIso: null,
           ...clearedLease,
@@ -393,33 +468,51 @@ export async function processSingleEvent(
       }
     }
 
+    if (event.leaseOwner && !await store.ownsEventLease(
+      event.id,
+      event.leaseOwner,
+      event.leaseGeneration,
+      new Date(getNowMs()).toISOString(),
+    )) {
+      metrics.incCounter('driftheal_fenced_events_total', { outcome: 'before_delivery' })
+      return 'skipped'
+    }
+
     const attemptNumber = event.attemptCount + 1
     const delivery = await deliver({
       targetUrl: endpoint.targetUrl,
       body: outgoingBytes,
       contentType: event.contentType ?? 'application/json',
       eventId: event.id,
+      idempotencyKey: event.idempotencyKey,
       safeHeaders: event.safeHeaders,
       targetSecret,
       policy: options.urlPolicy,
+      driftContext: driftFailOpenContext ?? undefined,
     })
     metrics.observeDuration('driftheal_delivery_duration_ms', delivery.durationMs)
 
-    await store.recordDeliveryAttempt({
+    const deliveryAttempt = await store.recordDeliveryAttempt({
       eventId: event.id,
       attemptNumber,
       statusCode: delivery.statusCode,
       errorCode: delivery.errorCode,
       durationMs: delivery.durationMs,
-      attemptedAtIso: nowIso,
+      attemptedAtIso: new Date(getNowMs()).toISOString(),
+      leaseOwner: event.leaseOwner,
+      leaseGeneration: event.leaseGeneration,
     })
+    if (!deliveryAttempt) {
+      metrics.incCounter('driftheal_fenced_events_total', { outcome: 'delivery_attempt' })
+      return 'skipped'
+    }
 
     if (delivery.ok) {
-      await store.updateEvent(event.id, {
+      await updateEvent({
         status: 'delivered',
         transformedBody,
         schemaFingerprint: fingerprint,
-        driftSummary: null,
+        driftSummary: driftChanges,
         ruleId: appliedRuleId,
         healDecision,
         attemptCount: attemptNumber,
@@ -448,13 +541,15 @@ export async function processSingleEvent(
       error_code: delivery.errorCode ?? 'delivery_failed',
     })
 
-    if (attemptNumber >= maxAttempts) {
-      await store.updateEvent(event.id, {
+    const retryable = delivery.statusCode === null || delivery.statusCode === 429 || delivery.statusCode >= 500
+    if (attemptNumber >= maxAttempts || !retryable) {
+      await updateEvent({
         status: 'dlq',
         transformedBody,
         schemaFingerprint: fingerprint,
         ruleId: appliedRuleId,
         healDecision,
+        driftSummary: driftChanges,
         attemptCount: attemptNumber,
         nextAttemptAtIso: null,
         ...clearedLease,
@@ -477,13 +572,18 @@ export async function processSingleEvent(
       return 'dlq'
     }
 
-    const nextAttemptAtIso = new Date(nowMs + computeBackoffMs(attemptNumber, baseDelay)).toISOString()
-    await store.updateEvent(event.id, {
+    const retryAfterMs = delivery.statusCode === 429 || (delivery.statusCode !== null && delivery.statusCode >= 500)
+      ? parseRetryAfterMs(delivery.retryAfter, nowMs) ?? 0
+      : 0
+    const jitteredDelay = computeJitteredBackoffMs(attemptNumber, baseDelay, options.random)
+    const nextAttemptAtIso = new Date(nowMs + Math.min(MAX_RETRY_DELAY_MS, Math.max(jitteredDelay, retryAfterMs))).toISOString()
+    await updateEvent({
       status: 'retrying',
       transformedBody,
       schemaFingerprint: fingerprint,
       ruleId: appliedRuleId,
       healDecision,
+      driftSummary: driftChanges,
       attemptCount: attemptNumber,
       nextAttemptAtIso,
       ...clearedLease,
@@ -527,6 +627,9 @@ export async function processDueEvents(
     if (ids.length === 0) return
     void options.store
       .renewEventLeases(ids, leaseOwner, new Date(getNowMs()).toISOString(), leaseMs)
+      .then((renewed) => {
+        if (renewed > 0) metrics.incCounter('driftheal_lease_renewals_total', undefined, renewed)
+      })
       .catch(() => {})
   }, renewEveryMs)
   batchHeartbeat.unref()
@@ -571,6 +674,9 @@ export async function processDueEvents(
               nextAttemptAtIso: null,
               leaseExpiresAtIso: null,
               leaseOwner: null,
+              expectedLeaseGeneration: event.leaseGeneration,
+              expectedLeaseOwner: leaseOwner,
+              expectedLeaseAtIso: new Date(errNowMs).toISOString(),
               lastError: `worker_error:${errCode}`,
             })
             metrics.incCounter('driftheal_dlq_total', {
@@ -587,6 +693,9 @@ export async function processDueEvents(
               nextAttemptAtIso,
               leaseExpiresAtIso: null,
               leaseOwner: null,
+              expectedLeaseGeneration: event.leaseGeneration,
+              expectedLeaseOwner: leaseOwner,
+              expectedLeaseAtIso: new Date(errNowMs).toISOString(),
               lastError: transformBusy ? errCode : `worker_error:${errCode}`,
             })
             retrying += 1
@@ -613,8 +722,8 @@ export async function processDueEvents(
 export async function replayEvent(
   eventId: string,
   ownerId: string,
-  options: WorkerOptions,
-): Promise<{ ok: true; outcome: string } | { ok: false; reason: 'not_found' | 'erased' | 'busy' }> {
+  options: WorkerOptions & { allowedStatuses?: WebhookEventRecord['status'][] },
+): Promise<{ ok: true; outcome: string } | { ok: false; reason: 'not_found' | 'erased' | 'busy' | 'not_replayable' }> {
   const nowMs = (options.nowMs ?? Date.now)()
   const nowIso = new Date(nowMs).toISOString()
   const leaseMs = options.leaseMs ?? DEFAULT_LEASE_MS
@@ -625,6 +734,7 @@ export async function replayEvent(
     nowIso,
     leaseMs,
     options.leaseOwner,
+    options.allowedStatuses,
   )
   if (claim.outcome !== 'claimed') {
     return { ok: false, reason: claim.outcome }

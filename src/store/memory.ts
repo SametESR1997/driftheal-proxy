@@ -43,6 +43,7 @@ export class MemoryStore implements DriftHealStore {
       passwordHash: input.passwordHash,
       createdAtIso: new Date().toISOString(),
       erasedAtIso: null,
+      failOpenEnabled: true,
     }
     this.users.set(user.id, user)
     return user
@@ -66,6 +67,14 @@ export class MemoryStore implements DriftHealStore {
     const user = this.users.get(userId)
     if (!user || user.erasedAtIso) return
     this.users.set(userId, { ...user, passwordHash })
+  }
+
+  async updateUserFailOpenEnabled(userId: string, enabled: boolean): Promise<UserRecord | null> {
+    const user = this.users.get(userId)
+    if (!user || user.erasedAtIso) return null
+    const updated = { ...user, failOpenEnabled: enabled }
+    this.users.set(userId, updated)
+    return updated
   }
 
   async createSession(input: { tokenHash: string; userId: string; expiresAtIso: string }): Promise<void> {
@@ -175,6 +184,7 @@ export class MemoryStore implements DriftHealStore {
       id: randomUUID(),
       ...input,
       maskPaths: input.maskPaths ? [...input.maskPaths] : [],
+      driftPolicy: input.driftPolicy ?? 'hold',
       active: true,
       createdAtIso: now,
       updatedAtIso: now,
@@ -237,12 +247,16 @@ export class MemoryStore implements DriftHealStore {
     return true
   }
 
-  async saveEvent(event: NewWebhookEvent): Promise<{ outcome: 'stored' | 'duplicate'; eventId: string }> {
+  async saveEvent(event: NewWebhookEvent): Promise<{ outcome: 'stored' | 'duplicate' | 'conflict'; eventId: string }> {
     if (event.idempotencyKey) {
       const key = `${event.endpointId}:${event.idempotencyKey}`
       const existingId = this.idempotencyIndex.get(key)
       if (existingId) {
-        return { outcome: 'duplicate', eventId: existingId }
+        const existing = this.events.get(existingId)
+        return {
+          outcome: existing?.rawBodySha256 === event.rawBodySha256 ? 'duplicate' : 'conflict',
+          eventId: existingId,
+        }
       }
       const id = randomUUID()
       this.idempotencyIndex.set(key, id)
@@ -273,6 +287,7 @@ export class MemoryStore implements DriftHealStore {
       nextAttemptAtIso: event.receivedAtIso,
       leaseExpiresAtIso: null,
       leaseOwner: null,
+      leaseGeneration: 0,
       lastError: null,
       expiresAtIso,
       erasedAtIso: null,
@@ -281,14 +296,21 @@ export class MemoryStore implements DriftHealStore {
 
   async listEventsForOwner(
     ownerId: string,
-    filter?: { endpointId?: string; status?: EventStatus; limit?: number },
+    filter?: Parameters<DriftHealStore['listEventsForOwner']>[1],
   ): Promise<WebhookEventRecord[]> {
-    const limit = Math.min(Math.max(filter?.limit ?? 50, 1), 200)
+    const limit = Math.min(Math.max(filter?.limit ?? 50, 1), 101)
     return Array.from(this.events.values())
       .filter((ev) => ev.ownerId === ownerId)
       .filter((ev) => !filter?.endpointId || ev.endpointId === filter.endpointId)
       .filter((ev) => !filter?.status || ev.status === filter.status)
-      .sort((a, b) => b.receivedAtIso.localeCompare(a.receivedAtIso))
+      .filter((ev) => !filter?.provider || ev.provider === filter.provider)
+      .filter((ev) => !filter?.from || ev.receivedAtIso >= filter.from)
+      .filter((ev) => !filter?.to || ev.receivedAtIso <= filter.to)
+      .filter((ev) => !filter?.query || ev.id === filter.query || ev.idempotencyKey === filter.query)
+      .filter((ev) => !filter?.cursor ||
+        ev.receivedAtIso < filter.cursor.receivedAtIso ||
+        (ev.receivedAtIso === filter.cursor.receivedAtIso && ev.id < filter.cursor.id))
+      .sort((a, b) => b.receivedAtIso.localeCompare(a.receivedAtIso) || b.id.localeCompare(a.id))
       .slice(0, limit)
   }
 
@@ -323,6 +345,7 @@ export class MemoryStore implements DriftHealStore {
         ...ev,
         leaseExpiresAtIso: leaseUntilIso,
         leaseOwner,
+        leaseGeneration: ev.leaseGeneration + 1,
       }
       this.events.set(ev.id, next)
       claimed.push(next)
@@ -336,6 +359,7 @@ export class MemoryStore implements DriftHealStore {
     nowIso: string,
     leaseMs = 60_000,
     leaseOwner: string = randomUUID(),
+    allowedStatuses?: EventStatus[],
   ): Promise<ClaimEventResult> {
     const existing = this.events.get(eventId)
     if (!existing || existing.ownerId !== ownerId) {
@@ -343,6 +367,9 @@ export class MemoryStore implements DriftHealStore {
     }
     if (existing.status === 'erased' || existing.rawBody.byteLength === 0) {
       return { outcome: 'erased' }
+    }
+    if (allowedStatuses && !allowedStatuses.includes(existing.status)) {
+      return { outcome: 'not_replayable' }
     }
     const hasActiveLease = existing.leaseExpiresAtIso !== null && existing.leaseExpiresAtIso > nowIso
     if (hasActiveLease) {
@@ -355,10 +382,33 @@ export class MemoryStore implements DriftHealStore {
       nextAttemptAtIso: nowIso,
       leaseExpiresAtIso: leaseUntilIso,
       leaseOwner,
+      leaseGeneration: existing.leaseGeneration + 1,
       lastError: null,
     }
     this.events.set(eventId, claimed)
     return { outcome: 'claimed', event: claimed }
+  }
+
+  async queueEventForReplay(
+    eventId: string,
+    ownerId: string,
+    nowIso: string,
+    allowedStatuses: EventStatus[],
+  ): Promise<import('./types.ts').QueueEventReplayResult> {
+    const event = this.events.get(eventId)
+    if (!event || event.ownerId !== ownerId) return 'not_found'
+    if (event.status === 'erased' || event.rawBody.byteLength === 0) return 'erased'
+    if (event.leaseExpiresAtIso && event.leaseExpiresAtIso > nowIso) return 'busy'
+    if (!allowedStatuses.includes(event.status)) return 'not_replayable'
+    this.events.set(eventId, {
+      ...event,
+      status: 'accepted',
+      nextAttemptAtIso: nowIso,
+      leaseExpiresAtIso: null,
+      leaseOwner: null,
+      lastError: null,
+    })
+    return 'queued'
   }
 
   async renewEventLease(
@@ -371,6 +421,7 @@ export class MemoryStore implements DriftHealStore {
     if (
       !existing ||
       existing.leaseOwner !== leaseOwner ||
+      !existing.leaseExpiresAtIso || existing.leaseExpiresAtIso <= nowIso ||
       (existing.status !== 'accepted' && existing.status !== 'retrying')
     ) {
       return false
@@ -396,6 +447,7 @@ export class MemoryStore implements DriftHealStore {
       if (
         existing &&
         existing.leaseOwner === leaseOwner &&
+        existing.leaseExpiresAtIso !== null && existing.leaseExpiresAtIso > nowIso &&
         (existing.status === 'accepted' || existing.status === 'retrying')
       ) {
         this.events.set(eventId, { ...existing, leaseExpiresAtIso: nextLeaseIso })
@@ -403,6 +455,13 @@ export class MemoryStore implements DriftHealStore {
       }
     }
     return renewed
+  }
+
+  async ownsEventLease(eventId: string, leaseOwner: string, generation: number, nowIso: string): Promise<boolean> {
+    const event = this.events.get(eventId)
+    return Boolean(event && event.leaseOwner === leaseOwner && event.leaseGeneration === generation &&
+      event.leaseExpiresAtIso && event.leaseExpiresAtIso > nowIso &&
+      (event.status === 'accepted' || event.status === 'retrying'))
   }
 
   async requeueDriftedEventsForRule(
@@ -447,6 +506,15 @@ export class MemoryStore implements DriftHealStore {
     return earliest
   }
 
+  async countQueueEvents(): Promise<number> {
+    return Array.from(this.events.values()).filter((event) =>
+      event.status === 'accepted' || event.status === 'retrying').length
+  }
+
+  async countDlqEvents(): Promise<number> {
+    return Array.from(this.events.values()).filter((event) => event.status === 'dlq').length
+  }
+
   async recoverExpiredLeases(nowIso: string): Promise<number> {
     let recovered = 0
     for (const [id, ev] of this.events.entries()) {
@@ -470,11 +538,27 @@ export class MemoryStore implements DriftHealStore {
   async updateEvent(eventId: string, patch: Parameters<DriftHealStore['updateEvent']>[1]): Promise<void> {
     const existing = this.events.get(eventId)
     if (!existing) return
-    this.events.set(eventId, { ...existing, ...patch })
+    if (patch.expectedLeaseGeneration !== undefined && existing.leaseGeneration !== patch.expectedLeaseGeneration) return
+    if (patch.expectedLeaseOwner !== undefined && existing.leaseOwner !== patch.expectedLeaseOwner) return
+    if (patch.expectedLeaseAtIso !== undefined &&
+        (!existing.leaseExpiresAtIso || existing.leaseExpiresAtIso <= patch.expectedLeaseAtIso)) return
+    const safePatch = { ...patch }
+    delete safePatch.expectedLeaseGeneration
+    delete safePatch.expectedLeaseOwner
+    delete safePatch.expectedLeaseAtIso
+    this.events.set(eventId, { ...existing, ...safePatch })
   }
 
-  async recordDeliveryAttempt(input: Omit<DeliveryAttemptRecord, 'id'>): Promise<DeliveryAttemptRecord> {
-    const record: DeliveryAttemptRecord = { id: randomUUID(), ...input }
+  async recordDeliveryAttempt(input: Parameters<DriftHealStore['recordDeliveryAttempt']>[0]): Promise<DeliveryAttemptRecord | null> {
+    if (input.leaseOwner) {
+      const event = this.events.get(input.eventId)
+      if (!event || event.leaseOwner !== input.leaseOwner || event.leaseGeneration !== input.leaseGeneration ||
+          !event.leaseExpiresAtIso || event.leaseExpiresAtIso <= input.attemptedAtIso) return null
+    }
+    const attempt = { ...input }
+    delete attempt.leaseOwner
+    delete attempt.leaseGeneration
+    const record: DeliveryAttemptRecord = { id: randomUUID(), ...attempt }
     const list = this.attempts.get(input.eventId) ?? []
     list.push(record)
     this.attempts.set(input.eventId, list)
@@ -586,10 +670,11 @@ export class MemoryStore implements DriftHealStore {
     this.rules.set(ruleId, { ...existing, usageCount: existing.usageCount + 1 })
   }
 
-  async recordAudit(input: Omit<AuditLogRecord, 'id' | 'createdAtIso'>): Promise<void> {
+  async recordAudit(input: import('./types.ts').AuditInput): Promise<void> {
     this.audits.push({
       id: randomUUID(),
       ...input,
+      metadata: input.metadata ?? {},
       createdAtIso: new Date().toISOString(),
     })
   }

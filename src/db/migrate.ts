@@ -20,14 +20,19 @@ const pool = new pg.Pool({ connectionString: databaseUrl })
 const client = await pool.connect()
 
 try {
-  await client.query('BEGIN')
   for (const file of migrationFiles) {
     const sql = await readFile(new URL(file, migrationsDir), 'utf8')
-    await client.query(sql)
+    await client.query('BEGIN')
+    try {
+      await client.query(sql)
+      await client.query('COMMIT')
+    } catch (err) {
+      await client.query('ROLLBACK')
+      throw new Error(`migration_failed:${file}`, { cause: err })
+    }
   }
-  await client.query('COMMIT')
   console.log(
-    `Applied migrations (${migrationFiles.join(', ')}) successfully (${connectionMode} connection)`,
+    `Applied idempotent migrations (${migrationFiles.join(', ')}) successfully (${connectionMode} connection)`,
   )
 } catch (err) {
   await client.query('ROLLBACK')

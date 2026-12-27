@@ -107,6 +107,7 @@ function MaskPathsEditor({
 function AuthView({ onAuthenticated }: { onAuthenticated: (user: User) => void }) {
   const [mode, setMode] = useState<AuthMode>('login')
   const [publicConfig, setPublicConfig] = useState<AppPublicConfig>({
+    appVersion: '0.4.0',
     turnstileSiteKey: null,
     passwordResetEnabled: false,
   })
@@ -358,6 +359,11 @@ function EndpointCard({
   const [editing, setEditing] = useState(false)
   const [targetUrlDraft, setTargetUrlDraft] = useState(ep.targetUrl)
   const [maskPathsDraft, setMaskPathsDraft] = useState(ep.maskPaths ?? [])
+  const [driftPolicyDraft, setDriftPolicyDraft] = useState(ep.driftPolicy ?? 'hold')
+  const [standardAlgorithm, setStandardAlgorithm] = useState<'v1' | 'v2a'>(ep.authAlgorithm ?? 'v1')
+  const [standardEndpointId, setStandardEndpointId] = useState(ep.authEndpointId ?? '')
+  const [standardCurrentKey, setStandardCurrentKey] = useState('')
+  const [standardPreviousKey, setStandardPreviousKey] = useState('')
   const [confirmDelete, setConfirmDelete] = useState(false)
   const proxyUrl = `${window.location.origin}${ep.proxyPath}`
 
@@ -389,6 +395,7 @@ function EndpointCard({
           onClick={() => {
             setTargetUrlDraft(ep.targetUrl)
             setMaskPathsDraft(ep.maskPaths ?? [])
+            setDriftPolicyDraft(ep.driftPolicy ?? 'hold')
             setEditing((prev) => !prev)
           }}
         >
@@ -464,6 +471,13 @@ function EndpointCard({
             />
           </div>
           <MaskPathsEditor value={maskPathsDraft} onChange={setMaskPathsDraft} />
+          <div className="field">
+            <label htmlFor={`drift-${ep.id}`}>Golden Schema drift policy</label>
+            <select id={`drift-${ep.id}`} value={driftPolicyDraft} onChange={(e) => setDriftPolicyDraft(e.target.value as Endpoint['driftPolicy'])}>
+              <option value="hold">Hold for review (default)</option>
+              <option value="deliver_original">Deliver original payload with warning headers</option>
+            </select>
+          </div>
           <button
             type="button"
             onClick={async () => {
@@ -478,7 +492,7 @@ function EndpointCard({
                 return
               }
               try {
-                await api.updateEndpointSettings(ep.id, targetUrlDraft, maskPathsDraft)
+                await api.updateEndpointSettings(ep.id, targetUrlDraft, maskPathsDraft, driftPolicyDraft)
                 setEditing(false)
                 await onChanged()
                 onMessage('Endpoint settings updated.')
@@ -499,6 +513,52 @@ function EndpointCard({
       <p className="muted">
         Custom mask paths: {ep.maskPaths?.length ? ep.maskPaths.join(', ') : 'none'}
       </p>
+      <p className="muted">Golden Schema drift: {ep.driftPolicy ?? 'hold'}</p>
+
+      {ep.provider === 'standard_webhooks' ? (
+        <details className="endpoint-settings-editor">
+          <summary>Rotate Standard Webhooks verification key</summary>
+          <div className="field">
+            <label htmlFor={`sw-alg-${ep.id}`}>Algorithm</label>
+            <select id={`sw-alg-${ep.id}`} value={standardAlgorithm} onChange={(e) => setStandardAlgorithm(e.target.value as 'v1' | 'v2a')}>
+              <option value="v1">HMAC-SHA256 v1</option>
+              <option value="v2a">Ed25519 v2a</option>
+            </select>
+          </div>
+          {standardAlgorithm === 'v2a' ? (
+            <div className="field">
+              <label htmlFor={`sw-endpoint-${ep.id}`}>Sender’s Standard Webhooks endpoint ID</label>
+              <input id={`sw-endpoint-${ep.id}`} value={standardEndpointId} onChange={(e) => setStandardEndpointId(e.target.value)} />
+            </div>
+          ) : null}
+          <div className="field">
+            <label htmlFor={`sw-current-${ep.id}`}>Current verification key</label>
+            <input id={`sw-current-${ep.id}`} type="password" value={standardCurrentKey} onChange={(e) => setStandardCurrentKey(e.target.value)} placeholder={standardAlgorithm === 'v1' ? 'whsec_…' : 'whpk_…'} />
+          </div>
+          <div className="field">
+            <label htmlFor={`sw-previous-${ep.id}`}>Previous key during rotation (optional)</label>
+            <input id={`sw-previous-${ep.id}`} type="password" value={standardPreviousKey} onChange={(e) => setStandardPreviousKey(e.target.value)} placeholder={standardAlgorithm === 'v1' ? 'whsec_…' : 'whpk_…'} />
+          </div>
+          <button type="button" onClick={async () => {
+            try {
+              const auth = {
+                type: 'standard_webhooks', algorithm: standardAlgorithm,
+                currentKey: standardCurrentKey,
+                previousKeys: standardPreviousKey ? [standardPreviousKey] : [],
+                ...(standardAlgorithm === 'v2a' ? { endpointId: standardEndpointId } : {}),
+              }
+              await api.updateEndpointAuth(ep.id, auth)
+              setStandardCurrentKey('')
+              setStandardPreviousKey('')
+              setStandardEndpointId('')
+              await onChanged()
+              onMessage('Standard Webhooks verification keys updated.')
+            } catch (err) {
+              onMessage(err instanceof Error ? err.message : 'Failed to rotate verification keys.', true)
+            }
+          }}>Save verification keys</button>
+        </details>
+      ) : null}
 
       {ep.goldenSchema ? (
         <details>
@@ -514,10 +574,14 @@ function EndpointCard({
 
 function EndpointsTab({
   endpoints,
+  user,
+  onUserChanged,
   onChanged,
   onMessage,
 }: {
   endpoints: Endpoint[]
+  user: User
+  onUserChanged: (user: User) => void
   onChanged: () => Promise<void>
   onMessage: (msg: string, isError?: boolean) => void
 }) {
@@ -527,6 +591,8 @@ function EndpointsTab({
   const targetId = useId()
   const secretId = useId()
   const [newMaskPaths, setNewMaskPaths] = useState<string[]>([])
+  const [providerDraft, setProviderDraft] = useState<Endpoint['provider']>('custom')
+  const [standardAlgorithm, setStandardAlgorithm] = useState<'v1' | 'v2a'>('v1')
   const [sampleText, setSampleText] = useState('{"id":"ord_1","totalAmount":42}')
   const [selectedEndpointId, setSelectedEndpointId] = useState<string>('')
   const [suggestedSchema, setSuggestedSchema] = useState<Record<string, unknown> | null>(null)
@@ -538,6 +604,7 @@ function EndpointsTab({
         ? 'auto_heal'
         : 'safe') as Endpoint['mode']
       const secret = String(formData.get('secret') ?? '')
+      const previousSecret = String(formData.get('previousSecret') ?? '')
       const maskPathsError = validateMaskPathsInput(newMaskPaths)
       if (maskPathsError) {
         onMessage(
@@ -548,8 +615,17 @@ function EndpointsTab({
         )
         return null
       }
-      const auth =
-        provider === 'shopify'
+      const auth = provider === 'standard_webhooks'
+        ? {
+            type: 'standard_webhooks',
+            algorithm: String(formData.get('standardAlgorithm') ?? 'v1'),
+            currentKey: secret,
+            previousKeys: previousSecret ? [previousSecret] : [],
+            ...(String(formData.get('standardAlgorithm') ?? 'v1') === 'v2a'
+              ? { endpointId: String(formData.get('standardEndpointId') ?? '') }
+              : {}),
+          }
+        : provider === 'shopify'
           ? { type: 'shopify_hmac', secret }
           : provider === 'stripe'
             ? { type: 'stripe_signature', secret }
@@ -562,6 +638,7 @@ function EndpointsTab({
           mode,
           auth,
           maskPaths: newMaskPaths,
+          driftPolicy: String(formData.get('driftPolicy') ?? 'hold') as Endpoint['driftPolicy'],
         })
         await onChanged()
         onMessage(
@@ -603,6 +680,23 @@ function EndpointsTab({
 
   return (
     <>
+      <section className="card">
+        <h2>Emergency fail-open switch</h2>
+        <p className="muted">Disable this to stop every endpoint from delivering original payloads during Golden Schema drift.</p>
+        <label className="row" style={{ justifyContent: 'flex-start' }}>
+          <input type="checkbox" checked={user.failOpenEnabled} onChange={async (e) => {
+            const enabled = e.target.checked
+            try {
+              const result = await api.setFailOpenEnabled(enabled)
+              onUserChanged({ ...user, failOpenEnabled: result.failOpenEnabled })
+              onMessage(enabled ? 'Fail-open enabled for opted-in endpoints.' : 'Fail-open emergency switch is off.')
+            } catch (err) {
+              onMessage(err instanceof Error ? err.message : 'Failed to update fail-open setting.', true)
+            }
+          }} />
+          <span>{user.failOpenEnabled ? 'Fail-open allowed' : 'Fail-open disabled'}</span>
+        </label>
+      </section>
       <div className={endpoints.length > 0 ? 'section-grid two-col' : 'section-grid'}>
         <section className="card">
           <h2>New Endpoint</h2>
@@ -613,15 +707,33 @@ function EndpointsTab({
             </div>
             <div className="field">
               <label htmlFor={providerId}>Provider</label>
-              <select id={providerId} name="provider" defaultValue="custom">
+              <select id={providerId} name="provider" value={providerDraft} onChange={(e) => setProviderDraft(e.target.value as Endpoint['provider'])}>
                 <option value="custom">Custom JSON</option>
                 <option value="n8n">n8n</option>
                 <option value="make">Make</option>
                 <option value="zapier">Zapier</option>
                 <option value="shopify">Shopify</option>
                 <option value="stripe">Stripe</option>
+                <option value="standard_webhooks">Standard Webhooks</option>
               </select>
             </div>
+            {providerDraft === 'standard_webhooks' ? (
+              <>
+                <div className="field">
+                  <label htmlFor="standard-algorithm">Standard Webhooks algorithm</label>
+                  <select id="standard-algorithm" name="standardAlgorithm" value={standardAlgorithm} onChange={(e) => setStandardAlgorithm(e.target.value as 'v1' | 'v2a')}>
+                    <option value="v1">HMAC-SHA256 v1</option>
+                    <option value="v2a">Ed25519 v2a</option>
+                  </select>
+                </div>
+                {standardAlgorithm === 'v2a' ? (
+                  <div className="field">
+                    <label htmlFor="standard-endpoint-id">Sender’s Standard Webhooks endpoint ID</label>
+                    <input id="standard-endpoint-id" name="standardEndpointId" required />
+                  </div>
+                ) : null}
+              </>
+            ) : null}
             <div className="field">
               <label htmlFor={modeId}>Healing mode</label>
               <select id={modeId} name="mode" defaultValue="safe">
@@ -640,8 +752,23 @@ function EndpointsTab({
               />
             </div>
             <div className="field">
-              <label htmlFor={secretId}>Verification secret (never shown again after saving)</label>
+              <label htmlFor={secretId}>{providerDraft === 'standard_webhooks'
+                ? standardAlgorithm === 'v1' ? 'Current Standard Webhooks secret (whsec_…)': 'Current Standard Webhooks public key (whpk_…)'
+                : 'Verification secret (never shown again after saving)'}</label>
               <input id={secretId} name="secret" type="password" required />
+            </div>
+            {providerDraft === 'standard_webhooks' ? (
+              <div className="field">
+                <label htmlFor="standard-previous-key">Previous key during rotation (optional)</label>
+                <input id="standard-previous-key" name="previousSecret" type="password" />
+              </div>
+            ) : null}
+            <div className="field">
+              <label htmlFor="drift-policy">Golden Schema drift policy</label>
+              <select id="drift-policy" name="driftPolicy" defaultValue="hold">
+                <option value="hold">Hold for review</option>
+                <option value="deliver_original">Deliver original payload with warning headers</option>
+              </select>
             </div>
             <MaskPathsEditor value={newMaskPaths} onChange={setNewMaskPaths} />
             <button type="submit" disabled={creating}>
@@ -706,9 +833,13 @@ function EndpointsTab({
 function EventCard({
   ev,
   onReplay,
+  selected,
+  onSelect,
 }: {
   ev: WebhookEvent
   onReplay: (eventId: string) => Promise<void>
+  selected: boolean
+  onSelect: (eventId: string, selected: boolean) => void
 }) {
   const [attempts, setAttempts] = useState<DeliveryAttempt[] | null>(null)
   const [loadingAttempts, setLoadingAttempts] = useState(false)
@@ -730,7 +861,12 @@ function EventCard({
   return (
     <section className="card">
       <div className="row" style={{ justifyContent: 'space-between' }}>
-        <strong>{ev.provider}</strong>
+        <div className="row">
+          {ev.status === 'dlq' || ev.status === 'drift_detected' ? (
+            <input aria-label={`Select event ${ev.id} for batch replay`} type="checkbox" checked={selected} onChange={(e) => onSelect(ev.id, e.target.checked)} />
+          ) : null}
+          <strong>{ev.provider}</strong>
+        </div>
         <span className={`badge ${ev.status}`}>{ev.status}</span>
       </div>
       <p className="muted">
@@ -788,25 +924,82 @@ function EventCard({
 
 function EventsTab({
   events,
+  nextCursor,
+  query,
+  onQueryChange,
+  onSearch,
+  onLoadMore,
   statusFilter,
   onStatusFilterChange,
   onReplay,
+  onReplayBatch,
 }: {
   events: WebhookEvent[]
+  nextCursor: string | null
+  query: string
+  onQueryChange: (query: string) => void
+  onSearch: () => void
+  onLoadMore: () => Promise<void>
   statusFilter: string
   onStatusFilterChange: (status: string) => void
   onReplay: (eventId: string) => Promise<void>
+  onReplayBatch: (eventIds: string[], dryRun: boolean) => Promise<{
+    dryRun: boolean
+    acceptedCount?: number
+    eligibleCount?: number
+    skippedCount: number
+  }>
 }) {
   const filterId = useId()
+  const searchId = useId()
+  const [selectedIds, setSelectedIds] = useState<string[]>([])
+  const [batchPreview, setBatchPreview] = useState<string | null>(null)
+  const [batchBusy, setBatchBusy] = useState(false)
+  const updateSelection = (id: string, selected: boolean) => {
+    setBatchPreview(null)
+    setSelectedIds((current) => selected
+      ? current.includes(id) || current.length >= 25 ? current : [...current, id]
+      : current.filter((item) => item !== id))
+  }
+  const previewBatch = async () => {
+    setBatchBusy(true)
+    try {
+      const result = await onReplayBatch(selectedIds, true)
+      setBatchPreview(`${result.eligibleCount ?? 0} eligible · ${result.skippedCount} skipped`)
+    } finally {
+      setBatchBusy(false)
+    }
+  }
+  const queueBatch = async () => {
+    setBatchBusy(true)
+    try {
+      const result = await onReplayBatch(selectedIds, false)
+      setBatchPreview(`${result.acceptedCount ?? 0} queued · ${result.skippedCount} skipped`)
+      setSelectedIds([])
+    } finally {
+      setBatchBusy(false)
+    }
+  }
   return (
     <>
       <section className="card">
+        <div className="field">
+          <label htmlFor={searchId}>Search event ID or idempotency key (batch selection max 25)</label>
+          <div className="row">
+            <input id={searchId} value={query} maxLength={255} onChange={(e) => onQueryChange(e.target.value)} />
+            <button type="button" onClick={() => { setSelectedIds([]); setBatchPreview(null); onSearch() }}>Search</button>
+          </div>
+        </div>
         <div className="field" style={{ marginBottom: 0 }}>
           <label htmlFor={filterId}>Status filter</label>
           <select
             id={filterId}
             value={statusFilter}
-            onChange={(e) => onStatusFilterChange(e.target.value)}
+            onChange={(e) => {
+              setSelectedIds([])
+              setBatchPreview(null)
+              onStatusFilterChange(e.target.value)
+            }}
           >
             <option value="">All</option>
             <option value="drift_detected">drift_detected</option>
@@ -817,6 +1010,15 @@ function EventsTab({
             <option value="erased">erased</option>
           </select>
         </div>
+        <div className="row" style={{ marginTop: 12 }}>
+          <button type="button" className="secondary" disabled={!selectedIds.length || batchBusy} onClick={() => void previewBatch()}>
+            Preview batch ({selectedIds.length})
+          </button>
+          <button type="button" disabled={!selectedIds.length || batchBusy || !batchPreview} onClick={() => void queueBatch()}>
+            Queue eligible events
+          </button>
+          {batchPreview ? <span className="muted" aria-live="polite">{batchPreview}</span> : null}
+        </div>
       </section>
       {events.length === 0 ? (
         <section className="card">
@@ -825,10 +1027,13 @@ function EventsTab({
       ) : (
         <div className="card-grid">
           {events.map((ev) => (
-            <EventCard key={ev.id} ev={ev} onReplay={onReplay} />
+            <EventCard key={ev.id} ev={ev} onReplay={onReplay} selected={selectedIds.includes(ev.id)} onSelect={updateSelection} />
           ))}
         </div>
       )}
+      {nextCursor ? <div className="row" style={{ justifyContent: 'center', marginTop: 16 }}>
+        <button type="button" className="secondary" onClick={() => void onLoadMore()}>Load more events</button>
+      </div> : null}
     </>
   )
 }
@@ -981,19 +1186,34 @@ export function App() {
   const [tab, setTab] = useState<Tab>('endpoints')
   const [endpoints, setEndpoints] = useState<Endpoint[]>([])
   const [events, setEvents] = useState<WebhookEvent[]>([])
+  const [eventsNextCursor, setEventsNextCursor] = useState<string | null>(null)
   const [rules, setRules] = useState<HealingRule[]>([])
   const [statusFilter, setStatusFilter] = useState('')
+  const [eventQuery, setEventQuery] = useState('')
   const [notice, setNotice] = useState<{ text: string; isError: boolean } | null>(null)
 
-  const refreshData = async (filterStatus = statusFilter) => {
+  const refreshData = async (filterStatus = statusFilter, query = eventQuery) => {
     const [epRes, evRes, ruleRes] = await Promise.all([
       api.listEndpoints(),
-      api.listEvents(filterStatus || undefined),
+      api.listEvents({ status: filterStatus || undefined, query: query || undefined, limit: 50 }),
       api.listRules(),
     ])
     setEndpoints(epRes.endpoints)
     setEvents(evRes.events)
+    setEventsNextCursor(evRes.nextCursor)
     setRules(ruleRes.rules)
+  }
+
+  const loadMoreEvents = async () => {
+    if (!eventsNextCursor) return
+    const page = await api.listEvents({
+      status: statusFilter || undefined,
+      query: eventQuery || undefined,
+      cursor: eventsNextCursor,
+      limit: 50,
+    })
+    setEvents((current) => [...current, ...page.events])
+    setEventsNextCursor(page.nextCursor)
   }
 
   useEffect(() => {
@@ -1062,6 +1282,7 @@ export function App() {
                   setUser(null)
                   setEndpoints([])
                   setEvents([])
+                  setEventsNextCursor(null)
                   setRules([])
                 })
               }}
@@ -1095,11 +1316,22 @@ export function App() {
         ) : null}
 
         {tab === 'endpoints' ? (
-          <EndpointsTab endpoints={endpoints} onChanged={refreshData} onMessage={showMessage} />
+          <EndpointsTab
+            endpoints={endpoints}
+            user={user}
+            onUserChanged={setUser}
+            onChanged={refreshData}
+            onMessage={showMessage}
+          />
         ) : null}
         {tab === 'events' ? (
           <EventsTab
             events={events}
+            nextCursor={eventsNextCursor}
+            query={eventQuery}
+            onQueryChange={(next) => setEventQuery(next)}
+            onSearch={() => void refreshData(statusFilter, eventQuery)}
+            onLoadMore={loadMoreEvents}
             statusFilter={statusFilter}
             onStatusFilterChange={(next) => {
               setStatusFilter(next)
@@ -1113,6 +1345,11 @@ export function App() {
               } catch (err) {
                 showMessage(err instanceof Error ? err.message : 'Replay failed', true)
               }
+            }}
+            onReplayBatch={async (eventIds, dryRun) => {
+              const result = await api.replayBatch(eventIds, dryRun)
+              if (!dryRun) await refreshData()
+              return result
             }}
           />
         ) : null}
@@ -1149,6 +1386,7 @@ export function App() {
               setUser(null)
               setEndpoints([])
               setEvents([])
+              setEventsNextCursor(null)
               setRules([])
               showMessage('Your account and personal data have been erased.')
             }}

@@ -12,6 +12,7 @@ export interface DeliveryResponse {
   statusCode: number | null
   errorCode: string | null
   durationMs: number
+  retryAfter?: string | null
 }
 
 export const MAX_RESPONSE_BYTES = 16 * 1024
@@ -23,6 +24,7 @@ const MAX_FORWARDED_HEADER_LENGTH = 512
 const FORWARDED_METADATA_HEADERS = new Set([
   'x-request-id',
   'x-idempotency-key',
+  'webhook-id',
   'x-shopify-topic',
   'x-shopify-shop-domain',
   'x-shopify-webhook-id',
@@ -34,6 +36,7 @@ export type FinishDeliveryFn = (
   statusCode: number | null,
   errorCode: string | null,
   completedCleanly?: boolean,
+  retryAfter?: string | null,
 ) => void
 
 export function consumeDeliveryResponse(
@@ -83,14 +86,14 @@ export function consumeDeliveryResponse(
       return
     }
     if (statusCode >= 300 && statusCode < 400) {
-      finish(statusCode, 'redirect_blocked', false)
+      finish(statusCode, 'redirect_blocked', false, res.headers['retry-after']?.toString() ?? null)
       return
     }
     if (statusCode >= 200 && statusCode < 300) {
-      finish(statusCode, null, true)
+      finish(statusCode, null, true, res.headers['retry-after']?.toString() ?? null)
       return
     }
-    finish(statusCode, `http_${statusCode}`, false)
+    finish(statusCode, `http_${statusCode}`, false, res.headers['retry-after']?.toString() ?? null)
   })
 
   res.on('close', () => {
@@ -244,8 +247,10 @@ export function buildDeliveryHeaders(input: {
   contentType: string
   bodyLength: number
   eventId: string
+  idempotencyKey?: string | null
   safeHeaders?: Record<string, string>
   targetSecret?: string
+  driftContext?: { severity: 'critical' | 'high' | 'low'; driftId: string }
 }): Record<string, string | number> {
   const headers: Record<string, string | number> = {}
   if (input.safeHeaders) {
@@ -260,8 +265,16 @@ export function buildDeliveryHeaders(input: {
   }
   headers['content-type'] = input.contentType
   headers['content-length'] = input.bodyLength
-  headers['user-agent'] = 'DriftHeal-Proxy/0.2'
+  headers['user-agent'] = 'DriftHeal-Proxy/0.4.0'
   headers['x-driftheal-event-id'] = input.eventId
+  if (input.idempotencyKey && /^[\x20-\x7e]{1,255}$/.test(input.idempotencyKey)) {
+    headers['x-idempotency-key'] = input.idempotencyKey
+  }
+  if (input.driftContext) {
+    headers['x-driftheal-mode'] = 'deliver_original'
+    headers['x-driftheal-drift-severity'] = input.driftContext.severity
+    headers['x-driftheal-drift-id'] = input.driftContext.driftId
+  }
   if (input.targetSecret) {
     headers['x-driftheal-target-secret'] = input.targetSecret
   }
@@ -273,10 +286,12 @@ export async function deliverWebhookSafely(input: {
   body: Uint8Array
   contentType: string
   eventId: string
+  idempotencyKey?: string | null
   safeHeaders?: Record<string, string>
   targetSecret?: string
   timeoutMs?: number
   policy?: TargetUrlPolicy
+  driftContext?: { severity: 'critical' | 'high' | 'low'; driftId: string }
 }): Promise<DeliveryResponse> {
   const start = Date.now()
   const syntax = validateTargetUrlSyntax(input.targetUrl, input.policy)
@@ -298,8 +313,10 @@ export async function deliverWebhookSafely(input: {
     contentType: input.contentType,
     bodyLength: input.body.byteLength,
     eventId: input.eventId,
+    idempotencyKey: input.idempotencyKey,
     safeHeaders: input.safeHeaders,
     targetSecret: input.targetSecret,
+    driftContext: input.driftContext,
   })
 
   const isHttps = syntax.url.protocol === 'https:'
@@ -307,7 +324,7 @@ export async function deliverWebhookSafely(input: {
 
   return new Promise<DeliveryResponse>((resolve) => {
     let settled = false
-    const finish: FinishDeliveryFn = (statusCode, errorCode, completedCleanly = false) => {
+    const finish: FinishDeliveryFn = (statusCode, errorCode, completedCleanly = false, retryAfter = null) => {
       if (settled) return
       settled = true
       const ok =
@@ -316,7 +333,7 @@ export async function deliverWebhookSafely(input: {
         statusCode !== null &&
         statusCode >= 200 &&
         statusCode < 300
-      resolve({ ok, statusCode, errorCode, durationMs: Date.now() - start })
+      resolve({ ok, statusCode, errorCode, durationMs: Date.now() - start, retryAfter })
     }
 
     const bareHost = syntax.url.hostname.replace(/^\[|\]$/g, '')

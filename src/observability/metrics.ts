@@ -18,6 +18,7 @@ export class MetricsRegistry {
   private readonly counters = new Map<string, number>()
   private readonly histograms = new Map<string, HistogramState>()
   private queueDepth = 0
+  private deadLetterDepth = 0
 
   incCounter(name: string, labels?: Record<string, string>, delta = 1): void {
     const key = formatMetricKey(name, labels)
@@ -52,6 +53,10 @@ export class MetricsRegistry {
     this.queueDepth = Math.max(0, Math.floor(Number.isFinite(depth) ? depth : 0))
   }
 
+  setDeadLetterDepth(depth: number): void {
+    this.deadLetterDepth = Math.max(0, Math.floor(Number.isFinite(depth) ? depth : 0))
+  }
+
   getHistogramSnapshot(name: string): { count: number; sum: number } {
     const state = this.histograms.get(name)
     return state ? { count: state.count, sum: state.sum } : { count: 0, sum: 0 }
@@ -62,6 +67,9 @@ export class MetricsRegistry {
       '# HELP driftheal_queue_depth Number of events waiting to be processed or retried.',
       '# TYPE driftheal_queue_depth gauge',
       `driftheal_queue_depth ${this.queueDepth}`,
+      '# HELP driftheal_dlq_depth Number of events waiting in the dead-letter queue.',
+      '# TYPE driftheal_dlq_depth gauge',
+      `driftheal_dlq_depth ${this.deadLetterDepth}`,
     ]
 
     const sortedCounters = Array.from(this.counters.entries()).sort(([a], [b]) => a.localeCompare(b))
@@ -92,6 +100,7 @@ export class MetricsRegistry {
     this.counters.clear()
     this.histograms.clear()
     this.queueDepth = 0
+    this.deadLetterDepth = 0
   }
 }
 

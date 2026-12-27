@@ -146,7 +146,12 @@ if (maintenanceMode) {
           notifyDrift,
         })
         hasImmediateWork = result.processed > 0
-        defaultMetrics.setQueueDepth(result.retrying)
+        const [queueDepth, deadLetterDepth] = await Promise.all([
+          store.countQueueEvents(),
+          store.countDlqEvents(),
+        ])
+        defaultMetrics.setQueueDepth(queueDepth)
+        defaultMetrics.setDeadLetterDepth(deadLetterDepth)
         if (!hasImmediateWork) {
           const nextAt = await store.findNextDueEventAt(new Date().toISOString())
           if (nextAt) {

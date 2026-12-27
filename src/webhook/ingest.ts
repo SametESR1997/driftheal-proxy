@@ -28,7 +28,7 @@ export interface NewWebhookEvent {
 }
 
 export interface WebhookStore {
-  saveEvent(event: NewWebhookEvent): Promise<{ outcome: 'stored' | 'duplicate'; eventId: string }>
+  saveEvent(event: NewWebhookEvent): Promise<{ outcome: 'stored' | 'duplicate' | 'conflict'; eventId: string }>
 }
 
 export interface IngestInput {
@@ -42,6 +42,7 @@ export interface IngestInput {
 export type IngestResult =
   | { status: 202; body: { status: 'accepted'; eventId: string } }
   | { status: 200; body: { status: 'duplicate'; eventId: string } }
+  | { status: 409; body: { status: 'error'; reason: 'idempotency_conflict' } }
   | {
       status: 400 | 401 | 404 | 413 | 500 | 503
       body: { status: 'error'; reason: string }
@@ -55,7 +56,9 @@ function extractIdempotencyKey(
   const fromHeader = (
     provider === 'shopify'
       ? headers.get('x-shopify-webhook-id')
-      : headers.get('x-idempotency-key')
+      : provider === 'standard_webhooks'
+        ? headers.get('webhook-id')
+        : headers.get('x-idempotency-key')
   )?.trim()
   if (fromHeader && fromHeader.length > 0 && fromHeader.length <= MAX_IDEMPOTENCY_KEY_LENGTH) {
     return fromHeader
@@ -122,6 +125,9 @@ export async function ingestWebhook(input: IngestInput): Promise<IngestResult> {
     const saved = await store.saveEvent(event)
     if (saved.outcome === 'duplicate') {
       return { status: 200, body: { status: 'duplicate', eventId: saved.eventId } }
+    }
+    if (saved.outcome === 'conflict') {
+      return { status: 409, body: { status: 'error', reason: 'idempotency_conflict' } }
     }
     return { status: 202, body: { status: 'accepted', eventId: saved.eventId } }
   } catch {

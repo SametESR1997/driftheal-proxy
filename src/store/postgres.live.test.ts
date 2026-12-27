@@ -28,6 +28,9 @@ describe('PostgresStore live integration', { skip: !databaseUrl && !requireLiveP
         name: 'Bob PG',
         passwordHash: 'salt:hash',
       })
+      assert.equal(userA.failOpenEnabled, true)
+      assert.equal((await store.updateUserFailOpenEnabled(userA.id, false))?.failOpenEnabled, false)
+      assert.equal((await store.updateUserFailOpenEnabled(userA.id, true))?.failOpenEnabled, true)
 
       assert.equal(await store.findEndpointById('not-a-uuid'), null)
       assert.equal(await store.findEventForOwner('not-a-uuid', userA.id), null)
@@ -99,6 +102,21 @@ describe('PostgresStore live integration', { skip: !databaseUrl && !requireLiveP
       assert.equal(duplicates.length, 4)
       const eventId = stored[0].eventId
       assert.ok(raceResults.every((r) => r.eventId === eventId))
+      const conflictBody = new TextEncoder().encode('{"id":"evt_race_1","total_amount":43}')
+      const conflict = await store.saveEvent({
+        endpointId: endpoint.id,
+        ownerId: userA.id,
+        provider: 'stripe',
+        idempotencyKey: `idem-${suffix}`,
+        contentType: 'application/json',
+        safeHeaders: {},
+        rawBody: conflictBody,
+        rawBodySha256: sha256Hex(conflictBody),
+        authMethod: 'shared_secret',
+        receivedAtIso,
+      })
+      assert.equal(conflict.outcome, 'conflict')
+      assert.equal((await store.listEventsForOwner(userA.id, { query: `idem-${suffix}` })).length, 1)
 
       // Verify PostgreSQL holds ciphertext only, never plaintext.
       const rawDbRow = await pool.query(
@@ -128,6 +146,15 @@ describe('PostgresStore live integration', { skip: !databaseUrl && !requireLiveP
       assert.equal(await store.renewEventLease(eventId, activeOwner, claimNowIso, 30_000), true)
       assert.equal(await store.renewEventLeases([eventId], activeOwner, claimNowIso, 30_000), 1)
       assert.ok(await store.findNextDueEventAt(claimNowIso))
+      assert.ok(await store.countQueueEvents() >= 1)
+      assert.ok(await store.countDlqEvents() >= 0)
+      await store.updateEvent(eventId, {
+        status: 'delivered',
+        expectedLeaseGeneration: (w1[0] ?? w2[0]).leaseGeneration,
+        expectedLeaseOwner: activeOwner,
+        expectedLeaseAtIso: new Date(Date.parse(claimNowIso) + 31_000).toISOString(),
+      })
+      assert.equal((await store.findEventById(eventId))?.status, 'accepted')
 
       // Atomic password reset attempt counter caps parallel guesses at 5.
       await store.createPasswordResetCode({
@@ -173,6 +200,14 @@ describe('PostgresStore live integration', { skip: !databaseUrl && !requireLiveP
         1,
       )
       assert.equal((await store.findEventById(eventId))?.status, 'accepted')
+
+      await store.updateEvent(eventId, { status: 'drift_detected', leaseExpiresAtIso: null, leaseOwner: null })
+      const queued = await Promise.all([
+        store.queueEventForReplay(eventId, userA.id, afterLeaseIso, ['dlq', 'drift_detected']),
+        store.queueEventForReplay(eventId, userA.id, afterLeaseIso, ['dlq', 'drift_detected']),
+      ])
+      assert.equal(queued.filter((outcome) => outcome === 'queued').length, 1)
+      assert.equal(queued.filter((outcome) => outcome === 'not_replayable').length, 1)
 
       const [r1, r2] = await Promise.all([
         store.claimEventForReplay(eventId, userA.id, afterLeaseIso, 30_000, 'replay-a'),

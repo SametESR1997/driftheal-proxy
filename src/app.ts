@@ -1,4 +1,4 @@
-import { randomInt } from 'node:crypto'
+import { createHmac, randomInt } from 'node:crypto'
 import { Hono } from 'hono'
 import { bodyLimit } from 'hono/body-limit'
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie'
@@ -39,16 +39,22 @@ import { defaultLogger, sanitizeErrorCode, type Logger } from './observability/l
 import { defaultMetrics, type MetricsRegistry } from './observability/metrics.ts'
 import type { DriftHealStore, EndpointMode, EndpointRecord, EventStatus, WebhookEventRecord } from './store/types.ts'
 import { runSafeJsonataTransform } from './transform/jsonata.ts'
-import { safeEqual, type EndpointAuthConfig, type Provider } from './webhook/auth.ts'
+import {
+  isValidStandardWebhooksConfig,
+  safeEqual,
+  type EndpointAuthConfig,
+  type Provider,
+} from './webhook/auth.ts'
 import { DEFAULT_MAX_BODY_BYTES, ingestWebhook } from './webhook/ingest.ts'
 import { maskForLogOrAi, validateMaskPaths } from './webhook/mask.ts'
+import { APP_VERSION } from './version.ts'
 
 const SESSION_COOKIE = 'dh_session'
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000
 const RESET_CODE_TTL_MS = 10 * 60 * 1000
 const RESET_CODE_MAX_ATTEMPTS = 5
 const RESET_CODE_RE = /^\d{6}$/
-const VALID_PROVIDERS = new Set<Provider>(['custom', 'n8n', 'make', 'zapier', 'shopify', 'stripe'])
+const VALID_PROVIDERS = new Set<Provider>(['custom', 'n8n', 'make', 'zapier', 'shopify', 'stripe', 'standard_webhooks'])
 const VALID_MODES = new Set<EndpointMode>(['safe', 'auto_heal'])
 const VALID_EVENT_STATUSES = new Set<EventStatus>([
   'accepted',
@@ -60,6 +66,31 @@ const VALID_EVENT_STATUSES = new Set<EventStatus>([
   'dlq',
   'erased',
 ])
+
+const EVENT_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+function encodeEventCursor(ownerId: string, receivedAtIso: string, id: string, key: Buffer): string {
+  const payload = Buffer.from(JSON.stringify({ ownerId, receivedAtIso, id })).toString('base64url')
+  const signature = createHmac('sha256', key).update(payload).digest('base64url')
+  return `${payload}.${signature}`
+}
+
+function decodeEventCursor(value: string, ownerId: string, key: Buffer): { receivedAtIso: string; id: string } | null {
+  if (value.length > 2048) return null
+  const [payload, signature, extra] = value.split('.')
+  if (!payload || !signature || extra !== undefined) return null
+  const expected = createHmac('sha256', key).update(payload).digest('base64url')
+  if (!safeEqual(signature, expected)) return null
+  try {
+    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as Record<string, unknown>
+    if (parsed.ownerId !== ownerId || typeof parsed.receivedAtIso !== 'string' ||
+        typeof parsed.id !== 'string' || !EVENT_ID_RE.test(parsed.id) ||
+        !Number.isFinite(Date.parse(parsed.receivedAtIso))) return null
+    return { receivedAtIso: new Date(parsed.receivedAtIso).toISOString(), id: parsed.id }
+  } catch {
+    return null
+  }
+}
 
 export interface AppConfig {
   store: DriftHealStore
@@ -94,7 +125,18 @@ type AppEnv = {
   }
 }
 
-function sanitizeEndpoint(ep: EndpointRecord) {
+function sanitizeEndpoint(ep: EndpointRecord, masterKey?: Buffer, previousMasterKeys: Buffer[] = []) {
+  let standardAuth: Partial<{ algorithm: 'v1' | 'v2a'; endpointId: string }> = {}
+  if (ep.authType === 'standard_webhooks' && ep.authConfigEncrypted && masterKey) {
+    try {
+      const auth = JSON.parse(decryptSecretWithKeyRing(ep.authConfigEncrypted, masterKey, previousMasterKeys)) as {
+        algorithm?: 'v1' | 'v2a'; endpointId?: string
+      }
+      standardAuth = { algorithm: auth.algorithm, endpointId: auth.endpointId }
+    } catch {
+      standardAuth = {}
+    }
+  }
   return {
     id: ep.id,
     name: ep.name,
@@ -103,10 +145,13 @@ function sanitizeEndpoint(ep: EndpointRecord) {
     targetUrl: ep.targetUrl,
     authType: ep.authType,
     authConfigured: Boolean(ep.authConfigEncrypted),
+    authAlgorithm: standardAuth.algorithm,
+    authEndpointId: standardAuth.endpointId,
     targetSecretConfigured: Boolean(ep.targetSecretEncrypted),
     mode: ep.mode,
     goldenSchema: ep.goldenSchema,
     maskPaths: ep.maskPaths ?? [],
+    driftPolicy: ep.driftPolicy ?? 'hold',
     active: ep.active,
     retentionDays: ep.retentionDays,
     maxBodyBytes: ep.maxBodyBytes,
@@ -191,6 +236,23 @@ function parseAuthInput(input: unknown): EndpointAuthConfig | null {
             ? Math.floor(raw.toleranceSec)
             : undefined,
       }
+    case 'standard_webhooks': {
+      if (raw.algorithm !== 'v1' && raw.algorithm !== 'v2a') return null
+      if (typeof raw.currentKey !== 'string') return null
+      if (raw.previousKeys !== undefined &&
+          (!Array.isArray(raw.previousKeys) || raw.previousKeys.some((key) => typeof key !== 'string'))) return null
+      const config: Extract<EndpointAuthConfig, { type: 'standard_webhooks' }> = {
+        type: 'standard_webhooks',
+        algorithm: raw.algorithm,
+        currentKey: raw.currentKey,
+        previousKeys: Array.isArray(raw.previousKeys) && raw.previousKeys.every((key) => typeof key === 'string')
+          ? raw.previousKeys as string[]
+          : undefined,
+        endpointId: typeof raw.endpointId === 'string' ? raw.endpointId : undefined,
+        toleranceSec: typeof raw.toleranceSec === 'number' ? raw.toleranceSec : undefined,
+      }
+      return isValidStandardWebhooksConfig(config) ? config : null
+    }
     default:
       return null
   }
@@ -231,6 +293,8 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
     maxRequests: config.webhookRateLimitMax ?? 120,
     nowMs,
   })
+  const replayBatchRateLimit = createRateLimiter({ windowMs: 60_000, maxRequests: 5, nowMs })
+  const replayEventsRateLimit = createRateLimiter({ windowMs: 60_000, maxRequests: 100, nowMs })
   const telegramRateLimit = createRateLimiter({
     windowMs: 60_000,
     maxRequests: 60,
@@ -294,7 +358,7 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
     return c.json({ status: 'error', reason: 'internal_error' }, 500)
   })
 
-  app.get('/health', (c) => c.json({ status: 'ok' }))
+  app.get('/health', (c) => c.json({ status: 'ok', version: APP_VERSION }))
 
   if (config.maintenanceMode) {
     app.all('*', (c) => {
@@ -389,6 +453,18 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
         store,
         nowMs: nowMs(),
       })
+
+      if (result.status === 409) {
+        metrics.incCounter('driftheal_idempotency_conflicts_total', { provider: record.provider })
+        logger.warn({
+          component: 'webhook',
+          operation: 'idempotency_conflict',
+          requestId: c.get('requestId'),
+          outcome: 'rejected',
+          errorCode: 'idempotency_conflict',
+          meta: { provider: record.provider, endpointId: record.id },
+        })
+      }
 
       if (result.status === 202 || result.status === 200) {
         metrics.incCounter('driftheal_webhooks_received_total', {
@@ -566,6 +642,7 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
 
   api.get('/config', (c) =>
     c.json({
+      appVersion: APP_VERSION,
       turnstileSiteKey: config.turnstile?.siteKey ?? null,
       passwordResetEnabled: Boolean(config.sendPasswordResetEmail),
     }),
@@ -620,7 +697,7 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
       path: '/',
       maxAge: Math.floor(SESSION_TTL_MS / 1000),
     })
-    return c.json({ user: { id: user.id, name: user.name, email: user.email } }, 201)
+    return c.json({ user: { id: user.id, name: user.name, email: user.email, failOpenEnabled: user.failOpenEnabled } }, 201)
   })
 
   api.post('/auth/login', async (c) => {
@@ -648,7 +725,7 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
       path: '/',
       maxAge: Math.floor(SESSION_TTL_MS / 1000),
     })
-    return c.json({ user: { id: user.id, name: user.name, email: user.email } })
+    return c.json({ user: { id: user.id, name: user.name, email: user.email, failOpenEnabled: user.failOpenEnabled } })
   })
 
   api.post('/auth/forgot-password', async (c) => {
@@ -753,10 +830,25 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
     return
   })
 
+  api.patch('/settings/fail-open', async (c) => {
+    const body = await readJsonBody(c)
+    if (typeof body?.enabled !== 'boolean') return c.json({ error: 'invalid_enabled' }, 400)
+    const updated = await store.updateUserFailOpenEnabled(c.var.userId, body.enabled)
+    if (!updated) return c.json({ error: 'not_found' }, 404)
+    await store.recordAudit({
+      userRef: sha256Hex(c.var.userId),
+      action: 'settings.fail_open_changed',
+      resourceType: 'user_settings',
+      resourceId: c.var.userId,
+      metadata: { enabled: updated.failOpenEnabled },
+    })
+    return c.json({ failOpenEnabled: updated.failOpenEnabled })
+  })
+
   api.get('/auth/me', async (c) => {
     const user = await store.findUserById(c.var.userId)
     if (!user || user.erasedAtIso) return c.json({ error: 'unauthorized' }, 401)
-    return c.json({ user: { id: user.id, name: user.name, email: user.email } })
+    return c.json({ user: { id: user.id, name: user.name, email: user.email, failOpenEnabled: user.failOpenEnabled } })
   })
 
   api.delete('/privacy/account', async (c) => {
@@ -777,7 +869,7 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
 
   api.get('/endpoints', async (c) => {
     const endpoints = await store.listEndpointsByOwner(c.var.userId)
-    return c.json({ endpoints: endpoints.map(sanitizeEndpoint) })
+    return c.json({ endpoints: endpoints.map((ep) => sanitizeEndpoint(ep, masterKey, previousMasterKeys)) })
   })
 
   api.post('/endpoints', async (c) => {
@@ -786,6 +878,7 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
     const provider = body?.provider as Provider
     const targetUrl = typeof body?.targetUrl === 'string' ? body.targetUrl.trim() : ''
     const mode = (body?.mode as EndpointMode | undefined) ?? 'safe'
+    const driftPolicy = body?.driftPolicy === undefined ? 'hold' : body.driftPolicy
     const auth = parseAuthInput(body?.auth)
     const targetSecret = typeof body?.targetSecret === 'string' && body.targetSecret ? body.targetSecret : null
     const retentionDays =
@@ -793,7 +886,9 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
         ? Math.floor(body.retentionDays)
         : 30
 
-    if (!name || !VALID_PROVIDERS.has(provider) || !VALID_MODES.has(mode) || !auth) {
+    if (!name || !VALID_PROVIDERS.has(provider) || !VALID_MODES.has(mode) || !auth ||
+        (driftPolicy !== 'hold' && driftPolicy !== 'deliver_original') ||
+        (provider === 'standard_webhooks') !== (auth.type === 'standard_webhooks')) {
       return c.json({ error: 'invalid_endpoint' }, 400)
     }
     const urlCheck = validateTargetUrlSyntax(targetUrl, config.urlPolicy)
@@ -828,6 +923,7 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
       maskPaths,
       retentionDays,
       maxBodyBytes: DEFAULT_MAX_BODY_BYTES,
+      driftPolicy,
     })
     await store.recordAudit({
       userRef: sha256Hex(c.var.userId),
@@ -835,7 +931,7 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
       resourceType: 'endpoint',
       resourceId: endpoint.id,
     })
-    return c.json({ endpoint: sanitizeEndpoint(endpoint) }, 201)
+    return c.json({ endpoint: sanitizeEndpoint(endpoint, masterKey, previousMasterKeys) }, 201)
   })
 
   api.patch('/endpoints/:id', async (c) => {
@@ -867,16 +963,35 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
       if (!checked.ok) return c.json({ error: checked.reason }, 400)
       patch.maskPaths = checked.paths
     }
+    if (body.driftPolicy !== undefined) {
+      if (body.driftPolicy !== 'hold' && body.driftPolicy !== 'deliver_original') {
+        return c.json({ error: 'invalid_drift_policy' }, 400)
+      }
+      patch.driftPolicy = body.driftPolicy
+    }
     if (body.auth !== undefined) {
+      const existingEndpoint = await store.findEndpointForOwner(c.req.param('id'), c.var.userId)
+      if (!existingEndpoint) return c.json({ error: 'not_found' }, 404)
       const auth = parseAuthInput(body.auth)
-      if (!auth) return c.json({ error: 'invalid_auth' }, 400)
+      if (!auth || (existingEndpoint.provider === 'standard_webhooks') !== (auth.type === 'standard_webhooks')) {
+        return c.json({ error: 'invalid_auth' }, 400)
+      }
       patch.authType = auth.type
       patch.authConfigEncrypted = encryptSecret(JSON.stringify(auth), masterKey)
     }
 
     const updated = await store.updateEndpoint(c.req.param('id'), c.var.userId, patch)
     if (!updated) return c.json({ error: 'not_found' }, 404)
-    return c.json({ endpoint: sanitizeEndpoint(updated) })
+    if (patch.driftPolicy !== undefined) {
+      await store.recordAudit({
+        userRef: sha256Hex(c.var.userId),
+        action: 'endpoint.drift_policy_changed',
+        resourceType: 'endpoint',
+        resourceId: updated.id,
+        metadata: { driftPolicy: updated.driftPolicy },
+      })
+    }
+    return c.json({ endpoint: sanitizeEndpoint(updated, masterKey, previousMasterKeys) })
   })
 
   api.delete('/endpoints/:id', async (c) => {
@@ -906,17 +1021,57 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
   api.get('/events', async (c) => {
     const endpointId = c.req.query('endpointId')
     const rawStatus = c.req.query('status')
-    const status = rawStatus && VALID_EVENT_STATUSES.has(rawStatus as EventStatus)
-      ? (rawStatus as EventStatus)
-      : undefined
+    if (rawStatus && !VALID_EVENT_STATUSES.has(rawStatus as EventStatus)) {
+      return c.json({ error: 'invalid_status' }, 400)
+    }
+    const status = rawStatus as EventStatus | undefined
+    const provider = c.req.query('provider')
+    if (provider && !VALID_PROVIDERS.has(provider as Provider)) return c.json({ error: 'invalid_provider' }, 400)
+    const query = c.req.query('q')?.trim()
+    if (query && query.length > 255) return c.json({ error: 'query_too_long' }, 400)
+    const parseDate = (value: string | undefined) => {
+      if (!value) return null
+      const parsed = Date.parse(value)
+      return Number.isFinite(parsed) ? new Date(parsed).toISOString() : null
+    }
+    const fromRaw = c.req.query('from')
+    const toRaw = c.req.query('to')
+    const from = parseDate(fromRaw)
+    const to = parseDate(toRaw)
+    if ((fromRaw && !from) || (toRaw && !to)) return c.json({ error: 'invalid_date' }, 400)
+    const rawLimit = c.req.query('limit')
+    const limit = rawLimit === undefined ? 50 : Number(rawLimit)
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) return c.json({ error: 'invalid_limit' }, 400)
+    const cursorValue = c.req.query('cursor')
+    const cursor = cursorValue ? decodeEventCursor(cursorValue, c.var.userId, masterKey) : undefined
+    if (cursorValue && !cursor) return c.json({ error: 'invalid_cursor' }, 400)
     const [events, endpoints] = await Promise.all([
-      store.listEventsForOwner(c.var.userId, { endpointId, status }),
+      store.listEventsForOwner(c.var.userId, {
+        endpointId, status, provider, from: from ?? undefined, to: to ?? undefined,
+        query: query || undefined, cursor: cursor ?? undefined, limit: limit + 1,
+      }),
       store.listEndpointsByOwner(c.var.userId),
     ])
     const maskByEndpoint = new Map(endpoints.map((ep) => [ep.id, ep.maskPaths ?? []]))
+    const hasMore = events.length > limit
+    const page = events.slice(0, limit)
+    const last = page.at(-1)
     return c.json({
-      events: events.map((ev) => sanitizeEvent(ev, maskByEndpoint.get(ev.endpointId) ?? [])),
+      events: page.map((ev) => sanitizeEvent(ev, maskByEndpoint.get(ev.endpointId) ?? [])),
+      nextCursor: hasMore && last
+        ? encodeEventCursor(c.var.userId, last.receivedAtIso, last.id, masterKey)
+        : null,
     })
+  })
+
+  api.get('/events/:id', async (c) => {
+    const event = await store.findEventForOwner(c.req.param('id'), c.var.userId)
+    if (!event) return c.json({ error: 'not_found' }, 404)
+    const [endpoint, attempts] = await Promise.all([
+      store.findEndpointForOwner(event.endpointId, c.var.userId),
+      store.listDeliveryAttempts(event.id),
+    ])
+    return c.json({ event: sanitizeEvent(event, endpoint?.maskPaths ?? []), attempts })
   })
 
   api.get('/events/:id/attempts', async (c) => {
@@ -924,6 +1079,76 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
     if (!event) return c.json({ error: 'not_found' }, 404)
     const attempts = await store.listDeliveryAttempts(event.id)
     return c.json({ attempts })
+  })
+
+  api.post('/events/replay-batch', async (c) => {
+    const body = await readJsonBody(c)
+    if (!body || !Array.isArray(body.eventIds) || body.eventIds.length < 1 || body.eventIds.length > 25 ||
+        body.eventIds.some((id) => typeof id !== 'string' || !EVENT_ID_RE.test(id)) ||
+        (body.dryRun !== undefined && typeof body.dryRun !== 'boolean')) {
+      return c.json({ error: 'invalid_replay_batch' }, 400)
+    }
+    const eventIds = [...new Set(body.eventIds as string[])]
+    const batchLimit = replayBatchRateLimit('replay_batch', c.var.userId)
+    const eventLimit = replayEventsRateLimit('replay_events', c.var.userId, eventIds.length)
+    if (!batchLimit.allowed || !eventLimit.allowed) {
+      const retryAfter = Math.max(batchLimit.retryAfterSec, eventLimit.retryAfterSec)
+      c.header('Retry-After', String(retryAfter))
+      return c.json({ error: 'rate_limited' }, 429)
+    }
+    const nowIso = new Date(nowMs()).toISOString()
+    if (body.dryRun) {
+      const preview = await Promise.all(eventIds.map(async (id) => {
+        const event = await store.findEventForOwner(id, c.var.userId)
+        if (!event) return { eventId: id, outcome: 'skipped', reason: 'not_found' }
+        if (event.status === 'erased' || event.rawBody.byteLength === 0) {
+          return { eventId: id, outcome: 'skipped', reason: 'erased' }
+        }
+        if (event.leaseExpiresAtIso && event.leaseExpiresAtIso > nowIso) {
+          return { eventId: id, outcome: 'skipped', reason: 'busy' }
+        }
+        if (event.status !== 'dlq' && event.status !== 'drift_detected') {
+          return { eventId: id, outcome: 'skipped', reason: 'not_replayable' }
+        }
+        return { eventId: id, outcome: 'eligible' }
+      }))
+      await store.recordAudit({
+        userRef: sha256Hex(c.var.userId),
+        action: 'event.replay_batch_dry_run',
+        resourceType: 'webhook_event_batch',
+        resourceId: c.var.userId,
+        metadata: { eventIds },
+      })
+      return c.json({
+        dryRun: true,
+        eligibleCount: preview.filter((item) => item.outcome === 'eligible').length,
+        skippedCount: preview.filter((item) => item.outcome === 'skipped').length,
+        events: preview,
+      })
+    }
+    const results = await Promise.all(eventIds.map(async (eventId) => ({
+      eventId,
+      outcome: await store.queueEventForReplay(eventId, c.var.userId, nowIso, ['dlq', 'drift_detected']),
+    })))
+    const queuedEventIds = results.filter((item) => item.outcome === 'queued').map((item) => item.eventId)
+    const skippedCount = results.length - queuedEventIds.length
+    if (queuedEventIds.length > 0) {
+      await store.recordAudit({
+        userRef: sha256Hex(c.var.userId),
+        action: 'event.replay_batch_queued',
+        resourceType: 'webhook_event_batch',
+        resourceId: c.var.userId,
+        metadata: { eventIds: queuedEventIds, skippedCount },
+      })
+      metrics.incCounter('driftheal_replay_batches_total', { outcome: 'queued' })
+      config.onEventAccepted?.()
+    }
+    return c.json({
+      dryRun: false,
+      acceptedCount: queuedEventIds.length,
+      skippedCount,
+      events: results,
+    })
   })
 
   api.post('/events/:id/replay', async (c) => {

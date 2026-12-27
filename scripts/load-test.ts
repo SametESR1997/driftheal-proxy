@@ -10,6 +10,7 @@
  *   DATABASE_URL=postgresql://... node scripts/load-test.ts --smoke
  */
 import { performance } from 'node:perf_hooks'
+import { createHash, createHmac, generateKeyPairSync, sign } from 'node:crypto'
 import pg from 'pg'
 import { createApp } from '../src/app.ts'
 import { createPayloadKeyRing } from '../src/crypto/payload.ts'
@@ -186,6 +187,72 @@ async function main() {
       if (i % 20 === 0) sampleMem()
     })
     reports.push(summarize('webhook_ingestion', ingestDurations, ingestOk, ingestFail, performance.now() - ingestStart))
+
+    // Measure Standard Webhooks algorithms separately because Ed25519 verification has a different CPU profile.
+    for (const algorithm of ['v1', 'v2a'] as const) {
+      const standardEndpointId = `std-${algorithm}-${suffix}`
+      let currentKey: string
+      let secretBytes: Buffer | undefined
+      let privateKey: ReturnType<typeof generateKeyPairSync>['privateKey'] | undefined
+      if (algorithm === 'v1') {
+        secretBytes = Buffer.alloc(32, 17)
+        currentKey = `whsec_${secretBytes.toString('base64')}`
+      } else {
+        const pair = generateKeyPairSync('ed25519')
+        privateKey = pair.privateKey
+        const publicDer = pair.publicKey.export({ format: 'der', type: 'spki' })
+        currentKey = `whpk_${Buffer.from(publicDer).subarray(-32).toString('base64')}`
+      }
+      const standardEndpoint = await store.createEndpoint({
+        ownerId: user.id,
+        name: `Standard ${algorithm.toUpperCase()} load test`,
+        provider: 'standard_webhooks',
+        targetUrl: 'https://hooks.example.com/load-standard',
+        authType: 'standard_webhooks',
+        authConfigEncrypted: encryptSecret(JSON.stringify({
+          type: 'standard_webhooks', algorithm, currentKey,
+          ...(algorithm === 'v2a' ? { endpointId: standardEndpointId } : {}),
+        }), masterKey),
+        targetSecretEncrypted: null,
+        mode: 'safe',
+        goldenSchema: null,
+        maskPaths: [],
+        retentionDays: 1,
+        maxBodyBytes: 1024 * 1024,
+      })
+      const standardTotal = isFull ? 1000 : 60
+      const standardConcurrency = isFull ? 20 : 8
+      const durations: number[] = []
+      let okCount = 0
+      let failCount = 0
+      const start = performance.now()
+      await runPool(standardTotal, standardConcurrency, async (i) => {
+        const t0 = performance.now()
+        const id = `msg_${algorithm}_${suffix}_${i}`
+        const timestamp = String(Math.floor(Date.now() / 1000))
+        const rawBody = Buffer.from(JSON.stringify({ id, type: 'load.test', sequence: i }))
+        const prefix = algorithm === 'v2a' ? `${standardEndpointId}.${id}.${timestamp}.` : `${id}.${timestamp}.`
+        const signingContent = Buffer.concat([Buffer.from(prefix), rawBody])
+        const signature = algorithm === 'v1'
+          ? createHmac('sha256', secretBytes!).update(signingContent).digest('base64')
+          : sign(null, createHash('sha256').update(signingContent).digest(), privateKey!).toString('base64')
+        const response = await app.request(`/w/${standardEndpoint.id}`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'webhook-id': id,
+            'webhook-timestamp': timestamp,
+            'webhook-signature': `${algorithm},${signature}`,
+          },
+          body: rawBody,
+        })
+        durations.push(performance.now() - t0)
+        if (response.status === 202) okCount += 1
+        else failCount += 1
+        if (i % 20 === 0) sampleMem()
+      })
+      reports.push(summarize(`standard_webhooks_${algorithm}`, durations, okCount, failCount, performance.now() - start))
+    }
 
     // B. Worker delivery drain (with mixed 200 and 500 responses)
     const workerDurations: number[] = []

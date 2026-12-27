@@ -34,6 +34,7 @@ export interface UserRecord {
   passwordHash: string | null
   createdAtIso: string
   erasedAtIso: string | null
+  failOpenEnabled: boolean
 }
 
 export interface SessionRecord {
@@ -65,6 +66,7 @@ export interface EndpointRecord {
   mode: EndpointMode
   goldenSchema: JsonSchema | null
   maskPaths?: string[]
+  driftPolicy: 'hold' | 'deliver_original'
   active: boolean
   retentionDays: number
   maxBodyBytes: number
@@ -102,6 +104,7 @@ export interface WebhookEventRecord extends NewWebhookEvent {
   nextAttemptAtIso: string | null
   leaseExpiresAtIso: string | null
   leaseOwner: string | null
+  leaseGeneration: number
   lastError: string | null
   expiresAtIso: string
   erasedAtIso: string | null
@@ -117,12 +120,18 @@ export interface DeliveryAttemptRecord {
   attemptedAtIso: string
 }
 
+export type RecordDeliveryAttemptInput = Omit<DeliveryAttemptRecord, 'id'> & {
+  leaseOwner?: string | null
+  leaseGeneration?: number
+}
+
 export interface AuditLogRecord {
   id: string
   userRef: string
   action: string
   resourceType: string
   resourceId: string
+  metadata: Record<string, unknown>
   createdAtIso: string
 }
 
@@ -139,6 +148,26 @@ export interface CreateEndpointInput {
   maskPaths?: string[]
   retentionDays: number
   maxBodyBytes: number
+  driftPolicy?: 'hold' | 'deliver_original'
+}
+
+export interface EventListFilter {
+  endpointId?: string
+  status?: EventStatus
+  provider?: string
+  from?: string
+  to?: string
+  query?: string
+  cursor?: { receivedAtIso: string; id: string }
+  limit?: number
+}
+
+export interface AuditInput {
+  userRef: string
+  action: string
+  resourceType: string
+  resourceId: string
+  metadata?: Record<string, unknown>
 }
 
 export interface CreateRuleInput {
@@ -154,13 +183,16 @@ export interface CreateRuleInput {
 
 export type ClaimEventResult =
   | { outcome: 'claimed'; event: WebhookEventRecord }
-  | { outcome: 'not_found' | 'erased' | 'busy' }
+  | { outcome: 'not_found' | 'erased' | 'busy' | 'not_replayable' }
+
+export type QueueEventReplayResult = 'queued' | 'not_found' | 'erased' | 'busy' | 'not_replayable'
 
 export interface DriftHealStore extends WebhookStore {
   createUser(input: { email: string; name: string; passwordHash: string }): Promise<UserRecord>
   findUserByEmail(email: string): Promise<UserRecord | null>
   findUserById(userId: string): Promise<UserRecord | null>
   updateUserPassword(userId: string, passwordHash: string): Promise<void>
+  updateUserFailOpenEnabled(userId: string, enabled: boolean): Promise<UserRecord | null>
 
   createSession(input: { tokenHash: string; userId: string; expiresAtIso: string }): Promise<void>
   findSession(tokenHash: string, nowIso: string): Promise<SessionRecord | null>
@@ -196,11 +228,12 @@ export interface DriftHealStore extends WebhookStore {
       authConfigEncrypted: string
       targetSecretEncrypted: string | null
       retentionDays: number
+      driftPolicy: 'hold' | 'deliver_original'
     }>,
   ): Promise<EndpointRecord | null>
   deleteEndpoint(endpointId: string, ownerId: string): Promise<boolean>
 
-  listEventsForOwner(ownerId: string, filter?: { endpointId?: string; status?: EventStatus; limit?: number }): Promise<WebhookEventRecord[]>
+  listEventsForOwner(ownerId: string, filter?: EventListFilter): Promise<WebhookEventRecord[]>
   findEventForOwner(eventId: string, ownerId: string): Promise<WebhookEventRecord | null>
   findEventById(eventId: string): Promise<WebhookEventRecord | null>
   listDueEvents(
@@ -215,7 +248,14 @@ export interface DriftHealStore extends WebhookStore {
     nowIso: string,
     leaseMs?: number,
     leaseOwner?: string,
+    allowedStatuses?: EventStatus[],
   ): Promise<ClaimEventResult>
+  queueEventForReplay(
+    eventId: string,
+    ownerId: string,
+    nowIso: string,
+    allowedStatuses: EventStatus[],
+  ): Promise<QueueEventReplayResult>
   renewEventLease(
     eventId: string,
     leaseOwner: string,
@@ -228,6 +268,7 @@ export interface DriftHealStore extends WebhookStore {
     nowIso: string,
     leaseMs: number,
   ): Promise<number>
+  ownsEventLease(eventId: string, leaseOwner: string, generation: number, nowIso: string): Promise<boolean>
   requeueDriftedEventsForRule(
     endpointId: string,
     ownerId: string,
@@ -235,6 +276,8 @@ export interface DriftHealStore extends WebhookStore {
     nowIso: string,
   ): Promise<number>
   findNextDueEventAt(nowIso: string): Promise<string | null>
+  countQueueEvents(): Promise<number>
+  countDlqEvents(): Promise<number>
   recoverExpiredLeases(nowIso: string): Promise<number>
   updateEvent(
     eventId: string,
@@ -249,11 +292,14 @@ export interface DriftHealStore extends WebhookStore {
       nextAttemptAtIso: string | null
       leaseExpiresAtIso: string | null
       leaseOwner: string | null
+      expectedLeaseGeneration?: number
+      expectedLeaseOwner?: string
+      expectedLeaseAtIso?: string
       lastError: string | null
     }>,
   ): Promise<void>
 
-  recordDeliveryAttempt(input: Omit<DeliveryAttemptRecord, 'id'>): Promise<DeliveryAttemptRecord>
+  recordDeliveryAttempt(input: RecordDeliveryAttemptInput): Promise<DeliveryAttemptRecord | null>
   listDeliveryAttempts(eventId: string): Promise<DeliveryAttemptRecord[]>
 
   createHealingRule(input: CreateRuleInput): Promise<HealingRuleRecord>
@@ -270,7 +316,7 @@ export interface DriftHealStore extends WebhookStore {
   ): Promise<HealingRuleRecord | null>
   incrementRuleUsage(ruleId: string): Promise<void>
 
-  recordAudit(input: Omit<AuditLogRecord, 'id' | 'createdAtIso'>): Promise<void>
+  recordAudit(input: AuditInput): Promise<void>
   listAuditLogs(): Promise<AuditLogRecord[]>
 
   purgeExpiredEvents(nowIso: string): Promise<number>

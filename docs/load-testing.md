@@ -27,12 +27,15 @@ Larger local benchmark:
 node scripts/load-test.ts --full
 ```
 
+The full run sends 1,000 locally generated requests for each Standard Webhooks algorithm and reports throughput and p99 latency separately.
+
 ## Scenarios Covered
 
 1. **Webhook ingestion (`webhook_ingestion`)**: valid payloads (`202`), invalid secrets (`401`), oversized bodies (`413`), and duplicate idempotency keys (`200`) executed concurrently.
-2. **Delivery worker (`delivery_worker_rounds`)**: batched draining with `200` and `500` responses, exponential backoff retry, and DLQ transition.
-3. **JSONata worker thread pool (`jsonata_sandbox`)**: valid transform, forbidden function rejection (`$eval`), and post-transform schema validation failure. The benchmark includes warm workers after the first transform.
-4. **Database cleanup**: when `DATABASE_URL` is set, test data is erased via `eraseUserAccount()` after measurements complete.
+2. **Standard Webhooks (`standard_webhooks_v1`, `standard_webhooks_v2a`)**: separate throughput and latency measurements for HMAC-SHA256 and Ed25519 verification, including p50/p95/p99.
+3. **Delivery worker (`delivery_worker_rounds`)**: batched draining with `200` and `500` responses, exponential backoff retry, and DLQ transition.
+4. **JSONata worker thread pool (`jsonata_sandbox`)**: valid transform, forbidden function rejection (`$eval`), and post-transform schema validation failure. The benchmark includes warm workers after the first transform.
+5. **Database cleanup**: when `DATABASE_URL` is set, test data is erased via `eraseUserAccount()` after measurements complete.
 
 ## Interpreting Results
 

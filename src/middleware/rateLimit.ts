@@ -37,8 +37,9 @@ export function createRateLimiter(options: RateLimiterOptions) {
     }
   }
 
-  return function check(scope: string, rawClientKey: string): RateLimitResult {
+  return function check(scope: string, rawClientKey: string, cost = 1): RateLimitResult {
     const now = nowMs()
+    const safeCost = Number.isSafeInteger(cost) && cost > 0 ? cost : 1
     // Hash client identifiers so raw IP addresses are never retained in memory.
     const key = sha256Hex(`${scope}:${rawClientKey}`)
     const existing = buckets.get(key)
@@ -47,18 +48,21 @@ export function createRateLimiter(options: RateLimiterOptions) {
       if (buckets.size >= maxKeys) {
         prune(now)
       }
-      buckets.set(key, { count: 1, resetAtMs: now + windowMs })
-      return { allowed: true, retryAfterSec: 0 }
+      buckets.set(key, { count: Math.min(safeCost, maxRequests), resetAtMs: now + windowMs })
+      return {
+        allowed: safeCost <= maxRequests,
+        retryAfterSec: safeCost <= maxRequests ? 0 : Math.max(1, Math.ceil(windowMs / 1000)),
+      }
     }
 
-    if (existing.count >= maxRequests) {
+    if (existing.count + safeCost > maxRequests) {
       return {
         allowed: false,
         retryAfterSec: Math.max(1, Math.ceil((existing.resetAtMs - now) / 1000)),
       }
     }
 
-    existing.count += 1
+    existing.count += safeCost
     return { allowed: true, retryAfterSec: 0 }
   }
 }

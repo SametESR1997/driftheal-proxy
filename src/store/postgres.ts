@@ -13,6 +13,7 @@ import { safeEqual } from '../webhook/auth.ts'
 import type { NewWebhookEvent } from '../webhook/ingest.ts'
 import type {
   AuditLogRecord,
+  AuditInput,
   ClaimEventResult,
   CreateEndpointInput,
   CreateRuleInput,
@@ -48,6 +49,7 @@ const mapUser = (row: Record<string, unknown>): UserRecord => ({
   passwordHash: (row.password_hash as string | null) ?? null,
   createdAtIso: new Date(row.created_at as string | Date).toISOString(),
   erasedAtIso: row.erased_at ? new Date(row.erased_at as string | Date).toISOString() : null,
+  failOpenEnabled: row.fail_open_enabled === undefined ? true : Boolean(row.fail_open_enabled),
 })
 
 const mapEndpoint = (row: Record<string, unknown>): EndpointRecord => ({
@@ -62,6 +64,7 @@ const mapEndpoint = (row: Record<string, unknown>): EndpointRecord => ({
   mode: row.mode as EndpointRecord['mode'],
   goldenSchema: (row.golden_schema as EndpointRecord['goldenSchema']) ?? null,
   maskPaths: Array.isArray(row.mask_paths) ? (row.mask_paths as string[]) : [],
+  driftPolicy: row.drift_policy === 'deliver_original' ? 'deliver_original' : 'hold',
   active: Boolean(row.active),
   retentionDays: Number(row.retention_days),
   maxBodyBytes: Number(row.max_body_bytes),
@@ -171,6 +174,7 @@ export class PostgresStore implements DriftHealStore {
         ? new Date(row.lease_expires_at as string | Date).toISOString()
         : null,
       leaseOwner: (row.lease_owner as string | null) ?? null,
+      leaseGeneration: Number(row.lease_generation ?? 0),
       lastError: (row.last_error as string | null) ?? null,
       receivedAtIso: new Date(row.received_at as string | Date).toISOString(),
       expiresAtIso: new Date(row.expires_at as string | Date).toISOString(),
@@ -242,6 +246,15 @@ export class PostgresStore implements DriftHealStore {
       `UPDATE users SET password_hash = $2 WHERE id = $1 AND erased_at IS NULL`,
       [userId, passwordHash],
     )
+  }
+
+  async updateUserFailOpenEnabled(userId: string, enabled: boolean): Promise<UserRecord | null> {
+    if (!isUuid(userId)) return null
+    const { rows } = await this.pool.query(
+      `UPDATE users SET fail_open_enabled = $2 WHERE id = $1 AND erased_at IS NULL RETURNING *`,
+      [userId, enabled],
+    )
+    return rows[0] ? mapUser(rows[0]) : null
   }
 
   async createSession(input: { tokenHash: string; userId: string; expiresAtIso: string }): Promise<void> {
@@ -385,9 +398,9 @@ export class PostgresStore implements DriftHealStore {
       `INSERT INTO endpoints (
          id, owner_id, name, provider, target_url, auth_type,
          auth_config_encrypted, target_secret_encrypted, mode,
-         golden_schema, mask_paths, retention_days, max_body_bytes
+         golden_schema, mask_paths, retention_days, max_body_bytes, drift_policy
        )
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14)
        RETURNING *`,
       [
         id,
@@ -403,6 +416,7 @@ export class PostgresStore implements DriftHealStore {
         JSON.stringify(input.maskPaths ?? []),
         input.retentionDays,
         input.maxBodyBytes,
+        input.driftPolicy ?? 'hold',
       ],
     )
     return mapEndpoint(rows[0])
@@ -457,6 +471,7 @@ export class PostgresStore implements DriftHealStore {
     if (patch.authConfigEncrypted !== undefined) push('auth_config_encrypted', patch.authConfigEncrypted)
     if (patch.targetSecretEncrypted !== undefined) push('target_secret_encrypted', patch.targetSecretEncrypted)
     if (patch.retentionDays !== undefined) push('retention_days', patch.retentionDays)
+    if (patch.driftPolicy !== undefined) push('drift_policy', patch.driftPolicy)
 
     values.push(endpointId, ownerId)
     const { rows } = await this.pool.query(
@@ -490,7 +505,7 @@ export class PostgresStore implements DriftHealStore {
     })
   }
 
-  async saveEvent(event: NewWebhookEvent): Promise<{ outcome: 'stored' | 'duplicate'; eventId: string }> {
+  async saveEvent(event: NewWebhookEvent): Promise<{ outcome: 'stored' | 'duplicate' | 'conflict'; eventId: string }> {
     const id = randomUUID()
     const rawBodyEncrypted = encryptPayloadBytes(
       event.rawBody,
@@ -531,11 +546,14 @@ export class PostgresStore implements DriftHealStore {
     }
     if (event.idempotencyKey) {
       const existing = await this.pool.query(
-        `SELECT id FROM webhook_events WHERE endpoint_id = $1 AND idempotency_key = $2 LIMIT 1`,
+        `SELECT id, raw_body_sha256 FROM webhook_events WHERE endpoint_id = $1 AND idempotency_key = $2 LIMIT 1`,
         [event.endpointId, event.idempotencyKey],
       )
       if (existing.rows[0]) {
-        return { outcome: 'duplicate', eventId: String(existing.rows[0].id) }
+        return {
+          outcome: existing.rows[0].raw_body_sha256 === event.rawBodySha256 ? 'duplicate' : 'conflict',
+          eventId: String(existing.rows[0].id),
+        }
       }
     }
     throw new Error('event_insert_failed')
@@ -543,7 +561,7 @@ export class PostgresStore implements DriftHealStore {
 
   async listEventsForOwner(
     ownerId: string,
-    filter?: { endpointId?: string; status?: EventStatus; limit?: number },
+    filter?: import('./types.ts').EventListFilter,
   ): Promise<WebhookEventRecord[]> {
     if (!isUuid(ownerId)) return []
     if (filter?.endpointId && !isUuid(filter.endpointId)) return []
@@ -557,12 +575,41 @@ export class PostgresStore implements DriftHealStore {
       values.push(filter.status)
       conditions.push(`status = $${values.length}`)
     }
-    const limit = Math.min(Math.max(filter?.limit ?? 50, 1), 200)
+    if (filter?.provider) {
+      values.push(filter.provider)
+      conditions.push(`provider = $${values.length}`)
+    }
+    if (filter?.from) {
+      values.push(filter.from)
+      conditions.push(`received_at >= $${values.length}::timestamptz`)
+    }
+    if (filter?.to) {
+      values.push(filter.to)
+      conditions.push(`received_at <= $${values.length}::timestamptz`)
+    }
+    if (filter?.query) {
+      values.push(filter.query)
+      if (isUuid(filter.query)) {
+        const idValue = values.length
+        values.push(filter.query)
+        const idempotencyValue = values.length
+        conditions.push(`(id = $${idValue}::uuid OR idempotency_key = $${idempotencyValue}::text)`)
+      } else {
+        conditions.push(`idempotency_key = $${values.length}::text`)
+      }
+    }
+    if (filter?.cursor) {
+      values.push(filter.cursor.receivedAtIso, filter.cursor.id)
+      const timestampParam = values.length - 1
+      const idParam = values.length
+      conditions.push(`(received_at < $${timestampParam}::timestamptz OR (received_at = $${timestampParam}::timestamptz AND id < $${idParam}))`)
+    }
+    const limit = Math.min(Math.max(filter?.limit ?? 50, 1), 101)
     values.push(limit)
     const { rows } = await this.pool.query(
       `SELECT * FROM webhook_events
        WHERE ${conditions.join(' AND ')}
-       ORDER BY received_at DESC
+       ORDER BY received_at DESC, id DESC
        LIMIT $${values.length}`,
       values,
     )
@@ -604,7 +651,8 @@ export class PostgresStore implements DriftHealStore {
        )
        UPDATE webhook_events w
        SET lease_expires_at = $1::timestamptz + make_interval(secs => $3),
-           lease_owner = $4
+           lease_owner = $4,
+           lease_generation = w.lease_generation + 1
        FROM due
        WHERE w.id = due.id
        RETURNING w.*`,
@@ -619,17 +667,22 @@ export class PostgresStore implements DriftHealStore {
     nowIso: string,
     leaseMs = 60_000,
     leaseOwner: string = randomUUID(),
+    allowedStatuses?: EventStatus[],
   ): Promise<ClaimEventResult> {
     if (!isUuid(eventId) || !isUuid(ownerId)) {
       return { outcome: 'not_found' }
     }
     const leaseSeconds = Math.max(1, Math.ceil(leaseMs / 1000))
+    const statusPredicate = allowedStatuses ? 'AND status = ANY($6::text[])' : ''
+    const queryValues: unknown[] = [eventId, ownerId, nowIso, leaseSeconds, leaseOwner]
+    if (allowedStatuses) queryValues.push(allowedStatuses)
     const { rows } = await this.pool.query(
       `UPDATE webhook_events
        SET status = 'accepted',
            next_attempt_at = $3::timestamptz,
            lease_expires_at = $3::timestamptz + make_interval(secs => $4),
            lease_owner = $5,
+           lease_generation = lease_generation + 1,
            last_error = NULL
        WHERE id = $1
          AND owner_id = $2
@@ -639,8 +692,9 @@ export class PostgresStore implements DriftHealStore {
            OR (raw_body IS NOT NULL AND octet_length(raw_body) > 0)
          )
          AND (lease_expires_at IS NULL OR lease_expires_at <= $3::timestamptz)
+         ${statusPredicate}
        RETURNING *`,
-      [eventId, ownerId, nowIso, leaseSeconds, leaseOwner],
+      queryValues,
     )
     if (rows[0]) {
       return { outcome: 'claimed', event: this.mapEvent(rows[0]) }
@@ -660,7 +714,40 @@ export class PostgresStore implements DriftHealStore {
     if (check.rows[0].status === 'erased' || Boolean(check.rows[0].is_empty)) {
       return { outcome: 'erased' }
     }
+    if (allowedStatuses) return { outcome: 'not_replayable' }
     return { outcome: 'busy' }
+  }
+
+  async queueEventForReplay(
+    eventId: string,
+    ownerId: string,
+    nowIso: string,
+    allowedStatuses: EventStatus[],
+  ): Promise<import('./types.ts').QueueEventReplayResult> {
+    if (!isUuid(eventId) || !isUuid(ownerId)) return 'not_found'
+    const queued = await this.pool.query(
+      `UPDATE webhook_events
+       SET status = 'accepted', next_attempt_at = $3::timestamptz,
+           lease_expires_at = NULL, lease_owner = NULL, last_error = NULL
+       WHERE id = $1 AND owner_id = $2 AND status = ANY($4::text[])
+         AND (lease_expires_at IS NULL OR lease_expires_at <= $3::timestamptz)
+         AND ((raw_body_encrypted IS NOT NULL AND length(raw_body_encrypted) > 0)
+           OR (raw_body IS NOT NULL AND octet_length(raw_body) > 0))
+       RETURNING id`,
+      [eventId, ownerId, nowIso, allowedStatuses],
+    )
+    if (queued.rows[0]) return 'queued'
+    const current = await this.pool.query(
+      `SELECT status, lease_expires_at,
+              ((raw_body_encrypted IS NULL OR length(raw_body_encrypted) = 0)
+                AND (raw_body IS NULL OR octet_length(raw_body) = 0)) AS is_empty
+       FROM webhook_events WHERE id = $1 AND owner_id = $2 LIMIT 1`,
+      [eventId, ownerId],
+    )
+    if (!current.rows[0]) return 'not_found'
+    if (current.rows[0].status === 'erased' || Boolean(current.rows[0].is_empty)) return 'erased'
+    if (current.rows[0].lease_expires_at && new Date(current.rows[0].lease_expires_at as string | Date).toISOString() > nowIso) return 'busy'
+    return 'not_replayable'
   }
 
   async renewEventLease(
@@ -676,6 +763,7 @@ export class PostgresStore implements DriftHealStore {
        SET lease_expires_at = $3::timestamptz + make_interval(secs => $4)
        WHERE id = $1
          AND lease_owner = $2
+         AND lease_expires_at > $3::timestamptz
          AND status IN ('accepted', 'retrying')`,
       [eventId, leaseOwner, nowIso, leaseSeconds],
     )
@@ -696,10 +784,23 @@ export class PostgresStore implements DriftHealStore {
        SET lease_expires_at = $3::timestamptz + make_interval(secs => $4)
        WHERE id = ANY($1::uuid[])
          AND lease_owner = $2
+         AND lease_expires_at > $3::timestamptz
          AND status IN ('accepted', 'retrying')`,
       [validIds, leaseOwner, nowIso, leaseSeconds],
     )
     return res.rowCount ?? 0
+  }
+
+  async ownsEventLease(eventId: string, leaseOwner: string, generation: number, nowIso: string): Promise<boolean> {
+    if (!isUuid(eventId)) return false
+    const { rows } = await this.pool.query(
+      `SELECT 1 FROM webhook_events
+       WHERE id = $1 AND lease_owner = $2 AND lease_generation = $3
+         AND lease_expires_at > $4::timestamptz AND status IN ('accepted', 'retrying')
+       LIMIT 1`,
+      [eventId, leaseOwner, generation, nowIso],
+    )
+    return Boolean(rows[0])
   }
 
   async requeueDriftedEventsForRule(
@@ -739,6 +840,20 @@ export class PostgresStore implements DriftHealStore {
     )
     const raw = rows[0]?.next_at
     return raw ? new Date(raw as string | Date).toISOString() : null
+  }
+
+  async countQueueEvents(): Promise<number> {
+    const { rows } = await this.pool.query(
+      `SELECT COUNT(*)::bigint AS count FROM webhook_events WHERE status IN ('accepted', 'retrying')`,
+    )
+    return Number(rows[0]?.count ?? 0)
+  }
+
+  async countDlqEvents(): Promise<number> {
+    const { rows } = await this.pool.query(
+      `SELECT COUNT(*)::bigint AS count FROM webhook_events WHERE status = 'dlq'`,
+    )
+    return Number(rows[0]?.count ?? 0)
   }
 
   async recoverExpiredLeases(nowIso: string): Promise<number> {
@@ -799,20 +914,41 @@ export class PostgresStore implements DriftHealStore {
     if (fields.length === 0) return
 
     values.push(eventId)
+    const idParam = values.length
+    let fence = ''
+    if (patch.expectedLeaseGeneration !== undefined) {
+      values.push(patch.expectedLeaseGeneration)
+      fence += ` AND lease_generation = $${values.length}`
+    }
+    if (patch.expectedLeaseOwner !== undefined) {
+      values.push(patch.expectedLeaseOwner)
+      fence += ` AND lease_owner = $${values.length}`
+    }
+    if (patch.expectedLeaseAtIso !== undefined) {
+      values.push(patch.expectedLeaseAtIso)
+      fence += ` AND lease_expires_at > $${values.length}::timestamptz`
+    }
     await this.pool.query(
-      `UPDATE webhook_events SET ${fields.join(', ')} WHERE id = $${values.length}`,
+      `UPDATE webhook_events SET ${fields.join(', ')} WHERE id = $${idParam}${fence}`,
       values,
     )
   }
 
-  async recordDeliveryAttempt(input: Omit<DeliveryAttemptRecord, 'id'>): Promise<DeliveryAttemptRecord> {
+  async recordDeliveryAttempt(input: Parameters<DriftHealStore['recordDeliveryAttempt']>[0]): Promise<DeliveryAttemptRecord | null> {
     const id = randomUUID()
     const { rows } = await this.pool.query(
       `INSERT INTO delivery_attempts (id, event_id, attempt_number, status_code, error_code, duration_ms, attempted_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7::timestamptz)
+       SELECT $1,$2,$3,$4,$5,$6,$9::timestamptz
+       WHERE $7::text IS NULL OR EXISTS (
+         SELECT 1 FROM webhook_events
+         WHERE id = $2 AND lease_owner = $7 AND lease_generation = $8
+           AND lease_expires_at > $9::timestamptz AND status IN ('accepted', 'retrying')
+       )
        RETURNING *`,
-      [id, input.eventId, input.attemptNumber, input.statusCode, input.errorCode, input.durationMs, input.attemptedAtIso],
+      [id, input.eventId, input.attemptNumber, input.statusCode, input.errorCode, input.durationMs,
+        input.leaseOwner ?? null, input.leaseGeneration ?? null, input.attemptedAtIso],
     )
+    if (!rows[0]) return null
     return {
       id: String(rows[0].id),
       eventId: String(rows[0].event_id),
@@ -974,11 +1110,11 @@ export class PostgresStore implements DriftHealStore {
     )
   }
 
-  async recordAudit(input: Omit<AuditLogRecord, 'id' | 'createdAtIso'>): Promise<void> {
+  async recordAudit(input: AuditInput): Promise<void> {
     await this.pool.query(
-      `INSERT INTO audit_logs (id, user_ref, action, resource_type, resource_id)
-       VALUES ($1,$2,$3,$4,$5)`,
-      [randomUUID(), input.userRef, input.action, input.resourceType, input.resourceId],
+      `INSERT INTO audit_logs (id, user_ref, action, resource_type, resource_id, metadata)
+       VALUES ($1,$2,$3,$4,$5,$6::jsonb)`,
+      [randomUUID(), input.userRef, input.action, input.resourceType, input.resourceId, JSON.stringify(input.metadata ?? {})],
     )
   }
 
@@ -990,6 +1126,7 @@ export class PostgresStore implements DriftHealStore {
       action: String(row.action),
       resourceType: String(row.resource_type),
       resourceId: String(row.resource_id),
+      metadata: (row.metadata as Record<string, unknown> | null) ?? {},
       createdAtIso: new Date(row.created_at as string | Date).toISOString(),
     }))
   }

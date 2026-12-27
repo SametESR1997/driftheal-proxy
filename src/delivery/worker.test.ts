@@ -2,7 +2,13 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import { encryptSecret, generateMasterKey, sha256Hex } from '../crypto/secrets.ts'
 import { MemoryStore } from '../store/memory.ts'
-import { processDueEvents, processSingleEvent, replayEvent } from './worker.ts'
+import {
+  computeJitteredBackoffMs,
+  parseRetryAfterMs,
+  processDueEvents,
+  processSingleEvent,
+  replayEvent,
+} from './worker.ts'
 
 async function setupFixture(opts?: { goldenSchema?: Record<string, unknown> | null }) {
   const store = new MemoryStore()
@@ -49,8 +55,10 @@ describe('replay atomicity and race conditions', () => {
     let release!: () => void
     const gate = new Promise<void>((resolve) => { release = resolve })
     const deliverIds: string[] = []
-    const deliver = async (input: { eventId: string }) => {
+    const deliveredIdempotencyKeys: Array<string | null | undefined> = []
+    const deliver = async (input: { eventId: string; idempotencyKey?: string | null }) => {
       deliverIds.push(input.eventId)
+      deliveredIdempotencyKeys.push(input.idempotencyKey)
       await gate
       return { ok: true, statusCode: 200, errorCode: null, durationMs: 5 }
     }
@@ -67,6 +75,7 @@ describe('replay atomicity and race conditions', () => {
     assert.equal(successes.length, 1)
     assert.equal(busy.length, 1)
     assert.deepEqual(deliverIds, [eventId])
+    assert.deepEqual(deliveredIdempotencyKeys, ['k1'])
   })
 
   it('rejects replay on worker-leased event and allows reclaim after lease expires', async () => {
@@ -158,6 +167,84 @@ describe('replay atomicity and race conditions', () => {
 })
 
 describe('worker lease separation and crash recovery', () => {
+  it('fences writes after lease expiry and checks lease ownership before starting delivery', async () => {
+    const { store, masterKey, eventId } = await setupFixture()
+    const claimed = await store.listDueEvents('2026-12-26T10:00:00.000Z', 1, 1000, 'worker-old')
+    assert.equal(claimed.length, 1)
+    const stale = claimed[0]
+    await store.updateEvent(eventId, {
+      status: 'delivered',
+      expectedLeaseGeneration: stale.leaseGeneration,
+      expectedLeaseOwner: 'worker-old',
+      expectedLeaseAtIso: '2026-12-26T10:00:01.000Z',
+    })
+    assert.equal((await store.findEventById(eventId))?.status, 'accepted')
+    assert.equal(await store.renewEventLease(
+      eventId,
+      'worker-old',
+      '2026-12-26T10:00:01.000Z',
+      30_000,
+    ), false)
+
+    let deliverCalls = 0
+    store.ownsEventLease = async () => false
+    const outcome = await processSingleEvent(stale, {
+      store,
+      masterKey,
+      deliver: async () => {
+        deliverCalls += 1
+        return { ok: true, statusCode: 200, errorCode: null, durationMs: 1 }
+      },
+      nowMs: () => Date.parse('2026-12-26T10:00:00.500Z'),
+    })
+    assert.equal(outcome, 'skipped')
+    assert.equal(deliverCalls, 0)
+    assert.equal((await store.listDeliveryAttempts(eventId)).length, 0)
+  })
+
+  it('applies bounded Retry-After delta and HTTP-date values only to retryable responses', async () => {
+    const now = Date.parse('2026-12-26T10:00:00.000Z')
+    assert.equal(parseRetryAfterMs('120', now), 120_000)
+    assert.equal(parseRetryAfterMs('9999', now), 300_000)
+    assert.equal(parseRetryAfterMs('Sat, 26 Dec 2026 10:02:00 GMT', now), 120_000)
+    assert.equal(parseRetryAfterMs('invalid', now), null)
+    assert.equal(computeJitteredBackoffMs(2, 1000, () => 0), 1000)
+
+    const fixture = await setupFixture()
+    const result = await processDueEvents({
+      store: fixture.store,
+      masterKey: fixture.masterKey,
+      baseRetryDelayMs: 1000,
+      random: () => 0.5,
+      nowMs: () => now,
+      deliver: async () => ({
+        ok: false,
+        statusCode: 503,
+        errorCode: 'http_503',
+        retryAfter: 'Sat, 26 Dec 2026 10:02:00 GMT',
+        durationMs: 2,
+      }),
+    })
+    assert.equal(result.retrying, 1)
+    assert.equal((await fixture.store.findEventById(fixture.eventId))?.nextAttemptAtIso,
+      '2026-12-26T10:02:00.000Z')
+
+    const permanent = await setupFixture()
+    await processDueEvents({
+      store: permanent.store,
+      masterKey: permanent.masterKey,
+      nowMs: () => now,
+      deliver: async () => ({
+        ok: false,
+        statusCode: 400,
+        errorCode: 'http_400',
+        retryAfter: '120',
+        durationMs: 2,
+      }),
+    })
+    assert.equal((await permanent.store.findEventById(permanent.eventId))?.status, 'dlq')
+  })
+
   it('keeps next_attempt_at separate from lease_expires_at and recovers crashed worker leases', async () => {
     const { store, masterKey, eventId } = await setupFixture()
     const t0 = '2026-12-26T10:00:00.000Z'

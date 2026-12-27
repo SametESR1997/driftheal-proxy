@@ -35,19 +35,27 @@ curl -X POST "https://driftheal-proxy.onrender.com/w/<endpoint-id>" \
 3. Trigger a test notification in Shopify Admin.
 4. DriftHeal verifies `X-Shopify-Hmac-SHA256` (base64 HMAC-SHA256 over exact raw bytes) and returns `202` quickly before delivering asynchronously.
 
+## 4. Standard Webhooks
+
+Choose exactly one algorithm for each endpoint: HMAC-SHA256 `v1` using `whsec_...`, or Ed25519 `v2a` using `whpk_...` and the sender-assigned endpoint ID. During rotation, set the current and previous key from the same algorithm; a `v2a` endpoint rejects `v1` signatures and vice versa. Keep the sender's signing key and endpoint ID in its provider configuration, not in the payload.
+
+DriftHeal verifies `webhook-id`, the Unix-seconds `webhook-timestamp`, and `webhook-signature` over the exact body bytes before parsing. `webhook-id` becomes the endpoint-scoped idempotency key. Reusing it with a different body returns `409 idempotency_conflict`.
+
+## 5. n8n
+
 ## 4. n8n
 
 1. Create an **n8n** endpoint in DriftHeal with a shared secret.
 2. In your n8n **HTTP Request** node, set **Method** to `POST`, **URL** to the DriftHeal proxy URL, and configure **Header Auth** (`X-Webhook-Secret`) or **Bearer Auth**.
 3. Send JSON body with a stable `id` field so retries deduplicate cleanly.
 
-## 5. Make
+## 6. Make
 
 1. Create a **Make** endpoint in DriftHeal.
 2. In Make's HTTP module, store the **exact** header value (including any `Bearer ` prefix) in an **API key** keychain entry placed **In the header**.
 3. Remember: Make static credentials authenticate the sender, not the payload body — always include an `id` field for idempotency.
 
-## 6. Zapier (Webhooks by Zapier)
+## 7. Zapier (Webhooks by Zapier)
 
 1. Create a **Zapier** endpoint in DriftHeal (shared secret header or Basic Auth).
 2. In the Zap action, set **Headers → `X-Webhook-Secret`** to match your secret, or use **Basic Auth** formatted as `username|password` (pipe separator).

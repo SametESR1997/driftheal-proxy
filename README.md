@@ -23,7 +23,7 @@
 </p>
 
 ```text
-Source Service (Stripe / Shopify / n8n / Make / Zapier / Custom)
+Source Service (Stripe / Shopify / Standard Webhooks / n8n / Make / Zapier / Custom)
         │
         ▼
   DriftHeal Proxy
@@ -39,19 +39,20 @@ Destination Service
 
 ## Features
 
-- **Provider-specific authentication before parsing**: Constant-time shared-secret, Bearer, and Basic Auth verification (`custom`, `n8n`, `make`, `zapier`), base64 HMAC-SHA256 for `shopify`, and `Stripe-Signature` (`v1` only, `v0` ignored, 300 s timestamp tolerance, key rotation) for `stripe`.
+- **Provider-specific authentication before parsing**: Constant-time shared-secret, Bearer, and Basic Auth verification (`custom`, `n8n`, `make`, `zapier`), base64 HMAC-SHA256 for `shopify`, Stripe-Signature (`v1`, 300 s tolerance, key rotation), and Standard Webhooks HMAC-SHA256 `v1` or Ed25519 `v2a` with timestamp replay checks and same-algorithm key rotation.
 - **Zero-loss durable ingestion**: Raw HTTP bodies are stored as `BYTEA` in PostgreSQL before returning `202 Accepted`; duplicate idempotency keys return `200 duplicate`; storage failures return `503`.
 - **Golden Schema & drift detection**: Infer Draft 2020-12 schemas from sample payloads, review and approve them, and detect missing/extra/type-mismatched fields at runtime.
+- **Explicit drift policy**: Hold schema drift for review by default, or opt an endpoint into forwarding the original payload for Golden Schema drift only. An owner-level emergency switch can disable all such forwarding; delivery headers, audit records, and metrics identify each fail-open decision.
 - **Safe Mode & Auto Heal**: In Safe Mode, drifted events are held (`drift_detected`) until a proposed rule is sandbox-tested and manually approved. In Auto Heal mode, only unambiguous, type-compatible deterministic field renames that drop no fields and pass Golden Schema validation are auto-applied (with full audit records); AI proposals always require human approval.
-- **At-least-once delivery with atomic claims & lease recovery**: Concurrent replays and workers coordinate via atomic database updates and dedicated `lease_expires_at` / `lease_owner` columns (separate from `next_attempt_at`), with lease heartbeat renewal and startup recovery of expired leases. Retries and replays reuse the same `x-driftheal-event-id`.
+- **At-least-once delivery with fenced leases**: Concurrent workers and replays coordinate through lease generations and expiry checks. Retries use jittered exponential backoff and bounded `Retry-After` handling; retries and replays reuse the same `x-driftheal-event-id` and original idempotency metadata.
 - **Encrypted payloads at rest**: Webhook `raw_body` and `transformed_body` are stored encrypted with AES-256-GCM, fresh 96-bit random nonces, versioned envelopes (`v2`), and AAD bound to `(eventId, ownerId, kind)`, with keyring support (`DRIFTHEAL_PREVIOUS_MASTER_KEYS`) and a resumable `db:encrypt-payloads` migration tool.
-- **Observability & health**: Structured JSON logging (with PII/secret redaction), bounded-cardinality Prometheus metrics (`GET /metrics`, disabled unless `METRICS_TOKEN` is set), lightweight liveness (`GET /health`), and DB readiness (`GET /ready`).
+- **Observability & health**: Structured JSON logging (with PII/secret redaction), bounded-cardinality Prometheus metrics including queue and DLQ depth (`GET /metrics`, disabled unless `METRICS_TOKEN` is set), and versioned liveness (`GET /health`) plus DB readiness (`GET /ready`).
 - **Optional AI drift suggestions**: OpenAI-compatible adapter (`AI_API_URL`, `AI_API_KEY`, `AI_MODEL`) that sends only masked payloads and sandbox-verifies every proposal before saving it as `proposed`.
 - **Optional Telegram alerts & inline approval**: Masked drift notifications with fail-closed callback verification (`X-Telegram-Bot-Api-Secret-Token` + `chat_id` check + idempotent state transition).
 - **Optional Turnstile & Brevo password reset**: Confirm-password validation on Sign Up and Reset Password, optional Cloudflare Turnstile bot protection on authentication endpoints, and optional Brevo 6-digit email password reset codes (hashed at rest, 10 min TTL, single-use, anti-enumeration).
 - **SSRF & privacy controls**: HTTPS-only destination policy by default, private/loopback/link-local/metadata IP blocking (IPv4 & IPv6), DNS pinning against rebinding, blocked `3xx` redirects, AES-256-GCM secret encryption, `scrypt` password hashing, opaque `HttpOnly` session cookies, PII masking, retention purging, and account erasure (`NULL`-based erasure + pseudonymized `audit_logs`).
 - **Endpoint-level privacy controls**: Configure custom JSON Pointer `maskPaths` when creating or editing an endpoint, including wildcard segments such as `/users/*/nationalId`.
-- **Responsive React 19 PWA dashboard**: Mobile bottom navigation and desktop sidebar layout with Endpoints, Events (status filter, delivery attempts, replay), Rules (sandbox testing, approve/reject), and Privacy controls.
+- **Responsive React 19 PWA dashboard**: Mobile bottom navigation and desktop sidebar layout with endpoint drift controls, searchable cursor-paged Events, batch replay preview, Rules, and Privacy controls.
 
 ## Tech Stack
 
@@ -133,7 +134,8 @@ The live PostgreSQL integration test (`src/store/postgres.live.test.ts`) runs au
 2. If upgrading from v0.1.0 with existing plaintext payload rows, run `pnpm run db:encrypt-payloads -- --dry-run`, then `pnpm run db:encrypt-payloads`, and confirm with `pnpm run db:encrypt-payloads -- --verify-only`.
 3. Deploy with the included [`render.yaml`](render.yaml) Blueprint (`runtime: docker`, `plan: free`, `healthCheckPath: /health`).
 4. Provide `DATABASE_URL` (pooled) and `DRIFTHEAL_MASTER_KEY` in the Render dashboard (plus optional `METRICS_TOKEN` / `DRIFTHEAL_PREVIOUS_MASTER_KEYS`).
-5. Optionally configure an external uptime ping (e.g. `cron-job.org`) against `GET /health` every 10 minutes. `/health` does not query the database (`GET /ready` performs the DB readiness check).
+5. Docker runs the idempotent SQL migrations before starting the API; `GET /health` reports the deployed version.
+6. Optionally configure an external uptime ping (e.g. `cron-job.org`) against `GET /health` every 10 minutes. `/health` does not query the database (`GET /ready` performs the DB readiness check).
 
 ## Docker
 

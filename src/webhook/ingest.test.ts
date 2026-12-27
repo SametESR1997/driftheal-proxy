@@ -11,7 +11,7 @@ import { maskForLogOrAi } from './mask.ts'
 
 class MemoryWebhookStore implements WebhookStore {
   readonly events: NewWebhookEvent[] = []
-  private readonly seenKeys = new Map<string, string>()
+  private readonly seenKeys = new Map<string, { eventId: string; rawBodySha256: string }>()
   shouldFail = false
 
   async saveEvent(event: NewWebhookEvent) {
@@ -22,10 +22,13 @@ class MemoryWebhookStore implements WebhookStore {
       const dedupeKey = `${event.endpointId}:${event.idempotencyKey}`
       const existingId = this.seenKeys.get(dedupeKey)
       if (existingId) {
-        return { outcome: 'duplicate' as const, eventId: existingId }
+        return {
+          outcome: existingId.rawBodySha256 === event.rawBodySha256 ? 'duplicate' as const : 'conflict' as const,
+          eventId: existingId.eventId,
+        }
       }
       const eventId = `evt_${this.events.length + 1}`
-      this.seenKeys.set(dedupeKey, eventId)
+      this.seenKeys.set(dedupeKey, { eventId, rawBodySha256: event.rawBodySha256 })
       this.events.push(event)
       return { outcome: 'stored' as const, eventId }
     }
@@ -254,6 +257,57 @@ describe('ingestWebhook', () => {
       nowMs,
     })
     assert.equal(hexRejected.status, 401)
+  })
+
+  it('uses Standard Webhooks webhook-id for endpoint-scoped dedupe and rejects same ID with a different body', async () => {
+    const store = new MemoryWebhookStore()
+    const secretBytes = Buffer.alloc(32, 9)
+    const secret = `whsec_${secretBytes.toString('base64')}`
+    const endpoint: EndpointConfig = {
+      id: 'ep_standard_a',
+      ownerId: 'usr_1',
+      provider: 'standard_webhooks',
+      active: true,
+      auth: { type: 'standard_webhooks', algorithm: 'v1', currentKey: secret },
+    }
+    const webhookId = 'msg_shared_1'
+    const timestamp = String(nowSec)
+    const makeHeaders = (body: Uint8Array) => {
+      const signed = Buffer.concat([Buffer.from(`${webhookId}.${timestamp}.`), Buffer.from(body)])
+      const signature = createHmac('sha256', secretBytes).update(signed).digest('base64')
+      return new Headers({
+        'content-type': 'application/json',
+        'webhook-id': webhookId,
+        'webhook-timestamp': timestamp,
+        'webhook-signature': `v1,${signature}`,
+      })
+    }
+    const firstBody = encode('{"type":"invoice.paid","amount":1}')
+    const changedBody = encode('{"type":"invoice.paid","amount":2}')
+    const first = await ingestWebhook({ endpoint, headers: makeHeaders(firstBody), rawBody: firstBody, store, nowMs })
+    const duplicate = await ingestWebhook({ endpoint, headers: makeHeaders(firstBody), rawBody: firstBody, store, nowMs })
+    const conflict = await ingestWebhook({ endpoint, headers: makeHeaders(changedBody), rawBody: changedBody, store, nowMs })
+
+    assert.equal(first.status, 202)
+    assert.equal(store.events[0].idempotencyKey, webhookId)
+    assert.equal(duplicate.status, 200)
+    assert.equal(conflict.status, 409)
+
+    const otherEndpoint: EndpointConfig = {
+      id: 'ep_custom_b',
+      ownerId: 'usr_1',
+      provider: 'custom',
+      active: true,
+      auth: { type: 'shared_secret', headerName: 'x-webhook-secret', secret: 'custom-secret' },
+    }
+    const crossEndpoint = await ingestWebhook({
+      endpoint: otherEndpoint,
+      headers: new Headers({ 'x-webhook-secret': 'custom-secret', 'x-idempotency-key': webhookId }),
+      rawBody: firstBody,
+      store,
+      nowMs,
+    })
+    assert.equal(crossEndpoint.status, 202)
   })
 
   it('verifies Stripe v1 signature, ignores v0, enforces tolerance, and supports rotation', async () => {
