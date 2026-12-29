@@ -255,7 +255,7 @@ describe('Hono app integration', () => {
       },
     })
     const publicConfig = await app.request('/api/config')
-    assert.equal((await publicConfig.json() as { appVersion: string }).appVersion, '0.5.2')
+    assert.equal((await publicConfig.json() as { appVersion: string }).appVersion, '0.5.3')
     const unauthenticatedToggle = await app.request('/api/settings/fail-open', {
       method: 'PATCH',
       headers: { 'content-type': 'application/json' },

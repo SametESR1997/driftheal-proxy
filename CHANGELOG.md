@@ -4,6 +4,14 @@ All notable changes to DriftHeal Proxy are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.3] - 2026-12-29
+
+- Added a persistent Light Mode appearance with a polished light Liquid Glass palette, while keeping Dark Mode as the default and preserving the independent Liquid Glass preference.
+- Stabilized Liquid Glass preference controls across enabled and disabled states, corrected sign-in actions and Forgot Password placement, and compacted the mobile metrics grid.
+- Improved shared button and focus states, Cloudflare widget spacing, the Emergency fail-open touch target, and the Rules empty state.
+- Refreshed the built-in password reset email with responsive HTML and equivalent plain text. Configured Brevo templates remain externally managed and must be updated separately.
+- Standardized the visible product brand as DriftHeal and incremented the PWA shell cache to v9.
+
 ## [0.5.2] - 2026-12-27
 
 ### Added

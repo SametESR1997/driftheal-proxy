@@ -126,7 +126,7 @@ The live PostgreSQL integration test (`src/store/postgres.live.test.ts`) runs au
 | `AI_API_URL`, `AI_API_KEY`, `AI_MODEL` | Optional | Enables OpenAI-compatible AI rule proposals on masked diffs |
 | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `TELEGRAM_WEBHOOK_SECRET`, `PUBLIC_BASE_URL` | Optional | Enables Telegram drift alerts and inline Approve/Reject callbacks |
 | `TURNSTILE_SITE_KEY`, `TURNSTILE_SECRET_KEY` | Optional | Enables Cloudflare Turnstile bot protection on Sign Up, Sign In, and Forgot Password (leave empty to skip in local dev) |
-| `BREVO_API_KEY`, `BREVO_TEMPLATE_ID`, `MAIL_FROM_EMAIL`, `MAIL_FROM_NAME` | Optional | Enables Brevo HTTP API 6-digit password reset emails (`BREVO_TEMPLATE_ID` defaults to `1` in `.env.example` / `render.yaml`) |
+| `BREVO_API_KEY`, `BREVO_TEMPLATE_ID`, `MAIL_FROM_EMAIL`, `MAIL_FROM_NAME` | Optional | Enables Brevo HTTP API 6-digit password reset emails (`BREVO_TEMPLATE_ID` defaults to `1` in `.env.example` / `render.yaml`). When configured, the Brevo-managed template is used instead of the built-in HTML/text email and must be updated separately. |
 
 ## Deployment (Render + Neon)
 

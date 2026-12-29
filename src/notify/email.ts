@@ -65,11 +65,11 @@ export function createBrevoPasswordResetSender(config: BrevoEmailConfig): Passwo
         EXPIRES_MIN: input.expiresMinutes,
       }
     } else {
-      payload.subject = 'Your DriftHeal Proxy password reset code'
+      payload.subject = 'Your DriftHeal password reset code'
       payload.textContent = [
-        'Hi,',
+        'Hello,',
         '',
-        'We received a request to reset the password for your DriftHeal Proxy account.',
+        'We received a request to reset the password for your DriftHeal account.',
         '',
         `Verification code: ${input.code}`,
         '',
@@ -77,17 +77,23 @@ export function createBrevoPasswordResetSender(config: BrevoEmailConfig): Passwo
         '',
         'If you did not request a password reset, you can safely ignore this email.',
         '',
-        `- DriftHeal Proxy (${baseUrl})`,
+        `Need help? Contact driftheal-help@outlook.com.`,
+        '',
+        `DriftHeal · DriftHeal Proxy (${baseUrl})`,
       ].join('\n')
       payload.htmlContent = [
-        '<div style="margin:0;padding:32px 16px;background:#0b1220;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;color:#e8eefc;">',
-        '<div style="max-width:480px;margin:0 auto;background:#131c31;border:1px solid #2a3a5e;border-radius:12px;padding:28px;">',
-        '<h1 style="margin:0 0 8px;font-size:20px;color:#e8eefc;">DriftHeal Proxy</h1>',
-        '<p style="margin:0 0 20px;font-size:14px;color:#98a6c7;line-height:1.5;">We received a request to reset your password. Enter this 6-digit verification code to choose a new password:</p>',
-        `<div style="margin:20px 0;padding:16px;background:#0b1220;border:1px solid #38bdf8;border-radius:10px;text-align:center;font-size:32px;font-weight:700;letter-spacing:8px;color:#38bdf8;font-family:ui-monospace,SFMono-Regular,monospace;">${input.code}</div>`,
-        `<p style="margin:16px 0 0;font-size:13px;color:#98a6c7;line-height:1.5;">This code expires in <strong style="color:#e8eefc;">${input.expiresMinutes} minutes</strong> and can only be used once.</p>`,
-        '<p style="margin:12px 0 0;font-size:13px;color:#98a6c7;line-height:1.5;">If you did not request a password reset, you can safely ignore this email.</p>',
-        '</div></div>',
+        '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light"><title>DriftHeal password reset</title></head>',
+        '<body style="margin:0;padding:0;background:#eaf2f8;font-family:Arial,Helvetica,sans-serif;color:#102337;">',
+        '<div style="display:none;max-height:0;overflow:hidden;opacity:0;">Your secure DriftHeal password reset code.</div>',
+        '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background:#eaf2f8;"><tr><td align="center" style="padding:32px 14px;">',
+        '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="max-width:520px;background:#ffffff;border:1px solid #d7e5ef;border-radius:18px;overflow:hidden;">',
+        '<tr><td style="padding:28px 30px 10px;"><div style="font-size:12px;font-weight:700;letter-spacing:2px;text-transform:uppercase;color:#0789a7;">DRIFTHEAL</div><h1 style="margin:10px 0 0;font-size:24px;line-height:1.25;color:#102337;">Reset your password</h1></td></tr>',
+        '<tr><td style="padding:8px 30px 0;font-size:15px;line-height:1.6;color:#43586b;">We received a request to reset the password for your account. Enter this code in the DriftHeal Proxy app:</td></tr>',
+        `<tr><td align="center" style="padding:22px 30px;"><div style="display:inline-block;padding:16px 22px;background:#e8f9fc;border:1px solid #9bdce8;border-radius:12px;color:#087f9c;font-family:Consolas,'Courier New',monospace;font-size:32px;font-weight:700;letter-spacing:8px;">${input.code}</div></td></tr>`,
+        `<tr><td style="padding:0 30px;font-size:14px;line-height:1.6;color:#43586b;">This code expires in <strong style="color:#102337;">${input.expiresMinutes} minutes</strong> and can only be used once.</td></tr>`,
+        '<tr><td style="padding:14px 30px 24px;font-size:14px;line-height:1.6;color:#43586b;">If you did not request this change, you can safely ignore this email. Your password will not change.</td></tr>',
+        '<tr><td style="padding:18px 30px;background:#f5f9fc;border-top:1px solid #e3edf4;font-size:12px;line-height:1.6;color:#64788a;">Need help? <a href="mailto:driftheal-help@outlook.com" style="color:#087f9c;">Contact DriftHeal support</a>.<br>DriftHeal · DriftHeal Proxy</td></tr>',
+        '</table></td></tr></table></body></html>',
       ].join('')
     }
 

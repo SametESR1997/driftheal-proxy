@@ -24,7 +24,7 @@ describe('maintenance mode', () => {
 
     const health = await app.request('/health')
     assert.equal(health.status, 200)
-    assert.deepEqual(await health.json(), { status: 'ok', version: '0.5.2' })
+    assert.deepEqual(await health.json(), { status: 'ok', version: '0.5.3' })
 
     const root = await app.request('/', { headers: { accept: 'text/html' } })
     assert.equal(root.status, 503)
