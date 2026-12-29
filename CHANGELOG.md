@@ -4,6 +4,26 @@ All notable changes to DriftHeal Proxy are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.4] - 2026-12-29
+
+### Added
+
+- Added the provided custom icons to the Endpoints, Events, Rules, Privacy, and Settings navigation items, with icons above labels on mobile and beside labels in the desktop sidebar.
+- Added the provided Rules illustration to the Rules heading and empty state.
+- Added a copy-ready standalone Brevo password reset HTML template at `docs/brevo-password-reset-template.html` with `{{params.CODE}}` and `{{params.EXPIRES_MIN}}` variables.
+
+### Fixed
+
+- Corrected light-theme support and GitHub link surfaces, Liquid Glass label contrast, and the duplicate Daylight Mode switch label.
+- Kept Forgot password as a stable tertiary text action instead of allowing global button styles to turn it into a filled button; improved its keyboard focus indicator.
+- Moved the authentication brand mark up slightly, centered checkbox ticks, and preserved the full Emergency fail-open row as a large touch target.
+- Allowed the public logo image to load in cross-origin email clients and used a cache-busted logo URL in password reset emails.
+- Split webhook ingress limits into a trusted-proxy source-IP + endpoint limit for failed authentication attempts (60/min by default) and the endpoint's existing 120/min quota after successful authentication. Invalid signatures cannot spend the authenticated endpoint quota or block valid requests from the same source IP.
+
+### Changed
+
+- Bumped the app, API, and delivery user-agent version to `0.5.4`; incremented the PWA shell cache to `v10`.
+
 ## [0.5.3] - 2026-12-29
 
 - Added a persistent Light Mode appearance with a polished light Liquid Glass palette, while keeping Dark Mode as the default and preserving the independent Liquid Glass preference.

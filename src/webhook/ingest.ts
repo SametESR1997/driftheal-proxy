@@ -37,12 +37,15 @@ export interface IngestInput {
   rawBody: Uint8Array
   store: WebhookStore
   nowMs?: number
+  afterAuth?: () => { allowed: boolean; retryAfterSec: number }
+  onAuthFailure?: () => { allowed: boolean; retryAfterSec: number }
 }
 
 export type IngestResult =
   | { status: 202; body: { status: 'accepted'; eventId: string } }
   | { status: 200; body: { status: 'duplicate'; eventId: string } }
   | { status: 409; body: { status: 'error'; reason: 'idempotency_conflict' } }
+  | { status: 429; body: { status: 'error'; reason: 'rate_limited' }; retryAfterSec: number }
   | {
       status: 400 | 401 | 404 | 413 | 500 | 503
       body: { status: 'error'; reason: string }
@@ -94,9 +97,28 @@ export async function ingestWebhook(input: IngestInput): Promise<IngestResult> {
   // Authenticate on raw bytes before decoding or parsing JSON.
   const auth = verifyEndpointRequest(endpoint.auth, headers, rawBody, Math.floor(nowMs / 1000))
   if (!auth.ok) {
+    if (auth.reason !== 'not_configured') {
+      const failureLimit = input.onAuthFailure?.()
+      if (failureLimit && !failureLimit.allowed) {
+        return {
+          status: 429,
+          body: { status: 'error', reason: 'rate_limited' },
+          retryAfterSec: failureLimit.retryAfterSec,
+        }
+      }
+    }
     return auth.reason === 'not_configured'
       ? { status: 500, body: { status: 'error', reason: 'auth_not_configured' } }
       : { status: 401, body: { status: 'error', reason: 'invalid_credentials' } }
+  }
+
+  const admission = input.afterAuth?.()
+  if (admission && !admission.allowed) {
+    return {
+      status: 429,
+      body: { status: 'error', reason: 'rate_limited' },
+      retryAfterSec: admission.retryAfterSec,
+    }
   }
 
   let parsedPayload: unknown

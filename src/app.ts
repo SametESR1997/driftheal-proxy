@@ -111,6 +111,7 @@ export interface AppConfig {
   trustedProxyHops?: number
   authRateLimitMax?: number
   webhookRateLimitMax?: number
+  webhookAuthFailureRateLimitMax?: number
   checkReady?: () => Promise<boolean>
   metricsToken?: string
   metrics?: MetricsRegistry
@@ -293,9 +294,14 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
     maxRequests: 3,
     nowMs,
   })
-  const webhookRateLimit = createRateLimiter({
+  const authenticatedWebhookRateLimit = createRateLimiter({
     windowMs: 60_000,
     maxRequests: config.webhookRateLimitMax ?? 120,
+    nowMs,
+  })
+  const webhookAuthFailureRateLimit = createRateLimiter({
+    windowMs: 60_000,
+    maxRequests: config.webhookAuthFailureRateLimitMax ?? 60,
     nowMs,
   })
   const replayBatchRateLimit = createRateLimiter({ windowMs: 60_000, maxRequests: 5, nowMs })
@@ -327,6 +333,7 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
   app.use(
     '*',
     secureHeaders({
+      crossOriginResourcePolicy: false,
       contentSecurityPolicy: {
         defaultSrc: ["'self'"],
         scriptSrc: ["'self'", 'https://challenges.cloudflare.com'],
@@ -347,6 +354,12 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
       xContentTypeOptions: 'nosniff',
     }),
   )
+  app.use('*', async (c, next) => {
+    await next()
+    // Keep all app responses same-origin except the public logo that is embedded
+    // by transactional email clients from outside this site's origin.
+    c.header('Cross-Origin-Resource-Policy', c.req.path === '/logo.png' ? 'cross-origin' : 'same-origin')
+  })
   app.use('*', timeout(15_000))
 
   app.onError((err, c) => {
@@ -420,11 +433,6 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
     }),
     async (c) => {
       const endpointId = c.req.param('endpointId')
-      const limit = webhookRateLimit('webhook', endpointId)
-      if (!limit.allowed) {
-        c.header('Retry-After', String(limit.retryAfterSec))
-        return c.json({ status: 'error', reason: 'rate_limited' }, 429)
-      }
       const record = await store.findEndpointById(endpointId)
       if (!record || !record.active) {
         return c.json({ status: 'error', reason: 'not_found' }, 404)
@@ -457,7 +465,24 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
         rawBody,
         store,
         nowMs: nowMs(),
+        afterAuth: () => authenticatedWebhookRateLimit('webhook', record.id),
+        onAuthFailure: () => trustProxy
+          ? webhookAuthFailureRateLimit('webhook_auth_failure', `${clientKeyOf(c.req.raw.headers)}:${record.id}`)
+          : { allowed: true, retryAfterSec: 0 },
       })
+
+      if (result.status === 429) {
+        c.header('Retry-After', String(result.retryAfterSec))
+        logger.warn({
+          component: 'webhook',
+          operation: 'rate_limit',
+          requestId: c.get('requestId'),
+          outcome: 'rejected',
+          errorCode: 'rate_limited',
+          meta: { provider: record.provider, endpointId: record.id },
+        })
+        return c.json(result.body, 429)
+      }
 
       if (result.status === 409) {
         metrics.incCounter('driftheal_idempotency_conflicts_total', { provider: record.provider })
