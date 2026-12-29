@@ -1492,7 +1492,7 @@ button.link-button:focus-visible {
   }
 }
 
-/* v0.5.4 navigation, light-theme contrast, and auth control fixes. */
+/* v0.5.5 navigation, security, and auth control fixes. */
 .auth-card {
   padding-top: 20px;
 }

@@ -50,7 +50,8 @@ Destination Service
 - **Optional AI drift suggestions**: OpenAI-compatible adapter (`AI_API_URL`, `AI_API_KEY`, `AI_MODEL`) that sends only masked payloads and sandbox-verifies every proposal before saving it as `proposed`.
 - **Optional Telegram alerts & inline approval**: Masked drift notifications with fail-closed callback verification (`X-Telegram-Bot-Api-Secret-Token` + `chat_id` check + idempotent state transition).
 - **Optional Turnstile & Brevo password reset**: Confirm-password validation on Sign Up and Reset Password, optional Cloudflare Turnstile bot protection on authentication endpoints, and optional Brevo 6-digit email password reset codes (hashed at rest, 10 min TTL, single-use, anti-enumeration).
-- **SSRF & privacy controls**: HTTPS-only destination policy by default, private/loopback/link-local/metadata IP blocking (IPv4 & IPv6), DNS pinning against rebinding, blocked `3xx` redirects, AES-256-GCM secret encryption, `scrypt` password hashing, opaque `HttpOnly` session cookies, PII masking, retention purging, and account erasure (`NULL`-based erasure + pseudonymized `audit_logs`).
+- **SSRF & privacy controls**: HTTPS-only destination policy by default, private/loopback/link-local/metadata IP blocking (IPv4 & IPv6), DNS pinning against rebinding, blocked `3xx` redirects, a hard total delivery deadline, AES-256-GCM secret encryption, `scrypt` password hashing, opaque `HttpOnly` session cookies, PII masking, retention purging, and account erasure that scrubs destinations, schemas, rules, and payloads while keeping pseudonymized `audit_logs`.
+- **Public demo limits**: Up to 20 endpoints per account, bounded request rates, and automatic cleanup of expired events and sessions.
 - **Endpoint-level privacy controls**: Configure custom JSON Pointer `maskPaths` when creating or editing an endpoint, including wildcard segments such as `/users/*/nationalId`.
 - **Responsive React 19 PWA dashboard**: Mobile bottom navigation and desktop sidebar layout with endpoint drift controls, searchable cursor-paged Events, batch replay preview, Rules, Privacy controls, and appearance settings. Optional Liquid Glass UI effects are enabled by default and can be switched off for solid, lower-cost rendering.
 
@@ -121,12 +122,13 @@ The live PostgreSQL integration test (`src/store/postgres.live.test.ts`) runs au
 | `JSONATA_WORKER_POOL_SIZE` | No | JSONata worker count (`1`–`4`, default `2`), with a `32 MB` old-generation memory cap per worker and up to `32` queued transforms |
 | `LOG_LEVEL`, `LOG_FORMAT` | No | Structured log level (`DEBUG`/`INFO`/`WARN`/`ERROR`) and format (`json`/`text`) |
 | `METRICS_TOKEN` | Optional | Bearer token enabling `GET /metrics` (returns `404` when unset) |
-| `TRUST_PROXY` | Behind proxy | Set to `1` when behind a trusted reverse proxy setting `X-Forwarded-For` |
+| `TRUST_PROXY` | Behind proxy | Set to `1` when behind a trusted reverse proxy setting `X-Forwarded-For`. Direct Node connections use the socket IP for rate limits when this is `0` |
 | `ALLOW_HTTP_TARGETS` | No | Set to `1` only in local dev to allow non-private `http://` targets |
 | `AI_API_URL`, `AI_API_KEY`, `AI_MODEL` | Optional | Enables OpenAI-compatible AI rule proposals on masked diffs |
-| `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `TELEGRAM_WEBHOOK_SECRET`, `PUBLIC_BASE_URL` | Optional | Enables Telegram drift alerts and inline Approve/Reject callbacks |
+| `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `TELEGRAM_WEBHOOK_SECRET`, `TELEGRAM_OWNER_ID`, `PUBLIC_BASE_URL` | Optional | Enables Telegram drift alerts and inline Approve/Reject callbacks. `TELEGRAM_OWNER_ID` is required when the other Telegram values are set and must match the account UUID receiving alerts |
 | `TURNSTILE_SITE_KEY`, `TURNSTILE_SECRET_KEY` | Optional | Enables Cloudflare Turnstile bot protection on Sign Up, Sign In, and Forgot Password (leave empty to skip in local dev) |
 | `BREVO_API_KEY`, `BREVO_TEMPLATE_ID`, `MAIL_FROM_EMAIL`, `MAIL_FROM_NAME` | Optional | Enables Brevo HTTP API 6-digit password reset emails (`BREVO_TEMPLATE_ID` defaults to `1` in `.env.example` / `render.yaml`). When configured, Brevo's managed template is sent instead of the built-in HTML/text email. The ready-to-paste HTML for the configured template is [`docs/brevo-password-reset-template.html`](docs/brevo-password-reset-template.html); update and activate the Brevo template separately. |
+| `MAINTENANCE_MODE` | Production | Production defaults to maintenance mode unless this is explicitly set to `0`. Set it to `1` to show the 503 maintenance page without starting the database or worker |
 
 ## Deployment (Render + Neon)
 
@@ -141,8 +143,10 @@ The live PostgreSQL integration test (`src/store/postgres.live.test.ts`) runs au
 
 ```bash
 docker build -t driftheal-proxy .
-docker run --rm -p 3000:3000 driftheal-proxy
+docker run --rm -p 3000:3000 --env-file .env.local -e NODE_ENV=production -e MAINTENANCE_MODE=0 driftheal-proxy
 ```
+
+Before running the container, copy `.env.example` to `.env.local` and set `DATABASE_URL` (and preferably `DATABASE_URL_UNPOOLED` for migrations) plus a generated `DRIFTHEAL_MASTER_KEY`. The Docker image runs migrations at startup; an empty database URL makes the container exit. Production mode also defaults to the maintenance page unless `MAINTENANCE_MODE=0` is set.
 
 ## Documentation
 

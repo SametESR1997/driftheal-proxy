@@ -4,6 +4,24 @@ All notable changes to DriftHeal Proxy are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.5] - 2026-12-30
+
+### Fixed
+
+- Rejected `pattern` and `patternProperties` in user supplied Golden Schemas to prevent catastrophic regular expression evaluation.
+- Applied a hard five second total deadline to DNS resolution and webhook delivery, and treated every 2xx response as delivered without buffering its body.
+- Kept password reset responses uniform when storage or email sending fails; email dispatch no longer delays the response.
+- Purged expired events and sessions at startup and on the six hour cleanup interval.
+- Scrubbed endpoint names, destination URLs, Golden Schemas, masks, healing rules, event payloads, and idempotency keys during account erasure.
+- Scoped auth rate limits to the direct socket IP when `TRUST_PROXY` is disabled, and capped accounts at 20 endpoints.
+- Prevented rejected or otherwise decided healing rules from being approved again, reset the retry budget for DLQ replays, and wake the worker after manual replays.
+- Validated custom HTTP header names, masked checksum-valid spaced IBANs, and called out extra fields omitted by suggested rename rules.
+- Documented Telegram owner configuration, maintenance mode, and the Docker database and key requirements.
+
+### Changed
+
+- Bumped the app and delivery user-agent to `0.5.5`; incremented the PWA shell cache to `v11`.
+
 ## [0.5.4] - 2026-12-29
 
 ### Added

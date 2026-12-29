@@ -5,6 +5,38 @@ import { generateMasterKey } from '../crypto/secrets.ts'
 import { PostgresStore, type PgQueryable } from './postgres.ts'
 
 describe('PostgresStore SQL contract', () => {
+  it('checks the endpoint quota while locking the account row', async () => {
+    const calls: Array<{ text: string; values: unknown[] }> = []
+    const fakePool: PgQueryable = {
+      async query(text, values = []) {
+        calls.push({ text, values })
+        if (text.includes('SELECT id FROM users')) return { rows: [{ id: values[0] }], rowCount: 1 }
+        if (text.includes('COUNT(*)')) return { rows: [{ endpoint_count: 20 }], rowCount: 1 }
+        return { rows: [], rowCount: 0 }
+      },
+    }
+    const store = new PostgresStore(fakePool, createPayloadKeyRing(generateMasterKey()))
+    await assert.rejects(
+      () => store.createEndpoint({
+        ownerId: '00000000-0000-4000-8000-000000000001',
+        name: 'Over quota',
+        provider: 'custom',
+        targetUrl: 'https://hooks.example.com/quota',
+        authType: 'shared_secret',
+        authConfigEncrypted: 'encrypted',
+        targetSecretEncrypted: null,
+        mode: 'safe',
+        goldenSchema: null,
+        retentionDays: 30,
+        maxBodyBytes: 1024 * 1024,
+      }),
+      /endpoint_limit_reached/,
+    )
+    assert.ok(calls[0].text.includes('FOR UPDATE'))
+    assert.ok(calls[1].text.includes('COUNT(*)'))
+    assert.equal(calls.some((call) => call.text.includes('INSERT INTO endpoints')), false)
+  })
+
   it('encrypts raw payloads with AES-256-GCM AAD, uses ON CONFLICT idempotency, and clears both legacy and encrypted columns on erasure', async () => {
     const keyRing = createPayloadKeyRing(generateMasterKey())
     const calls: Array<{ text: string; values: unknown[] }> = []
@@ -54,6 +86,10 @@ describe('PostgresStore SQL contract', () => {
     )
     assert.equal(erased, true)
     assert.ok(calls.some((c) => c.text.includes('email = NULL') && c.text.includes('name = NULL')))
+    assert.ok(calls.some((c) => c.text.includes("target_url = 'https://deleted.invalid/'") && c.text.includes('golden_schema = NULL')))
+    assert.ok(calls.some((c) => c.text.includes('DELETE FROM healing_rules WHERE owner_id = $1')))
+    assert.ok(calls.some((c) => c.text.includes("safe_headers = '{}'::jsonb, idempotency_key = NULL")))
+    assert.ok(calls.some((c) => c.text.includes('UPDATE webhook_events SET rule_id = NULL')))
     assert.ok(
       calls.some(
         (c) =>
@@ -65,6 +101,10 @@ describe('PostgresStore SQL contract', () => {
     )
     const audits = calls.some((c) => c.text.includes('INSERT INTO audit_logs'))
     assert.ok(audits)
+
+    calls.length = 0
+    await store.purgeExpiredSessions('2026-12-25T02:00:00.000Z')
+    assert.ok(calls[0].text.includes('DELETE FROM sessions WHERE expires_at <= $1::timestamptz'))
   })
 
   it('maps PostgreSQL unique violation 23505 to email_already_exists', async () => {

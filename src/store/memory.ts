@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { safeEqual } from '../webhook/auth.ts'
 import type { NewWebhookEvent } from '../webhook/ingest.ts'
+import { MAX_ENDPOINTS_PER_OWNER } from './types.ts'
 import type {
   AuditLogRecord,
   ClaimEventResult,
@@ -11,7 +12,6 @@ import type {
   EndpointRecord,
   EventStatus,
   HealingRuleRecord,
-  HealingRuleStatus,
   PasswordResetCodeRecord,
   SessionRecord,
   UserRecord,
@@ -179,6 +179,8 @@ export class MemoryStore implements DriftHealStore {
   }
 
   async createEndpoint(input: CreateEndpointInput): Promise<EndpointRecord> {
+    const ownedCount = Array.from(this.endpoints.values()).filter((ep) => ep.ownerId === input.ownerId).length
+    if (ownedCount >= MAX_ENDPOINTS_PER_OWNER) throw new Error('endpoint_limit_reached')
     const now = new Date().toISOString()
     const record: EndpointRecord = {
       id: randomUUID(),
@@ -379,6 +381,7 @@ export class MemoryStore implements DriftHealStore {
     const claimed: WebhookEventRecord = {
       ...existing,
       status: 'accepted',
+      attemptCount: existing.status === 'dlq' ? 0 : existing.attemptCount,
       nextAttemptAtIso: nowIso,
       leaseExpiresAtIso: leaseUntilIso,
       leaseOwner,
@@ -403,6 +406,7 @@ export class MemoryStore implements DriftHealStore {
     this.events.set(eventId, {
       ...event,
       status: 'accepted',
+      attemptCount: event.status === 'dlq' ? 0 : event.attemptCount,
       nextAttemptAtIso: nowIso,
       leaseExpiresAtIso: null,
       leaseOwner: null,
@@ -636,11 +640,11 @@ export class MemoryStore implements DriftHealStore {
   async setHealingRuleStatus(
     ruleId: string,
     ownerId: string,
-    status: HealingRuleStatus,
+    status: 'approved' | 'rejected',
     approvedBy: string | null,
   ): Promise<HealingRuleRecord | null> {
     const existing = this.rules.get(ruleId)
-    if (!existing || existing.ownerId !== ownerId) return null
+    if (!existing || existing.ownerId !== ownerId || existing.status !== 'proposed') return null
     const now = new Date().toISOString()
     if (status === 'approved') {
       for (const other of this.rules.values()) {
@@ -690,6 +694,7 @@ export class MemoryStore implements DriftHealStore {
         this.events.set(id, {
           ...ev,
           rawBody: new Uint8Array(),
+          idempotencyKey: null,
           transformedBody: null,
           safeHeaders: {},
           driftSummary: null,
@@ -703,6 +708,17 @@ export class MemoryStore implements DriftHealStore {
       }
     }
     return erased
+  }
+
+  async purgeExpiredSessions(nowIso: string): Promise<number> {
+    let removed = 0
+    for (const [tokenHash, session] of this.sessions.entries()) {
+      if (session.expiresAtIso <= nowIso) {
+        this.sessions.delete(tokenHash)
+        removed += 1
+      }
+    }
+    return removed
   }
 
   async eraseUserAccount(userId: string, userRefHash: string, nowIso: string): Promise<boolean> {
@@ -733,12 +749,20 @@ export class MemoryStore implements DriftHealStore {
       if (ep.ownerId === userId) {
         this.endpoints.set(id, {
           ...ep,
+          name: 'Deleted endpoint',
+          targetUrl: 'https://deleted.invalid/',
           active: false,
           authConfigEncrypted: null,
           targetSecretEncrypted: null,
+          goldenSchema: null,
+          maskPaths: [],
           updatedAtIso: nowIso,
         })
       }
+    }
+
+    for (const [ruleId, rule] of this.rules.entries()) {
+      if (rule.ownerId === userId) this.rules.delete(ruleId)
     }
 
     for (const [id, ev] of this.events.entries()) {
@@ -746,7 +770,9 @@ export class MemoryStore implements DriftHealStore {
         this.events.set(id, {
           ...ev,
           rawBody: new Uint8Array(),
+          idempotencyKey: null,
           transformedBody: null,
+          ruleId: null,
           safeHeaders: {},
           driftSummary: null,
           status: 'erased',

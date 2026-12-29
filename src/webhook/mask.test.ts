@@ -112,6 +112,14 @@ describe('AI and log PII masking', () => {
     assert.ok(JSON.stringify(maskForLogOrAi(deep)).includes('[TRUNCATED_DEPTH]'))
   })
 
+  it('redacts checksum-valid IBANs written with spaces in free text', () => {
+    const valid = redactFreeText('Use this account: DE89 3704 0044 0532 0130 00 for settlement')
+    assert.equal(valid, 'Use this account: [REDACTED_IBAN] for settlement')
+
+    const invalid = redactFreeText('Reference: DE89 3704 0044 0532 0130 01')
+    assert.ok(!invalid.includes('[REDACTED_IBAN]'))
+  })
+
   it('redacts personal names, city/address fields, numeric phones, and checksum-valid numeric/text TCKN', () => {
     const validTckn = 10000000146
     assert.equal(isValidTckn(String(validTckn)), true)

@@ -84,6 +84,30 @@ if (maintenanceMode) {
     store = new MemoryStore()
   }
 
+  const purgeExpiredData = async () => {
+    try {
+      await store.purgeExpiredEvents(new Date().toISOString())
+    } catch (err) {
+      logger.error({
+        component: 'retention',
+        operation: 'purge_expired_events',
+        outcome: 'error',
+        errorCode: sanitizeErrorCode(err),
+      })
+    }
+    try {
+      await store.purgeExpiredSessions(new Date().toISOString())
+    } catch (err) {
+      logger.error({
+        component: 'retention',
+        operation: 'purge_expired_sessions',
+        outcome: 'error',
+        errorCode: sanitizeErrorCode(err),
+      })
+    }
+  }
+  await purgeExpiredData()
+
   const rawIdleRecoveryMs = Number(process.env.WORKER_IDLE_RECOVERY_INTERVAL_MS ?? 0)
   const workerIdleRecoveryMs =
     Number.isFinite(rawIdleRecoveryMs) && rawIdleRecoveryMs >= 5_000
@@ -238,14 +262,7 @@ if (maintenanceMode) {
   workerPollTimer?.unref()
 
   const retentionTimer = setInterval(() => {
-    void store.purgeExpiredEvents(new Date().toISOString()).catch((err) => {
-      logger.error({
-        component: 'retention',
-        operation: 'purge_expired',
-        outcome: 'error',
-        errorCode: sanitizeErrorCode(err),
-      })
-    })
+    void purgeExpiredData()
   }, 6 * 60 * 60 * 1000)
   retentionTimer.unref()
 
