@@ -4,7 +4,17 @@ import { createApp } from '../app.ts'
 import { generateMasterKey, sha256Hex } from '../crypto/secrets.ts'
 import { createBrevoPasswordResetSender } from '../notify/email.ts'
 import { MemoryStore } from '../store/memory.ts'
+import { verifySharedSecretHeader } from '../webhook/auth.ts'
 import { verifyTurnstileToken } from './turnstile.ts'
+
+describe('shared secret header configuration', () => {
+  it('rejects invalid stored header names without throwing', () => {
+    assert.deepEqual(verifySharedSecretHeader(new Headers(), 'secret', 'my secret'), {
+      ok: false,
+      reason: 'invalid_credentials',
+    })
+  })
+})
 
 describe('Cloudflare Turnstile verification', () => {
   it('accepts valid tokens, rejects missing/invalid tokens, and fails closed on network error', async () => {
@@ -142,7 +152,7 @@ describe('Confirm password, Turnstile, and password reset flow', () => {
       passwordResetEnabled: boolean
     }
     assert.deepEqual(cfg, {
-      appVersion: '0.5.4',
+      appVersion: '0.5.5',
       turnstileSiteKey: 'public-site-key',
       passwordResetEnabled: true,
     })

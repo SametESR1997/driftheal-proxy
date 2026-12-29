@@ -164,6 +164,29 @@ describe('replay atomicity and race conditions', () => {
     assert.equal(finalEv?.leaseExpiresAtIso, null)
     assert.equal(finalEv?.leaseOwner, null)
   })
+
+  it('resets the retry budget when replaying a DLQ event', async () => {
+    const { store, masterKey, userA, eventId } = await setupFixture()
+    await store.updateEvent(eventId, {
+      status: 'dlq',
+      attemptCount: 4,
+      nextAttemptAtIso: null,
+      leaseExpiresAtIso: null,
+      leaseOwner: null,
+    })
+
+    const replay = await replayEvent(eventId, userA.id, {
+      store,
+      masterKey,
+      maxAttempts: 5,
+      deliver: async () => ({ ok: false, statusCode: 503, errorCode: 'http_503', durationMs: 1 }),
+      nowMs: () => Date.parse('2026-12-26T10:08:00.000Z'),
+    })
+    assert.deepEqual(replay, { ok: true, outcome: 'retrying' })
+    const after = await store.findEventById(eventId)
+    assert.equal(after?.attemptCount, 1)
+    assert.equal(after?.status, 'retrying')
+  })
 })
 
 describe('worker lease separation and crash recovery', () => {

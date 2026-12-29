@@ -265,7 +265,7 @@ export function buildDeliveryHeaders(input: {
   }
   headers['content-type'] = input.contentType
   headers['content-length'] = input.bodyLength
-  headers['user-agent'] = 'DriftHeal-Proxy/0.5.4'
+  headers['user-agent'] = 'DriftHeal-Proxy/0.5.5'
   headers['x-driftheal-event-id'] = input.eventId
   if (input.idempotencyKey && /^[\x20-\x7e]{1,255}$/.test(input.idempotencyKey)) {
     headers['x-idempotency-key'] = input.idempotencyKey
@@ -294,16 +294,30 @@ export async function deliverWebhookSafely(input: {
   driftContext?: { severity: 'critical' | 'high' | 'low'; driftId: string }
 }): Promise<DeliveryResponse> {
   const start = Date.now()
+  const timeoutMs = Math.max(1, input.timeoutMs ?? DEFAULT_TIMEOUT_MS)
   const syntax = validateTargetUrlSyntax(input.targetUrl, input.policy)
   if (!syntax.ok) {
     return { ok: false, statusCode: null, errorCode: syntax.reason, durationMs: Date.now() - start }
   }
 
+  const dnsTimedOut = Symbol('dns_timeout')
+  let dnsTimer: NodeJS.Timeout | undefined
   let resolved: { ok: true; records: PinnedRecord[] } | { ok: false; reason: string }
   try {
-    resolved = await resolveSafeTarget(syntax.url)
+    const result = await Promise.race([
+      resolveSafeTarget(syntax.url),
+      new Promise<typeof dnsTimedOut>((resolve) => {
+        dnsTimer = setTimeout(() => resolve(dnsTimedOut), timeoutMs)
+      }),
+    ])
+    if (result === dnsTimedOut) {
+      return { ok: false, statusCode: null, errorCode: 'timeout', durationMs: Date.now() - start }
+    }
+    resolved = result
   } catch {
     return { ok: false, statusCode: null, errorCode: 'dns_lookup_failed', durationMs: Date.now() - start }
+  } finally {
+    if (dnsTimer) clearTimeout(dnsTimer)
   }
   if (!resolved.ok) {
     return { ok: false, statusCode: null, errorCode: resolved.reason, durationMs: Date.now() - start }
@@ -321,12 +335,17 @@ export async function deliverWebhookSafely(input: {
 
   const isHttps = syntax.url.protocol === 'https:'
   const transport = isHttps ? https : http
+  const remainingMs = timeoutMs - (Date.now() - start)
+  if (remainingMs <= 0) {
+    return { ok: false, statusCode: null, errorCode: 'timeout', durationMs: Date.now() - start }
+  }
 
   return new Promise<DeliveryResponse>((resolve) => {
     let settled = false
     const finish: FinishDeliveryFn = (statusCode, errorCode, completedCleanly = false, retryAfter = null) => {
       if (settled) return
       settled = true
+      clearTimeout(hardTimer)
       const ok =
         completedCleanly &&
         errorCode === null &&
@@ -343,7 +362,7 @@ export async function deliverWebhookSafely(input: {
       {
         method: 'POST',
         headers,
-        timeout: input.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+        timeout: remainingMs,
         servername: isHttps && isIP(bareHost) === 0 ? bareHost : undefined,
         lookup: (_hostname, opts, cb) => {
           // Node 20+ autoSelectFamily passes { all: true } and requires an array callback.
@@ -355,10 +374,20 @@ export async function deliverWebhookSafely(input: {
         },
       },
       (res) => {
+        const statusCode = res.statusCode ?? 500
+        if (statusCode >= 200 && statusCode < 300) {
+          finish(statusCode, null, true, res.headers['retry-after']?.toString() ?? null)
+          res.destroy()
+          return
+        }
         consumeDeliveryResponse(res, req, MAX_RESPONSE_BYTES, finish)
       },
     )
 
+    const hardTimer = setTimeout(() => {
+      finish(null, 'timeout', false)
+      req.destroy()
+    }, remainingMs)
     req.on('timeout', () => {
       finish(null, 'timeout', false)
       req.destroy()

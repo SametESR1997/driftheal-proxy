@@ -16,6 +16,7 @@ export type EventStatus =
 
 export type HealingRuleStatus = 'proposed' | 'approved' | 'rejected' | 'superseded'
 export type HealingRuleSource = 'manual' | 'deterministic' | 'ai'
+export const MAX_ENDPOINTS_PER_OWNER = 20
 
 export interface HealDecision {
   mode: EndpointMode
@@ -311,7 +312,7 @@ export interface DriftHealStore extends WebhookStore {
   setHealingRuleStatus(
     ruleId: string,
     ownerId: string,
-    status: HealingRuleStatus,
+    status: 'approved' | 'rejected',
     approvedBy: string | null,
   ): Promise<HealingRuleRecord | null>
   incrementRuleUsage(ruleId: string): Promise<void>
@@ -320,5 +321,6 @@ export interface DriftHealStore extends WebhookStore {
   listAuditLogs(): Promise<AuditLogRecord[]>
 
   purgeExpiredEvents(nowIso: string): Promise<number>
+  purgeExpiredSessions(nowIso: string): Promise<number>
   eraseUserAccount(userId: string, userRefHash: string, nowIso: string): Promise<boolean>
 }

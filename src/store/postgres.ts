@@ -11,6 +11,7 @@ import {
 import { defaultMetrics } from '../observability/metrics.ts'
 import { safeEqual } from '../webhook/auth.ts'
 import type { NewWebhookEvent } from '../webhook/ingest.ts'
+import { MAX_ENDPOINTS_PER_OWNER } from './types.ts'
 import type {
   AuditLogRecord,
   AuditInput,
@@ -394,32 +395,46 @@ export class PostgresStore implements DriftHealStore {
 
   async createEndpoint(input: CreateEndpointInput): Promise<EndpointRecord> {
     const id = randomUUID()
-    const { rows } = await this.pool.query(
-      `INSERT INTO endpoints (
-         id, owner_id, name, provider, target_url, auth_type,
-         auth_config_encrypted, target_secret_encrypted, mode,
-         golden_schema, mask_paths, retention_days, max_body_bytes, drift_policy
-       )
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14)
-       RETURNING *`,
-      [
-        id,
-        input.ownerId,
-        input.name,
-        input.provider,
-        input.targetUrl,
-        input.authType,
-        input.authConfigEncrypted,
-        input.targetSecretEncrypted,
-        input.mode,
-        input.goldenSchema ? JSON.stringify(input.goldenSchema) : null,
-        JSON.stringify(input.maskPaths ?? []),
-        input.retentionDays,
-        input.maxBodyBytes,
-        input.driftPolicy ?? 'hold',
-      ],
-    )
-    return mapEndpoint(rows[0])
+    return this.withTransaction(async (client) => {
+      const owner = await client.query(
+        `SELECT id FROM users WHERE id = $1 AND erased_at IS NULL FOR UPDATE`,
+        [input.ownerId],
+      )
+      if (!owner.rows[0]) throw new Error('user_not_found')
+      const count = await client.query(
+        `SELECT COUNT(*)::integer AS endpoint_count FROM endpoints WHERE owner_id = $1`,
+        [input.ownerId],
+      )
+      if (Number(count.rows[0]?.endpoint_count ?? 0) >= MAX_ENDPOINTS_PER_OWNER) {
+        throw new Error('endpoint_limit_reached')
+      }
+      const { rows } = await client.query(
+        `INSERT INTO endpoints (
+           id, owner_id, name, provider, target_url, auth_type,
+           auth_config_encrypted, target_secret_encrypted, mode,
+           golden_schema, mask_paths, retention_days, max_body_bytes, drift_policy
+         )
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14)
+         RETURNING *`,
+        [
+          id,
+          input.ownerId,
+          input.name,
+          input.provider,
+          input.targetUrl,
+          input.authType,
+          input.authConfigEncrypted,
+          input.targetSecretEncrypted,
+          input.mode,
+          input.goldenSchema ? JSON.stringify(input.goldenSchema) : null,
+          JSON.stringify(input.maskPaths ?? []),
+          input.retentionDays,
+          input.maxBodyBytes,
+          input.driftPolicy ?? 'hold',
+        ],
+      )
+      return mapEndpoint(rows[0])
+    })
   }
 
   async listEndpointsByOwner(ownerId: string): Promise<EndpointRecord[]> {
@@ -679,6 +694,7 @@ export class PostgresStore implements DriftHealStore {
     const { rows } = await this.pool.query(
       `UPDATE webhook_events
        SET status = 'accepted',
+           attempt_count = CASE WHEN status = 'dlq' THEN 0 ELSE attempt_count END,
            next_attempt_at = $3::timestamptz,
            lease_expires_at = $3::timestamptz + make_interval(secs => $4),
            lease_owner = $5,
@@ -728,6 +744,7 @@ export class PostgresStore implements DriftHealStore {
     const queued = await this.pool.query(
       `UPDATE webhook_events
        SET status = 'accepted', next_attempt_at = $3::timestamptz,
+           attempt_count = CASE WHEN status = 'dlq' THEN 0 ELSE attempt_count END,
            lease_expires_at = NULL, lease_owner = NULL, last_error = NULL
        WHERE id = $1 AND owner_id = $2 AND status = ANY($4::text[])
          AND (lease_expires_at IS NULL OR lease_expires_at <= $3::timestamptz)
@@ -1074,17 +1091,18 @@ export class PostgresStore implements DriftHealStore {
   async setHealingRuleStatus(
     ruleId: string,
     ownerId: string,
-    status: HealingRuleStatus,
+    status: 'approved' | 'rejected',
     approvedBy: string | null,
   ): Promise<HealingRuleRecord | null> {
     if (!isUuid(ruleId) || !isUuid(ownerId)) return null
     return this.withTransaction(async (client) => {
       const currentRes = await client.query(
-        `SELECT * FROM healing_rules WHERE id = $1 AND owner_id = $2 LIMIT 1`,
+        `SELECT * FROM healing_rules WHERE id = $1 AND owner_id = $2 FOR UPDATE`,
         [ruleId, ownerId],
       )
       if (!currentRes.rows[0]) return null
       const current = mapRule(currentRes.rows[0])
+      if (current.status !== 'proposed') return null
       if (status === 'approved') {
         await client.query(
           `UPDATE healing_rules SET status = 'superseded', updated_at = now()
@@ -1095,7 +1113,7 @@ export class PostgresStore implements DriftHealStore {
       const { rows } = await client.query(
         `UPDATE healing_rules
          SET status = $1, approved_by = $2, updated_at = now()
-         WHERE id = $3 AND owner_id = $4
+         WHERE id = $3 AND owner_id = $4 AND status = 'proposed'
          RETURNING *`,
         [status, status === 'approved' ? approvedBy : current.approvedBy, ruleId, ownerId],
       )
@@ -1136,11 +1154,19 @@ export class PostgresStore implements DriftHealStore {
       `UPDATE webhook_events
        SET raw_body = NULL, raw_body_encrypted = NULL,
            transformed_body = NULL, transformed_body_encrypted = NULL,
-           safe_headers = '{}'::jsonb,
+           safe_headers = '{}'::jsonb, idempotency_key = NULL,
            drift_summary = NULL, status = 'erased', next_attempt_at = NULL,
            lease_expires_at = NULL, lease_owner = NULL,
            erased_at = $1::timestamptz
        WHERE status <> 'erased' AND expires_at <= $1::timestamptz`,
+      [nowIso],
+    )
+    return res.rowCount ?? 0
+  }
+
+  async purgeExpiredSessions(nowIso: string): Promise<number> {
+    const res = await this.pool.query(
+      `DELETE FROM sessions WHERE expires_at <= $1::timestamptz`,
       [nowIso],
     )
     return res.rowCount ?? 0
@@ -1160,16 +1186,23 @@ export class PostgresStore implements DriftHealStore {
       await client.query(`DELETE FROM password_reset_codes WHERE user_id = $1`, [userId])
       await client.query(
         `UPDATE endpoints
-         SET active = false, auth_config_encrypted = NULL, target_secret_encrypted = NULL,
+         SET name = 'Deleted endpoint', target_url = 'https://deleted.invalid/',
+             golden_schema = NULL, mask_paths = '[]'::jsonb,
+             active = false, auth_config_encrypted = NULL, target_secret_encrypted = NULL,
              updated_at = $2::timestamptz
          WHERE owner_id = $1`,
         [userId, nowIso],
       )
       await client.query(
+        `UPDATE webhook_events SET rule_id = NULL WHERE owner_id = $1`,
+        [userId],
+      )
+      await client.query(`DELETE FROM healing_rules WHERE owner_id = $1`, [userId])
+      await client.query(
         `UPDATE webhook_events
          SET raw_body = NULL, raw_body_encrypted = NULL,
              transformed_body = NULL, transformed_body_encrypted = NULL,
-             safe_headers = '{}'::jsonb,
+             safe_headers = '{}'::jsonb, idempotency_key = NULL,
              drift_summary = NULL, status = 'erased', next_attempt_at = NULL,
              lease_expires_at = NULL, lease_owner = NULL,
              erased_at = $2::timestamptz

@@ -72,7 +72,7 @@ describe('structured logging and metrics', () => {
 
     const health = await appNoToken.request('/health')
     assert.equal(health.status, 200)
-    assert.deepEqual(await health.json(), { status: 'ok', version: '0.5.4' })
+    assert.deepEqual(await health.json(), { status: 'ok', version: '0.5.5' })
 
     const notReady = await appNoToken.request('/ready')
     assert.equal(notReady.status, 503)

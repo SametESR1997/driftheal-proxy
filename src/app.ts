@@ -1,5 +1,6 @@
 import { createHmac, randomInt } from 'node:crypto'
 import { Hono } from 'hono'
+import type { HttpBindings } from '@hono/node-server'
 import { bodyLimit } from 'hono/body-limit'
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie'
 import { HTTPException } from 'hono/http-exception'
@@ -38,8 +39,10 @@ import {
 import { defaultLogger, sanitizeErrorCode, type Logger } from './observability/logger.ts'
 import { defaultMetrics, type MetricsRegistry } from './observability/metrics.ts'
 import type { DriftHealStore, EndpointMode, EndpointRecord, EventStatus, WebhookEventRecord } from './store/types.ts'
+import { MAX_ENDPOINTS_PER_OWNER } from './store/types.ts'
 import { runSafeJsonataTransform } from './transform/jsonata.ts'
 import {
+  isValidHttpHeaderName,
   isValidStandardWebhooksConfig,
   safeEqual,
   type EndpointAuthConfig,
@@ -120,6 +123,7 @@ export interface AppConfig {
 }
 
 type AppEnv = {
+  Bindings: HttpBindings
   Variables: {
     userId: string
     sessionTokenHash: string
@@ -203,6 +207,8 @@ function parseAuthInput(input: unknown): EndpointAuthConfig | null {
   switch (raw.type) {
     case 'shared_secret':
       if (typeof raw.secret !== 'string' || raw.secret.length === 0) return null
+      if (typeof raw.headerName === 'string' && raw.headerName.trim() &&
+          !isValidHttpHeaderName(raw.headerName.trim())) return null
       return {
         type: 'shared_secret',
         headerName:
@@ -313,8 +319,8 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
   })
   // Read from the right side of X-Forwarded-For using trustedProxyHops so spoofed
   // client-supplied leftmost entries cannot bypass IP rate limits.
-  const clientKeyOf = (headers: Headers): string => {
-    if (!trustProxy) return 'direct'
+  const clientKeyOf = (headers: Headers, remoteAddress?: string): string => {
+    if (!trustProxy) return remoteAddress?.trim() || 'direct'
     const forwarded = headers.get('x-forwarded-for')
     if (forwarded) {
       const parts = forwarded
@@ -325,7 +331,7 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
         return parts[Math.max(0, parts.length - trustedProxyHops)]
       }
     }
-    return headers.get('x-real-ip')?.trim() || 'direct'
+    return headers.get('x-real-ip')?.trim() || remoteAddress?.trim() || 'direct'
   }
   const app = new Hono<AppEnv>()
 
@@ -467,7 +473,10 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
         nowMs: nowMs(),
         afterAuth: () => authenticatedWebhookRateLimit('webhook', record.id),
         onAuthFailure: () => trustProxy
-          ? webhookAuthFailureRateLimit('webhook_auth_failure', `${clientKeyOf(c.req.raw.headers)}:${record.id}`)
+          ? webhookAuthFailureRateLimit(
+              'webhook_auth_failure',
+              `${clientKeyOf(c.req.raw.headers, c.env?.incoming?.socket?.remoteAddress)}:${record.id}`,
+            )
           : { allowed: true, retryAfterSec: 0 },
       })
 
@@ -549,7 +558,10 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
       onError: (c) => c.json({ status: 'error', reason: 'payload_too_large' }, 413),
     }),
     async (c) => {
-      const limit = telegramRateLimit('telegram', clientKeyOf(c.req.raw.headers))
+      const limit = telegramRateLimit(
+        'telegram',
+        clientKeyOf(c.req.raw.headers, c.env?.incoming?.socket?.remoteAddress),
+      )
       if (!limit.allowed) {
         c.header('Retry-After', String(limit.retryAfterSec))
         return c.json({ status: 'error', reason: 'rate_limited' }, 429)
@@ -584,7 +596,11 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
       }
       const nextStatus = parsed.action === 'approve' ? 'approved' : 'rejected'
       const approvedBy = nextStatus === 'approved' ? rule.ownerId : null
-      await store.setHealingRuleStatus(rule.id, rule.ownerId, nextStatus, approvedBy)
+      const updatedRule = await store.setHealingRuleStatus(rule.id, rule.ownerId, nextStatus, approvedBy)
+      if (!updatedRule) {
+        await answerTelegramCallback(config.telegram, parsed.callbackQueryId, 'Rule already decided')
+        return c.json({ status: 'already_decided' }, 200)
+      }
       let requeuedEvents = 0
       if (nextStatus === 'approved') {
         requeuedEvents = await store.requeueDriftedEventsForRule(
@@ -660,7 +676,10 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
   api.use('/auth/*', async (c, next) => {
     const method = c.req.method.toUpperCase()
     if (method === 'POST') {
-      const limit = authRateLimit('auth', clientKeyOf(c.req.raw.headers))
+      const limit = authRateLimit(
+        'auth',
+        clientKeyOf(c.req.raw.headers, c.env?.incoming?.socket?.remoteAddress),
+      )
       if (!limit.allowed) {
         c.header('Retry-After', String(limit.retryAfterSec))
         return c.json({ error: 'rate_limited' }, 429)
@@ -681,15 +700,16 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
   const checkTurnstile = async (
     body: Record<string, unknown> | null,
     headers: Headers,
+    remoteAddress?: string,
   ): Promise<boolean> => {
     if (!config.turnstile) return true
     const token = typeof body?.turnstileToken === 'string' ? body.turnstileToken : ''
-    return verifyTurnstileToken(config.turnstile, token, clientKeyOf(headers))
+    return verifyTurnstileToken(config.turnstile, token, clientKeyOf(headers, remoteAddress))
   }
 
   api.post('/auth/register', async (c) => {
     const body = await readJsonBody(c)
-    if (!(await checkTurnstile(body, c.req.raw.headers))) {
+    if (!(await checkTurnstile(body, c.req.raw.headers, c.env?.incoming?.socket?.remoteAddress))) {
       return c.json({ error: 'captcha_failed' }, 403)
     }
     const email = typeof body?.email === 'string' ? body.email.trim().toLowerCase() : ''
@@ -732,7 +752,7 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
 
   api.post('/auth/login', async (c) => {
     const body = await readJsonBody(c)
-    if (!(await checkTurnstile(body, c.req.raw.headers))) {
+    if (!(await checkTurnstile(body, c.req.raw.headers, c.env?.incoming?.socket?.remoteAddress))) {
       return c.json({ error: 'captcha_failed' }, 403)
     }
     const email = typeof body?.email === 'string' ? body.email.trim().toLowerCase() : ''
@@ -763,32 +783,53 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
       return c.json({ error: 'email_not_configured' }, 503)
     }
     const body = await readJsonBody(c)
-    if (!(await checkTurnstile(body, c.req.raw.headers))) {
+    if (!(await checkTurnstile(body, c.req.raw.headers, c.env?.incoming?.socket?.remoteAddress))) {
       return c.json({ error: 'captcha_failed' }, 403)
     }
     const email = typeof body?.email === 'string' ? body.email.trim().toLowerCase() : ''
     if (!email.includes('@')) {
       return c.json({ error: 'invalid_email' }, 400)
     }
-    const limit = passwordResetRequestLimit('password_reset', clientKeyOf(c.req.raw.headers))
+    const limit = passwordResetRequestLimit(
+      'password_reset',
+      clientKeyOf(c.req.raw.headers, c.env?.incoming?.socket?.remoteAddress),
+    )
     if (!limit.allowed) {
       c.header('Retry-After', String(limit.retryAfterSec))
       return c.json({ error: 'rate_limited' }, 429)
     }
 
-    const user = await store.findUserByEmail(email)
-    if (user && !user.erasedAtIso && user.email) {
-      const code = randomInt(0, 1_000_000).toString().padStart(6, '0')
-      const expiresAtIso = new Date(nowMs() + RESET_CODE_TTL_MS).toISOString()
-      await store.createPasswordResetCode({
-        userId: user.id,
-        codeHash: sha256Hex(`${user.id}:${code}`),
-        expiresAtIso,
-      })
-      await config.sendPasswordResetEmail({
-        toEmail: user.email,
-        code,
-        expiresMinutes: Math.floor(RESET_CODE_TTL_MS / 60_000),
+    try {
+      const user = await store.findUserByEmail(email)
+      if (user && !user.erasedAtIso && user.email) {
+        const code = randomInt(0, 1_000_000).toString().padStart(6, '0')
+        const expiresAtIso = new Date(nowMs() + RESET_CODE_TTL_MS).toISOString()
+        await store.createPasswordResetCode({
+          userId: user.id,
+          codeHash: sha256Hex(`${user.id}:${code}`),
+          expiresAtIso,
+        })
+        void Promise.resolve()
+          .then(() => config.sendPasswordResetEmail?.({
+            toEmail: user.email!,
+            code,
+            expiresMinutes: Math.floor(RESET_CODE_TTL_MS / 60_000),
+          }))
+          .catch((err: unknown) => {
+            logger.warn({
+              component: 'auth',
+              operation: 'password_reset_email',
+              outcome: 'error',
+              errorCode: sanitizeErrorCode(err),
+            })
+          })
+      }
+    } catch (err) {
+      logger.warn({
+        component: 'auth',
+        operation: 'password_reset_request',
+        outcome: 'error',
+        errorCode: sanitizeErrorCode(err),
       })
     }
     // Always return 200 ok so callers cannot enumerate registered email addresses.
@@ -945,21 +986,30 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
       maskPaths = checked.paths
     }
 
-    const endpoint = await store.createEndpoint({
-      ownerId: c.var.userId,
-      name,
-      provider,
-      targetUrl,
-      authType: auth.type,
-      authConfigEncrypted: encryptSecret(JSON.stringify(auth), masterKey),
-      targetSecretEncrypted: targetSecret ? encryptSecret(targetSecret, masterKey) : null,
-      mode,
-      goldenSchema,
-      maskPaths,
-      retentionDays,
-      maxBodyBytes: DEFAULT_MAX_BODY_BYTES,
-      driftPolicy,
-    })
+    let endpoint: EndpointRecord
+    try {
+      endpoint = await store.createEndpoint({
+        ownerId: c.var.userId,
+        name,
+        provider,
+        targetUrl,
+        authType: auth.type,
+        authConfigEncrypted: encryptSecret(JSON.stringify(auth), masterKey),
+        targetSecretEncrypted: targetSecret ? encryptSecret(targetSecret, masterKey) : null,
+        mode,
+        goldenSchema,
+        maskPaths,
+        retentionDays,
+        maxBodyBytes: DEFAULT_MAX_BODY_BYTES,
+        driftPolicy,
+      })
+    } catch (err) {
+      if (err instanceof Error && err.message === 'endpoint_limit_reached') {
+        c.header('Retry-After', '3600')
+        return c.json({ error: 'endpoint_limit_reached', limit: MAX_ENDPOINTS_PER_OWNER }, 429)
+      }
+      throw err
+    }
     await store.recordAudit({
       userRef: sha256Hex(c.var.userId),
       action: 'endpoint.created',
@@ -1203,6 +1253,7 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
       metrics.incCounter('driftheal_replays_total', { outcome: res.reason })
       return c.json({ error: res.reason }, res.reason === 'not_found' ? 404 : 409)
     }
+    config.onEventAccepted?.()
     metrics.incCounter('driftheal_replays_total', { outcome: res.outcome })
     return c.json(res)
   })
@@ -1243,7 +1294,9 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
   api.post('/rules/:id/approve', async (c) => {
     const rule = await store.findHealingRuleForOwner(c.req.param('id'), c.var.userId)
     if (!rule) return c.json({ error: 'not_found' }, 404)
+    if (rule.status !== 'proposed') return c.json({ error: 'rule_not_proposed' }, 409)
     const updated = await store.setHealingRuleStatus(rule.id, c.var.userId, 'approved', c.var.userId)
+    if (!updated) return c.json({ error: 'rule_not_proposed' }, 409)
     const requeuedEvents = await store.requeueDriftedEventsForRule(
       rule.endpointId,
       c.var.userId,
@@ -1278,8 +1331,11 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
   })
 
   api.post('/rules/:id/reject', async (c) => {
-    const updated = await store.setHealingRuleStatus(c.req.param('id'), c.var.userId, 'rejected', null)
-    if (!updated) return c.json({ error: 'not_found' }, 404)
+    const rule = await store.findHealingRuleForOwner(c.req.param('id'), c.var.userId)
+    if (!rule) return c.json({ error: 'not_found' }, 404)
+    if (rule.status !== 'proposed') return c.json({ error: 'rule_not_proposed' }, 409)
+    const updated = await store.setHealingRuleStatus(rule.id, c.var.userId, 'rejected', null)
+    if (!updated) return c.json({ error: 'rule_not_proposed' }, 409)
     await store.recordAudit({
       userRef: sha256Hex(c.var.userId),
       action: 'rule.rejected',

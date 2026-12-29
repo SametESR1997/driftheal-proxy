@@ -44,6 +44,14 @@ describe('PostgresStore live integration', { skip: !databaseUrl && !requireLiveP
       const futureIso = new Date(Date.now() + 60_000).toISOString()
       await store.createSession({ tokenHash, userId: userA.id, expiresAtIso: futureIso })
       assert.equal((await store.findSession(tokenHash, new Date().toISOString()))?.userId, userA.id)
+      const expiredSessionTokenHash = sha256Hex(`expired-session-${suffix}`)
+      await store.createSession({
+        tokenHash: expiredSessionTokenHash,
+        userId: userA.id,
+        expiresAtIso: '2020-01-01T00:00:00.000Z',
+      })
+      assert.ok(await store.purgeExpiredSessions(new Date().toISOString()) >= 1)
+      assert.equal(await store.findSession(expiredSessionTokenHash, new Date().toISOString()), null)
 
       const authEncrypted = encryptSecret(
         JSON.stringify({ type: 'shared_secret', headerName: 'x-webhook-secret', secret: 'pg-src' }),
@@ -343,6 +351,9 @@ describe('PostgresStore live integration', { skip: !databaseUrl && !requireLiveP
       assert.equal(erasedEndpoint?.active, false)
       assert.equal(erasedEndpoint?.authConfigEncrypted, null)
       assert.equal(erasedEndpoint?.targetSecretEncrypted, null)
+      assert.equal(erasedEndpoint?.name, 'Deleted endpoint')
+      assert.equal(erasedEndpoint?.targetUrl, 'https://deleted.invalid/')
+      assert.equal(erasedEndpoint?.goldenSchema, null)
 
       const erasedEvent = await store.findEventById(eventId)
       assert.equal(erasedEvent?.status, 'erased')

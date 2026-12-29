@@ -3,6 +3,7 @@ import { describe, it } from 'node:test'
 import {
   __getCompiledSchemaCacheSizeForTest,
   inferGoldenSchema,
+  isValidJsonSchema,
   suggestSimpleRenameRule,
   validateAgainstGoldenSchema,
 } from '../schema/drift.ts'
@@ -26,6 +27,29 @@ describe('schema drift & golden schema', () => {
     const suggestion = suggestSimpleRenameRule(schema, { id: '3', total_amount: 30 })
     assert.ok(suggestion)
     assert.ok(suggestion.expression.includes('total_amount'))
+  })
+
+  it('rejects regex keywords without rejecting properties that happen to be named pattern', () => {
+    assert.equal(isValidJsonSchema({ type: 'string', pattern: '^(a+)+$' }), false)
+    assert.equal(isValidJsonSchema({
+      type: 'object',
+      properties: { nested: { type: 'object', patternProperties: { '^x': { type: 'string' } } } },
+    }), false)
+    assert.equal(isValidJsonSchema({
+      type: 'object',
+      properties: { pattern: { type: 'string' } },
+    }), true)
+  })
+
+  it('lists input fields omitted by a suggested rename rule', () => {
+    const schema = inferGoldenSchema([{ userId: 'u1', totalAmount: 12 }])
+    const suggestion = suggestSimpleRenameRule(schema, {
+      userId: 'u1',
+      total_amount: 12,
+      discount: 3,
+    })
+    assert.ok(suggestion)
+    assert.match(suggestion.explanation, /Fields dropped by this rule: discount/)
   })
 
   it('caches compiled schemas by content hash without $id collisions or unbounded growth', () => {

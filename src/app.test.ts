@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { createHmac } from 'node:crypto'
 import { describe, it } from 'node:test'
+import type { HttpBindings } from '@hono/node-server'
 import Stripe from 'stripe'
 import { createApp } from './app.ts'
 import { encryptSecret, generateMasterKey, sha256Hex } from './crypto/secrets.ts'
@@ -16,6 +17,38 @@ function extractSessionCookie(res: Response): string {
 }
 
 describe('Hono app integration', () => {
+  it('keeps password reset status identical when email delivery fails', async () => {
+    const store = new MemoryStore()
+    await store.createUser({
+      email: 'registered@example.com',
+      name: 'Registered',
+      passwordHash: 'salt:hash',
+    })
+    let sendCalls = 0
+    const app = createApp({
+      store,
+      masterKey: generateMasterKey(),
+      sendPasswordResetEmail: async () => {
+        sendCalls += 1
+        throw new Error('mail_down')
+      },
+      logger: { debug() {}, info() {}, warn() {}, error() {} },
+    })
+    const reset = (email: string) => app.request('/api/auth/forgot-password', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email }),
+    })
+
+    const registered = await reset('registered@example.com')
+    const unknown = await reset('missing@example.com')
+    assert.equal(registered.status, 200)
+    assert.equal(unknown.status, 200)
+    assert.deepEqual(await registered.json(), await unknown.json())
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    assert.equal(sendCalls, 1)
+  })
+
   it('limits password reset code requests and returns a retry delay', async () => {
     const app = createApp({
       store: new MemoryStore(),
@@ -36,6 +69,25 @@ describe('Hono app integration', () => {
     assert.equal(limited.status, 429)
     assert.equal((await limited.json() as { error: string }).error, 'rate_limited')
     assert.equal(limited.headers.get('retry-after'), '900')
+  })
+
+  it('purges expired sessions while keeping live sessions', async () => {
+    const store = new MemoryStore()
+    const user = await store.createUser({ email: 'sessions@example.com', name: 'Sessions', passwordHash: 'x:y' })
+    await store.createSession({
+      tokenHash: sha256Hex('expired-session'),
+      userId: user.id,
+      expiresAtIso: '2026-12-29T00:00:00.000Z',
+    })
+    await store.createSession({
+      tokenHash: sha256Hex('live-session'),
+      userId: user.id,
+      expiresAtIso: '2027-01-02T00:00:00.000Z',
+    })
+
+    assert.equal(await store.purgeExpiredSessions('2026-12-30T00:00:00.000Z'), 1)
+    assert.equal(await store.findSession(sha256Hex('expired-session'), '2026-12-30T00:00:00.000Z'), null)
+    assert.ok(await store.findSession(sha256Hex('live-session'), '2026-12-30T00:00:00.000Z'))
   })
 
   it('supports auth, secret hiding, tenant isolation, drift healing, replay, and GDPR erasure', async () => {
@@ -232,12 +284,190 @@ describe('Hono app integration', () => {
     const storedEvent = await store.findEventById(driftedJson.eventId)
     assert.equal(storedEvent?.status, 'erased')
     assert.equal(storedEvent?.rawBody.byteLength, 0)
+    const erasedEndpoint = await store.findEndpointById(endpointId)
+    assert.equal(erasedEndpoint?.name, 'Deleted endpoint')
+    assert.equal(erasedEndpoint?.targetUrl, 'https://deleted.invalid/')
+    assert.equal(erasedEndpoint?.goldenSchema, null)
+    assert.deepEqual(erasedEndpoint?.maskPaths, [])
+    assert.equal((await store.listHealingRulesForOwner(userA.id)).length, 0)
 
     const meAfter = await app.request('/api/auth/me', { headers: { cookie: cookieA } })
     assert.equal(meAfter.status, 401)
 
     const audits = await store.listAuditLogs()
     assert.ok(audits.some((a) => a.action === 'account.erased' && a.userRef === sha256Hex(userA.id)))
+  })
+
+  it('rejects invalid custom header names and enforces the per-account endpoint limit', async () => {
+    const store = new MemoryStore()
+    const app = createApp({ store, masterKey: generateMasterKey() })
+    const registration = await app.request('/api/auth/register', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Quota User',
+        email: 'quota@example.com',
+        password: 'password123',
+        confirmPassword: 'password123',
+      }),
+    })
+    const cookie = extractSessionCookie(registration)
+    const invalidHeader = await app.request('/api/endpoints', {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Bad header',
+        provider: 'custom',
+        targetUrl: 'https://hooks.example.com/bad',
+        auth: { type: 'shared_secret', headerName: 'my secret', secret: 'source-secret' },
+      }),
+    })
+    assert.equal(invalidHeader.status, 400)
+
+    const user = await store.findUserByEmail('quota@example.com')
+    assert.ok(user)
+    const created = []
+    for (let index = 0; index < 20; index += 1) {
+      created.push(await store.createEndpoint({
+        ownerId: user.id,
+        name: `Endpoint ${index}`,
+        provider: 'custom',
+        targetUrl: `https://hooks.example.com/${index}`,
+        authType: 'shared_secret',
+        authConfigEncrypted: 'encrypted',
+        targetSecretEncrypted: null,
+        mode: 'safe',
+        goldenSchema: null,
+        retentionDays: 30,
+        maxBodyBytes: 1024 * 1024,
+      }))
+    }
+    const overLimit = await app.request('/api/endpoints', {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Over limit',
+        provider: 'custom',
+        targetUrl: 'https://hooks.example.com/over-limit',
+        auth: { type: 'shared_secret', secret: 'source-secret' },
+      }),
+    })
+    assert.equal(overLimit.status, 429)
+    assert.deepEqual(await overLimit.json(), { error: 'endpoint_limit_reached', limit: 20 })
+
+    await store.deleteEndpoint(created[0].id, user.id)
+    const afterDelete = await app.request('/api/endpoints', {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Available slot',
+        provider: 'custom',
+        targetUrl: 'https://hooks.example.com/available',
+        auth: { type: 'shared_secret', secret: 'source-secret' },
+      }),
+    })
+    assert.equal(afterDelete.status, 201)
+  })
+
+  it('does not allow a rejected healing rule to be approved later through the API', async () => {
+    const store = new MemoryStore()
+    const app = createApp({ store, masterKey: generateMasterKey() })
+    const registration = await app.request('/api/auth/register', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Rule User',
+        email: 'rule-state@example.com',
+        password: 'password123',
+        confirmPassword: 'password123',
+      }),
+    })
+    const cookie = extractSessionCookie(registration)
+    const user = await store.findUserByEmail('rule-state@example.com')
+    assert.ok(user)
+    const endpoint = await store.createEndpoint({
+      ownerId: user.id,
+      name: 'Rule endpoint',
+      provider: 'custom',
+      targetUrl: 'https://hooks.example.com/rule',
+      authType: 'shared_secret',
+      authConfigEncrypted: 'encrypted',
+      targetSecretEncrypted: null,
+      mode: 'safe',
+      goldenSchema: { type: 'object', properties: { id: { type: 'string' } } },
+      retentionDays: 30,
+      maxBodyBytes: 1024 * 1024,
+    })
+    const rule = await store.createHealingRule({
+      endpointId: endpoint.id,
+      ownerId: user.id,
+      schemaFingerprint: 'fingerprint',
+      jsonataExpression: '{ "id": id }',
+      explanation: 'test proposal',
+      sampleDiffMasked: [],
+      status: 'proposed',
+    })
+    const reject = await app.request(`/api/rules/${rule.id}/reject`, {
+      method: 'POST',
+      headers: { cookie },
+    })
+    assert.equal(reject.status, 200)
+    const approve = await app.request(`/api/rules/${rule.id}/approve`, {
+      method: 'POST',
+      headers: { cookie },
+    })
+    assert.equal(approve.status, 409)
+    assert.equal((await store.findHealingRuleForOwner(rule.id, user.id))?.status, 'rejected')
+  })
+
+  it('wakes the delivery worker after manual replay failure', async () => {
+    const store = new MemoryStore()
+    const masterKey = generateMasterKey()
+    let kicks = 0
+    const app = createApp({
+      store,
+      masterKey,
+      deliver: async () => ({ ok: false, statusCode: 503, errorCode: 'http_503', durationMs: 1 }),
+      onEventAccepted: () => { kicks += 1 },
+    })
+    const registration = await app.request('/api/auth/register', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Replay User',
+        email: 'replay-wake@example.com',
+        password: 'password123',
+        confirmPassword: 'password123',
+      }),
+    })
+    const cookie = extractSessionCookie(registration)
+    const created = await app.request('/api/endpoints', {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Replay endpoint',
+        provider: 'custom',
+        targetUrl: 'https://hooks.example.com/replay',
+        auth: { type: 'shared_secret', headerName: 'x-webhook-secret', secret: 'source-secret' },
+      }),
+    })
+    const endpoint = (await created.json() as { endpoint: { id: string } }).endpoint
+    const accepted = await app.request(`/w/${endpoint.id}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-webhook-secret': 'source-secret' },
+      body: JSON.stringify({ id: 'evt_replay_wake' }),
+    })
+    const eventId = (await accepted.json() as { eventId: string }).eventId
+    assert.equal(kicks, 1)
+    kicks = 0
+
+    const replay = await app.request(`/api/events/${eventId}/replay`, {
+      method: 'POST',
+      headers: { cookie },
+    })
+    assert.equal(replay.status, 200)
+    assert.equal((await replay.json() as { outcome: string }).outcome, 'retrying')
+    assert.equal(kicks, 1)
   })
 
   it('limits fail-open to Golden Schema drift and supports signed cursor plus race-safe batch replay', async () => {
@@ -255,7 +485,7 @@ describe('Hono app integration', () => {
       },
     })
     const publicConfig = await app.request('/api/config')
-    assert.equal((await publicConfig.json() as { appVersion: string }).appVersion, '0.5.4')
+    assert.equal((await publicConfig.json() as { appVersion: string }).appVersion, '0.5.5')
     const unauthenticatedToggle = await app.request('/api/settings/fail-open', {
       method: 'PATCH',
       headers: { 'content-type': 'application/json' },
@@ -449,6 +679,29 @@ describe('Hono app integration', () => {
     })
     assert.equal(limitedAuth.status, 429)
     assert.ok(limitedAuth.headers.get('retry-after'))
+  })
+
+  it('uses each direct socket IP for rate limiting when TRUST_PROXY is disabled', async () => {
+    const app = createApp({
+      store: new MemoryStore(),
+      masterKey: generateMasterKey(),
+      authRateLimitMax: 1,
+    })
+    const from = (remoteAddress: string) => {
+      const bindings = {
+        incoming: { socket: { remoteAddress } },
+        outgoing: {},
+      } as unknown as HttpBindings
+      return app.fetch(new Request('http://localhost/api/auth/login', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ email: 'nobody@example.com', password: 'wrong' }),
+      }), bindings)
+    }
+
+    assert.equal((await from('192.0.2.10')).status, 401)
+    assert.equal((await from('192.0.2.11')).status, 401)
+    assert.equal((await from('192.0.2.10')).status, 429)
   })
 
   it('does not let invalid webhook auth spend the authenticated endpoint rate limit', async () => {

@@ -83,7 +83,7 @@ Single-column bottom-nav layout on mobile (`< 900px`) and sticky left sidebar wi
 3. **Rules**: Proposed/approved JSONata rules, editable sandbox test runner, and Approve/Reject actions.
 4. **Privacy**: Manual expired-event purge and GDPR account erasure.
 
-The service worker (`driftheal-shell-v10`) caches shell assets only and never caches `/api/`, `/w/`, or `/webhooks/`.
+The service worker (`driftheal-shell-v11`) caches shell assets only and never caches `/api/`, `/w/`, or `/webhooks/`.
 
 ## 5. Privacy and Security Controls
 

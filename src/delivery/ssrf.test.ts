@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import http from 'node:http'
+import https from 'node:https'
 import { describe, it } from 'node:test'
 import { encryptSecret, generateMasterKey } from '../crypto/secrets.ts'
 import { MemoryStore } from '../store/memory.ts'
@@ -43,7 +44,14 @@ async function runWithLocalServer(
       }
       const req = http.request(
         { host: '127.0.0.1', port: addr.port, method: 'POST', path: '/', timeout: timeoutMs },
-        (res) => consumeDeliveryResponse(res, req, MAX_RESPONSE_BYTES, finish),
+        (res) => {
+          if (res.statusCode !== undefined && res.statusCode >= 200 && res.statusCode < 300) {
+            finish(res.statusCode, null, true)
+            res.destroy()
+            return
+          }
+          consumeDeliveryResponse(res, req, MAX_RESPONSE_BYTES, finish)
+        },
       )
       req.on('timeout', () => {
         finish(null, 'timeout', false)
@@ -150,7 +158,7 @@ describe('response stream handling', () => {
     assert.equal(exact.errorCode, null)
   })
 
-  it('rejects 400, 500, 302 redirects, oversized responses, and timeouts', async () => {
+  it('rejects 400, 500, 302 redirects, oversized error responses, and timeouts', async () => {
     const r400 = await runWithLocalServer((_req, res) => { res.writeHead(400); res.end('bad') })
     assert.deepEqual({ ok: r400.ok, sc: r400.statusCode, err: r400.errorCode }, { ok: false, sc: 400, err: 'http_400' })
 
@@ -164,18 +172,67 @@ describe('response stream handling', () => {
     assert.deepEqual({ ok: r302.ok, sc: r302.statusCode, err: r302.errorCode }, { ok: false, sc: 302, err: 'redirect_blocked' })
 
     const tooBig = await runWithLocalServer((_req, res) => {
-      res.writeHead(200)
+      res.writeHead(500)
       res.end(Buffer.alloc(MAX_RESPONSE_BYTES + 1, 0x61))
     })
     assert.equal(tooBig.ok, false)
-    assert.equal(tooBig.statusCode, 200)
+    assert.equal(tooBig.statusCode, 500)
     assert.equal(tooBig.errorCode, 'response_too_large')
+
+    const largeSuccess = await runWithLocalServer((_req, res) => {
+      res.writeHead(200)
+      res.end(Buffer.alloc(MAX_RESPONSE_BYTES + 1, 0x61))
+    })
+    assert.equal(largeSuccess.ok, true)
+    assert.equal(largeSuccess.statusCode, 200)
+    assert.equal(largeSuccess.errorCode, null)
 
     const timedOut = await runWithLocalServer((_req, _res) => {
       // Intentionally never respond.
     }, 100)
     assert.equal(timedOut.ok, false)
     assert.equal(timedOut.errorCode, 'timeout')
+  })
+
+  it('enforces a total deadline while a destination keeps trickling response bytes', async () => {
+    const originalRequest = https.request
+    let stopDrip = () => {}
+    const fakeRequest = new EventEmitter()
+    Object.assign(fakeRequest, {
+      write() {},
+      end() {},
+      destroy() { stopDrip() },
+    })
+    const response = Object.assign(new EventEmitter(), {
+      statusCode: 503,
+      headers: {},
+      complete: false,
+      destroy() { stopDrip() },
+    })
+
+    const mockedRequest = ((...args: unknown[]) => {
+      const callback = args[2] as ((res: http.IncomingMessage) => void) | undefined
+      if (callback) setTimeout(() => callback(response as unknown as http.IncomingMessage), 0)
+      const drip = setInterval(() => response.emit('data', Buffer.from('x')), 20)
+      stopDrip = () => clearInterval(drip)
+      return fakeRequest as unknown as http.ClientRequest
+    }) as typeof https.request
+    https.request = mockedRequest
+    try {
+      const result = await deliverWebhookSafely({
+        targetUrl: 'https://93.184.216.34/hook',
+        body: new TextEncoder().encode('{}'),
+        contentType: 'application/json',
+        eventId: 'event-test',
+        timeoutMs: 100,
+      })
+      assert.equal(result.ok, false)
+      assert.equal(result.errorCode, 'timeout')
+      assert.ok(result.durationMs < 500)
+    } finally {
+      stopDrip()
+      https.request = originalRequest
+    }
   })
 
   it('never reports success after stream abort, stream error, or premature close following HTTP 200', () => {

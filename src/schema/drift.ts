@@ -20,6 +20,49 @@ export interface ValidationOutcome {
 const MAX_SCHEMA_CACHE_SIZE = 200
 const compiledSchemaCache = new Map<string, ValidateFunction>()
 
+const SCHEMA_MAP_KEYWORDS = ['properties', '$defs', 'definitions', 'dependentSchemas'] as const
+const SCHEMA_SINGLE_KEYWORDS = [
+  'additionalProperties',
+  'unevaluatedProperties',
+  'propertyNames',
+  'items',
+  'contains',
+  'unevaluatedItems',
+  'additionalItems',
+  'not',
+  'if',
+  'then',
+  'else',
+  'contentSchema',
+] as const
+const SCHEMA_ARRAY_KEYWORDS = ['allOf', 'anyOf', 'oneOf', 'prefixItems'] as const
+
+function containsUnsafeRegexKeyword(schema: unknown, seen = new WeakSet<object>()): boolean {
+  if (!schema || typeof schema !== 'object' || Array.isArray(schema) || seen.has(schema)) return false
+  seen.add(schema)
+  const record = schema as Record<string, unknown>
+  if ('pattern' in record || 'patternProperties' in record) return true
+
+  for (const keyword of SCHEMA_MAP_KEYWORDS) {
+    const children = record[keyword]
+    if (children && typeof children === 'object' && !Array.isArray(children)) {
+      if (Object.values(children).some((child) => containsUnsafeRegexKeyword(child, seen))) return true
+    }
+  }
+  for (const keyword of SCHEMA_SINGLE_KEYWORDS) {
+    if (containsUnsafeRegexKeyword(record[keyword], seen)) return true
+  }
+  for (const keyword of SCHEMA_ARRAY_KEYWORDS) {
+    const children = record[keyword]
+    if (Array.isArray(children) && children.some((child) => containsUnsafeRegexKeyword(child, seen))) return true
+  }
+  const dependencies = record.dependencies
+  if (dependencies && typeof dependencies === 'object' && !Array.isArray(dependencies)) {
+    if (Object.values(dependencies).some((child) => containsUnsafeRegexKeyword(child, seen))) return true
+  }
+  return false
+}
+
 function canonicalJson(value: unknown): string {
   if (value === null || typeof value !== 'object') {
     return JSON.stringify(value)
@@ -35,6 +78,9 @@ function canonicalJson(value: unknown): string {
 }
 
 function getCompiledValidator(schema: JsonSchema): ValidateFunction {
+  if (containsUnsafeRegexKeyword(schema)) {
+    throw new Error('schema_regex_keywords_not_supported')
+  }
   const key = createHash('sha256').update(canonicalJson(schema)).digest('hex')
   const cached = compiledSchemaCache.get(key)
   if (cached) {
@@ -301,9 +347,11 @@ export function suggestSimpleRenameRule(
   const body = Object.entries(mapping)
     .map(([target, source]) => `${JSON.stringify(target)}: ${source}`)
     .join(', ')
+  const omitted = extra.filter((key) => !usedExtras.has(key))
+  const omissionNote = omitted.length > 0 ? ` Fields dropped by this rule: ${omitted.join(', ')}.` : ''
   return {
     expression: `{ ${body} }`,
-    explanation: `Suggested field rename mapping (${notes.join(', ')}). Verify and approve before enabling.`,
+    explanation: `Suggested field rename mapping (${notes.join(', ')}).${omissionNote} Verify and approve before enabling.`,
   }
 }
 

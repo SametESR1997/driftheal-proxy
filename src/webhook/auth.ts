@@ -2,6 +2,12 @@ import { createHash, createHmac, createPublicKey, timingSafeEqual, verify } from
 
 export type Provider = 'custom' | 'n8n' | 'make' | 'zapier' | 'shopify' | 'stripe' | 'standard_webhooks'
 
+const HTTP_HEADER_NAME_RE = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/
+
+export function isValidHttpHeaderName(value: string): boolean {
+  return HTTP_HEADER_NAME_RE.test(value)
+}
+
 export type StandardWebhookAlgorithm = 'v1' | 'v2a'
 
 export type EndpointAuthConfig =
@@ -158,6 +164,9 @@ export function verifySharedSecretHeader(
 ): AuthResult {
   if (!expectedSecret) {
     return { ok: false, reason: 'not_configured' }
+  }
+  if (!isValidHttpHeaderName(headerName)) {
+    return { ok: false, reason: 'invalid_credentials' }
   }
   const received = headers.get(headerName)
   if (!received || !safeEqual(received, expectedSecret)) {

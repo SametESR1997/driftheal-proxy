@@ -174,6 +174,7 @@ const TCKN_RE = /(?<!\d)[1-9]\d{10}(?!\d)/g
 const BEARER_RE = /\bBearer\s+[A-Za-z0-9._~+/=-]{10,}/gi
 const DB_URL_RE = /\bpostgres(?:ql)?:\/\/[^\s"'<>]+/gi
 const PRIVATE_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g
+const IBAN_PREFIX_RE = /\b[A-Z]{2}\s?\d{2}/gi
 const CARD_DIGIT_RE = /(?<!\d)(?:\d[ -]?){13,19}(?!\d)/g
 
 const MAX_MASK_DEPTH = 12
@@ -287,9 +288,50 @@ function luhnLikeCard(match: string): boolean {
   return sum % 10 === 0
 }
 
+function isValidIban(match: string): boolean {
+  const compact = match.replace(/[\s-]/g, '').toUpperCase()
+  if (compact.length < 15 || compact.length > 34 || !/^[A-Z]{2}\d{2}[A-Z0-9]+$/.test(compact)) {
+    return false
+  }
+  const rearranged = `${compact.slice(4)}${compact.slice(0, 4)}`
+  let remainder = 0
+  for (const char of rearranged) {
+    const value = char >= 'A' && char <= 'Z' ? String(char.charCodeAt(0) - 55) : char
+    for (const digit of value) {
+      remainder = (remainder * 10 + Number(digit)) % 97
+    }
+  }
+  return remainder === 1
+}
+
+function redactInlineIbans(text: string): string {
+  let output = ''
+  let cursor = 0
+  for (const prefix of text.matchAll(IBAN_PREFIX_RE)) {
+    const start = prefix.index ?? 0
+    if (start < cursor) continue
+    let compact = prefix[0].replace(/[\s-]/g, '').toUpperCase()
+    let scanAt = start + prefix[0].length
+    let validEnd = -1
+    while (compact.length < 34 && scanAt < text.length) {
+      if (/[\s-]/.test(text[scanAt])) scanAt += 1
+      const char = text[scanAt]
+      if (!char || !/[A-Z0-9]/i.test(char)) break
+      compact += char.toUpperCase()
+      scanAt += 1
+      if (compact.length >= 15 && isValidIban(compact)) validEnd = scanAt
+    }
+    if (validEnd >= 0) {
+      output += `${text.slice(cursor, start)}[REDACTED_IBAN]`
+      cursor = validEnd
+    }
+  }
+  return cursor > 0 ? output + text.slice(cursor) : text
+}
+
 export function redactFreeText(text: string): string {
   const bounded = text.length > MAX_STRING_LENGTH ? `${text.slice(0, MAX_STRING_LENGTH)}[TRUNCATED]` : text
-  return bounded
+  const redacted = bounded
     .replace(PRIVATE_KEY_RE, '[REDACTED_PRIVATE_KEY]')
     .replace(DB_URL_RE, '[REDACTED_URL]')
     .replace(BEARER_RE, 'Bearer [REDACTED_TOKEN]')
@@ -300,6 +342,7 @@ export function redactFreeText(text: string): string {
       const digits = candidate.replace(/\D/g, '')
       return digits.length >= 9 && digits.length <= 15 ? '[REDACTED_PHONE]' : candidate
     })
+  return redactInlineIbans(redacted)
 }
 
 export function sanitizeHeadersForStorage(headers: Headers): Record<string, string> {

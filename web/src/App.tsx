@@ -225,7 +225,7 @@ function AuthView({
 }) {
   const [mode, setMode] = useState<AuthMode>('login')
   const [publicConfig, setPublicConfig] = useState<AppPublicConfig>({
-    appVersion: '0.5.4',
+    appVersion: '0.5.5',
     turnstileSiteKey: null,
     passwordResetEnabled: false,
   })
@@ -1517,7 +1517,7 @@ export function App() {
           </div>
           <h1>DriftHeal</h1>
           <p className="muted">Loading your workspace...</p>
-          <span className="loading-version">Version 0.5.4</span>
+          <span className="loading-version">Version 0.5.5</span>
         </section>
       </main>
     )
