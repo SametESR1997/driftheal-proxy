@@ -17,12 +17,21 @@ import { validateMaskPathsInput } from './maskPaths.ts'
 const GITHUB_REPO_URL = 'https://github.com/SametESR1997/driftheal-proxy'
 const SUPPORT_EMAIL = 'driftheal-help@outlook.com'
 const LIQUID_GLASS_STORAGE_KEY = 'driftheal-liquid-glass-effects'
+const THEME_STORAGE_KEY = 'driftheal-theme'
 
 function readLiquidGlassPreference() {
   try {
     return window.localStorage.getItem(LIQUID_GLASS_STORAGE_KEY) !== 'off'
   } catch {
     return true
+  }
+}
+
+function readThemePreference(): 'dark' | 'light' {
+  try {
+    return window.localStorage.getItem(THEME_STORAGE_KEY) === 'light' ? 'light' : 'dark'
+  } catch {
+    return 'dark'
   }
 }
 
@@ -51,34 +60,28 @@ function LiquidGlassPreference({
   onChange: (enabled: boolean) => void
   compact?: boolean
 }) {
-  if (enabled) {
-    return (
-      <div className={`liquid-glass-preference${compact ? ' compact' : ''}`}>
-        <LiquidGlassSwitch
-          label="Liquid Glass Effects"
-          description={compact ? undefined : 'Use animated glass refraction and frosted surfaces.'}
-          theme="dark"
-          checked
-          onChange={onChange}
-        />
-      </div>
-    )
-  }
-
   return (
-    <button
-      type="button"
-      role="switch"
-      aria-checked="false"
-      className={`solid-glass-switch${compact ? ' compact' : ''}`}
-      onClick={() => onChange(true)}
-    >
-      <span className="solid-glass-switch-copy">
-        <strong>Liquid Glass Effects</strong>
-        {!compact ? <span>Use animated glass refraction and frosted surfaces.</span> : null}
-      </span>
-      <span aria-hidden="true" className="solid-glass-switch-track" />
-    </button>
+    <div className={`liquid-glass-preference${compact ? ' compact' : ''}`}>
+      <LiquidGlassSwitch
+        label="Liquid Glass Effects"
+        description={compact ? undefined : 'Use animated glass refraction and frosted surfaces.'}
+        theme={document.documentElement.dataset.theme === 'light' ? 'light' : 'dark'}
+        checked={enabled}
+        onChange={onChange}
+      />
+    </div>
+  )
+}
+
+function ThemePreference({ theme, onChange }: { theme: 'dark' | 'light'; onChange: (theme: 'dark' | 'light') => void }) {
+  return (
+    <div className="theme-preference-row">
+      <div className="theme-preference-copy">
+        <strong>Daylight Mode</strong>
+        <span>Use a bright appearance for this device.</span>
+      </div>
+      <LiquidGlassSwitch label="Daylight Mode" theme={theme} checked={theme === 'light'} onChange={(enabled) => onChange(enabled ? 'light' : 'dark')} />
+    </div>
   )
 }
 
@@ -104,7 +107,7 @@ function PrimaryActionButton({
         type={type}
         disabled={disabled}
         aria-label={typeof children === 'string' ? children : undefined}
-        className={`bg-cyan-300 text-slate-950 ${className}`}
+        className={`primary-action bg-cyan-300 text-slate-950 ${className}`}
       >
         {children}
       </GlassButton>
@@ -205,14 +208,16 @@ function AuthView({
   onAuthenticated,
   glassEnabled,
   onGlassEnabledChange,
+  theme,
 }: {
   onAuthenticated: (user: User) => void
   glassEnabled: boolean
   onGlassEnabledChange: (enabled: boolean) => void
+  theme: 'dark' | 'light'
 }) {
   const [mode, setMode] = useState<AuthMode>('login')
   const [publicConfig, setPublicConfig] = useState<AppPublicConfig>({
-    appVersion: '0.5.2',
+    appVersion: '0.5.3',
     turnstileSiteKey: null,
     passwordResetEnabled: false,
   })
@@ -367,8 +372,8 @@ function AuthView({
   const authContent = (
     <>
       <h1 className="auth-brand">
-        <img className="brand-logo lg" src="/logo.png" alt="DriftHeal Proxy logo" width="36" height="36" />
-        DriftHeal Proxy
+        <img className="brand-logo lg" src="/logo.png" alt="DriftHeal logo" width="36" height="36" />
+        DriftHeal
       </h1>
       <p className="muted">
         {mode === 'forgot'
@@ -433,6 +438,14 @@ function AuthView({
           </div>
         ) : null}
 
+        {mode === 'login' && publicConfig.passwordResetEnabled ? (
+          <div className="auth-link-row forgot-link-row">
+            <button type="button" className="link-button" aria-label="Open password reset form" onClick={() => switchMode('forgot')}>
+              Forgot password?
+            </button>
+          </div>
+        ) : null}
+
         {mode === 'register' || mode === 'reset' ? (
           <div className="field">
             <label htmlFor={confirmPasswordId}>
@@ -455,6 +468,7 @@ function AuthView({
             siteKey={publicConfig.turnstileSiteKey}
             onToken={setTurnstileToken}
             resetKey={turnstileResetKey}
+            theme={theme}
           />
         ) : null}
 
@@ -476,25 +490,13 @@ function AuthView({
           </PrimaryActionButton>
           <button
             type="button"
-            className={mode === 'login' ? 'auth-mode-switch' : 'secondary'}
+            className="secondary"
             onClick={() => switchMode(mode === 'register' ? 'login' : mode === 'login' ? 'register' : 'login')}
           >
             {mode === 'login' ? 'Sign up' : 'Back to sign in'}
           </button>
         </div>
 
-        {mode === 'login' && publicConfig.passwordResetEnabled ? (
-          <div className="auth-link-row">
-            <button
-              type="button"
-              className="link-button"
-              aria-label="Open password reset form"
-              onClick={() => switchMode('forgot')}
-            >
-              Forgot password?
-            </button>
-          </div>
-        ) : null}
         {mode === 'reset' ? (
           <div className="auth-link-row reset-resend-row">
             {resendCount < 3 ? (
@@ -519,7 +521,7 @@ function AuthView({
   )
 
   return (
-    <main className="auth-shell" data-glass-effects={glassEnabled ? 'on' : 'off'}>
+    <main className="auth-shell" data-theme={theme} data-glass-effects={glassEnabled ? 'on' : 'off'}>
       <div className="card auth-card">{authContent}</div>
     </main>
   )
@@ -864,7 +866,7 @@ function EndpointsTab({
       <section className="card">
         <h2>Emergency fail-open switch</h2>
         <p className="muted">Disable this to stop every endpoint from delivering original payloads during Golden Schema drift.</p>
-        <label className="row" style={{ justifyContent: 'flex-start' }}>
+        <label className="fail-open-toggle">
           <input type="checkbox" checked={user.failOpenEnabled} onChange={async (e) => {
             const enabled = e.target.checked
             try {
@@ -875,7 +877,7 @@ function EndpointsTab({
               onMessage(err instanceof Error ? err.message : 'Failed to update fail-open setting.', true)
             }
           }} />
-          <span>{user.failOpenEnabled ? 'Fail-open allowed' : 'Fail-open disabled'}</span>
+          <span><strong>{user.failOpenEnabled ? 'Fail-open allowed' : 'Fail-open disabled'}</strong><small>Allow opted-in endpoints to deliver original payloads during Golden Schema drift.</small></span>
         </label>
       </section>
       <div className={endpoints.length > 0 ? 'section-grid two-col' : 'section-grid'}>
@@ -1309,8 +1311,10 @@ function RulesTab({
 }) {
   if (rules.length === 0) {
     return (
-      <section className="card">
-        <p className="muted">No healing rules to review.</p>
+      <section className="card rules-empty-state">
+        <span className="rules-empty-icon" aria-hidden="true">◇</span>
+        <h2>No healing rules yet.</h2>
+        <p className="muted">Rules will appear here when schema changes are proposed for review.</p>
       </section>
     )
   }
@@ -1364,18 +1368,23 @@ function PrivacyTab({
 function SettingsTab({
   glassEnabled,
   onGlassEnabledChange,
+  theme,
+  onThemeChange,
 }: {
   glassEnabled: boolean
   onGlassEnabledChange: (enabled: boolean) => void
+  theme: 'dark' | 'light'
+  onThemeChange: (theme: 'dark' | 'light') => void
 }) {
   return (
     <section className="card settings-card">
       <div className="settings-heading">
         <span className="eyebrow">Appearance</span>
         <h2>Interface preferences</h2>
-        <p className="muted">Choose the visual effects that work best on this device.</p>
+        <p className="muted">Choose your preferred theme and visual effects for this device.</p>
       </div>
       <div className="settings-preference-row">
+        <ThemePreference theme={theme} onChange={onThemeChange} />
         <LiquidGlassPreference enabled={glassEnabled} onChange={onGlassEnabledChange} />
       </div>
       <div className="settings-support-row">
@@ -1394,6 +1403,7 @@ export function App() {
   const [loading, setLoading] = useState(true)
   const [tab, setTab] = useState<Tab>('endpoints')
   const [glassEnabled, setGlassEnabled] = useState(readLiquidGlassPreference)
+  const [theme, setTheme] = useState(readThemePreference)
   const [endpoints, setEndpoints] = useState<Endpoint[]>([])
   const [events, setEvents] = useState<WebhookEvent[]>([])
   const [eventsNextCursor, setEventsNextCursor] = useState<string | null>(null)
@@ -1410,6 +1420,26 @@ export function App() {
       // The in-memory preference still applies when browser storage is unavailable.
     }
   }
+
+  const updateTheme = (nextTheme: 'dark' | 'light') => {
+    setTheme(nextTheme)
+    document.documentElement.dataset.theme = nextTheme
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, nextTheme)
+    } catch {
+      // The in-memory preference still applies when browser storage is unavailable.
+    }
+  }
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme
+    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', theme === 'light' ? '#eef4f8' : '#07111f')
+    const syncTheme = (event: StorageEvent) => {
+      if (event.key === THEME_STORAGE_KEY) setTheme(event.newValue === 'light' ? 'light' : 'dark')
+    }
+    window.addEventListener('storage', syncTheme)
+    return () => window.removeEventListener('storage', syncTheme)
+  }, [theme])
 
   const refreshData = async (filterStatus = statusFilter, query = eventQuery) => {
     const [epRes, evRes, ruleRes] = await Promise.all([
@@ -1465,9 +1495,9 @@ export function App() {
             <img src="/logo.png" alt="" width="38" height="38" />
             <span className="loading-spinner" aria-hidden="true" />
           </div>
-          <h1>DriftHeal Proxy</h1>
+          <h1>DriftHeal</h1>
           <p className="muted">Loading your workspace...</p>
-          <span className="loading-version">Version 0.5.2</span>
+          <span className="loading-version">Version 0.5.3</span>
         </section>
       </main>
     )
@@ -1478,6 +1508,7 @@ export function App() {
       <AuthView
         glassEnabled={glassEnabled}
         onGlassEnabledChange={updateGlassPreference}
+        theme={theme}
         onAuthenticated={(u) => {
           setUser(u)
           void refreshData()
@@ -1491,7 +1522,7 @@ export function App() {
   const pendingRulesCount = rules.filter((r) => r.status === 'proposed').length
 
   return (
-    <div className="app-layout" data-glass-effects={glassEnabled ? 'on' : 'off'}>
+    <div className="app-layout" data-theme={theme} data-glass-effects={glassEnabled ? 'on' : 'off'}>
       <main className="app-shell" data-glass-effects={glassEnabled ? 'on' : 'off'}>
         <header className="topbar">
           <h1 className="topbar-brand">
@@ -1541,7 +1572,7 @@ export function App() {
                   role="group"
                   aria-label={`${label}: ${value}`}
                   surface="hybrid"
-                  className="flex min-h-[86px] flex-col items-center justify-center rounded-2xl p-3 text-center sm:p-4"
+                  className="flex min-h-[68px] flex-col items-center justify-center rounded-2xl p-2 text-center sm:min-h-[78px] sm:p-3"
                 >
                   {content}
                 </GlassCard>
@@ -1637,11 +1668,11 @@ export function App() {
           />
         ) : null}
         {tab === 'settings' ? (
-          <SettingsTab glassEnabled={glassEnabled} onGlassEnabledChange={updateGlassPreference} />
+          <SettingsTab glassEnabled={glassEnabled} onGlassEnabledChange={updateGlassPreference} theme={theme} onThemeChange={updateTheme} />
         ) : null}
 
         <footer className="app-footer">
-          <span>DriftHeal Proxy · Safe Mode webhook recovery</span>
+          <span>DriftHeal · Safe Mode webhook recovery</span>
           <a href={GITHUB_REPO_URL} target="_blank" rel="noopener noreferrer">
             <GitHubIcon />
             SametESR1997/driftheal-proxy

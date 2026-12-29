@@ -53,6 +53,24 @@ describe('Cloudflare Turnstile verification', () => {
 })
 
 describe('Brevo password reset email sender', () => {
+  it('sends responsive HTML and equivalent plain text when no Brevo template is configured', async () => {
+    let payload: Record<string, unknown> = {}
+    const send = createBrevoPasswordResetSender({
+      apiKey: 'xkeysib-test-key',
+      fetchImpl: async (_url, init) => {
+        payload = JSON.parse(String(init?.body)) as Record<string, unknown>
+        return new Response(null, { status: 201 })
+      },
+    })
+    assert.equal(await send({ toEmail: 'user@example.com', code: '482913', expiresMinutes: 10 }), true)
+    assert.match(String(payload.htmlContent), /<table role="presentation"/)
+    assert.match(String(payload.htmlContent), /482913/)
+    assert.match(String(payload.htmlContent), /10 minutes/)
+    assert.match(String(payload.htmlContent), /driftheal-help@outlook.com/)
+    assert.match(String(payload.textContent), /Verification code: 482913/)
+    assert.match(String(payload.textContent), /expires in 10 minutes/)
+  })
+
   it('sends templateId and CODE/EXPIRES_MIN params to Brevo HTTP API', async () => {
     const captured: { url: string; apiKey: string | null; body: Record<string, unknown> } = {
       url: '',
@@ -120,7 +138,7 @@ describe('Confirm password, Turnstile, and password reset flow', () => {
       passwordResetEnabled: boolean
     }
     assert.deepEqual(cfg, {
-      appVersion: '0.5.2',
+      appVersion: '0.5.3',
       turnstileSiteKey: 'public-site-key',
       passwordResetEnabled: true,
     })

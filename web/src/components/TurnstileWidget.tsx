@@ -50,10 +50,12 @@ export function TurnstileWidget({
   siteKey,
   onToken,
   resetKey,
+  theme = 'dark',
 }: {
   siteKey: string
   onToken: (token: string) => void
   resetKey: number
+  theme?: 'dark' | 'light'
 }) {
   const containerRef = useRef<HTMLDivElement | null>(null)
   const widgetIdRef = useRef<string | null>(null)
@@ -73,7 +75,7 @@ export function TurnstileWidget({
         }
         widgetIdRef.current = window.turnstile.render(containerRef.current, {
           sitekey: siteKey,
-          theme: 'dark',
+          theme,
           callback: (token) => onTokenRef.current(token),
           'expired-callback': () => onTokenRef.current(''),
           'error-callback': () => onTokenRef.current(''),
