@@ -1587,7 +1587,9 @@ button.link-button:focus-visible {
 }
 
 :root[data-theme="light"] .rules-empty-icon {
-  background: rgba(255, 255, 255, .75);
+  background: transparent;
+  border: 0;
+  padding: 0;
 }
 
 :root[data-theme="light"] input[type="checkbox"] {
