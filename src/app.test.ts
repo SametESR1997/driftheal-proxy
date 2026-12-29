@@ -255,7 +255,7 @@ describe('Hono app integration', () => {
       },
     })
     const publicConfig = await app.request('/api/config')
-    assert.equal((await publicConfig.json() as { appVersion: string }).appVersion, '0.5.3')
+    assert.equal((await publicConfig.json() as { appVersion: string }).appVersion, '0.5.4')
     const unauthenticatedToggle = await app.request('/api/settings/fail-open', {
       method: 'PATCH',
       headers: { 'content-type': 'application/json' },
@@ -407,7 +407,7 @@ describe('Hono app integration', () => {
     )
   })
 
-  it('enforces rate limits on auth and webhook ingress and returns 409 on duplicate email race', async () => {
+  it('enforces authentication request limits and returns 409 on duplicate email race', async () => {
     const store = new MemoryStore()
     const origCreateUser = store.createUser.bind(store)
     store.createUser = async (input) => {
@@ -421,7 +421,6 @@ describe('Hono app integration', () => {
       store,
       masterKey: generateMasterKey(),
       authRateLimitMax: 2,
-      webhookRateLimitMax: 2,
     })
 
     const raceRes = await app.request('/api/auth/register', {
@@ -450,13 +449,52 @@ describe('Hono app integration', () => {
     })
     assert.equal(limitedAuth.status, 429)
     assert.ok(limitedAuth.headers.get('retry-after'))
+  })
 
-    const w1 = await app.request('/w/00000000-0000-4000-8000-000000000099', { method: 'POST' })
-    const w2 = await app.request('/w/00000000-0000-4000-8000-000000000099', { method: 'POST' })
-    const w3 = await app.request('/w/00000000-0000-4000-8000-000000000099', { method: 'POST' })
-    assert.equal(w1.status, 404)
-    assert.equal(w2.status, 404)
-    assert.equal(w3.status, 429)
+  it('does not let invalid webhook auth spend the authenticated endpoint rate limit', async () => {
+    const store = new MemoryStore()
+    const masterKey = generateMasterKey()
+    const owner = await store.createUser({ email: 'hook-limit@example.com', name: 'Hook Limit', passwordHash: 'a:b' })
+    const endpoint = await store.createEndpoint({
+      ownerId: owner.id,
+      name: 'Rate limited endpoint',
+      provider: 'custom',
+      targetUrl: 'https://hooks.example.com/rate-limit',
+      authType: 'shared_secret',
+      authConfigEncrypted: encryptSecret(
+        JSON.stringify({ type: 'shared_secret', headerName: 'x-webhook-secret', secret: 'valid-secret' }),
+        masterKey,
+      ),
+      targetSecretEncrypted: null,
+      mode: 'safe',
+      goldenSchema: null,
+      retentionDays: 30,
+      maxBodyBytes: 1024 * 1024,
+    })
+    const app = createApp({
+      store,
+      masterKey,
+      trustProxy: true,
+      webhookAuthFailureRateLimitMax: 2,
+      webhookRateLimitMax: 1,
+    })
+    const send = (secret: string, sourceIp: string) => app.request(`/w/${endpoint.id}`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-webhook-secret': secret,
+        'x-forwarded-for': sourceIp,
+      },
+      body: '{"event":"created"}',
+    })
+
+    assert.equal((await send('invalid-secret', '198.51.100.41')).status, 401)
+    assert.equal((await send('invalid-secret', '198.51.100.41')).status, 401)
+    assert.equal((await send('invalid-secret', '198.51.100.41')).status, 429)
+    assert.equal((await send('valid-secret', '198.51.100.41')).status, 202)
+    const limited = await send('valid-secret', '198.51.100.42')
+    assert.equal(limited.status, 429)
+    assert.ok(limited.headers.get('retry-after'))
   })
 
   it('sets CSP/security headers, bounds password and Telegram body sizes, and upgrades sslmode', async () => {
@@ -471,6 +509,9 @@ describe('Hono app integration', () => {
     assert.equal(health.headers.get('x-frame-options'), 'DENY')
     assert.equal(health.headers.get('referrer-policy'), 'no-referrer')
     assert.equal(health.headers.get('x-content-type-options'), 'nosniff')
+    assert.equal(health.headers.get('cross-origin-resource-policy'), 'same-origin')
+    const emailLogo = await app.request('/logo.png?email=1')
+    assert.equal(emailLogo.headers.get('cross-origin-resource-policy'), 'cross-origin')
 
     const longPassword = 'a'.repeat(257)
     const regLong = await app.request('/api/auth/register', {

@@ -1,5 +1,18 @@
-const SHELL_CACHE = 'driftheal-shell-v9'
-const SHELL_ASSETS = ['/', '/manifest.webmanifest', '/favicon-32.png', '/logo.png', '/icon-192.png', '/icon-512.png']
+const SHELL_CACHE = 'driftheal-shell-v10'
+const SHELL_ASSETS = [
+  '/',
+  '/manifest.webmanifest',
+  '/favicon-32.png',
+  '/logo.png',
+  '/icon-192.png',
+  '/icon-512.png',
+  '/icons/endpoints.png',
+  '/icons/events.png',
+  '/icons/rules.png',
+  '/icons/privacy.png',
+  '/icons/settings.png',
+  '/icons/rules-detail.png',
+]
 
 self.addEventListener('install', (event) => {
   event.waitUntil(

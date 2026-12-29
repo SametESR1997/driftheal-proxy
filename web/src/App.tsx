@@ -123,6 +123,14 @@ function PrimaryActionButton({
 
 type Tab = 'endpoints' | 'events' | 'rules' | 'privacy' | 'settings'
 
+const NAV_ITEMS: Array<{ tab: Tab; label: string; icon: string }> = [
+  { tab: 'endpoints', label: 'Endpoints', icon: 'endpoints' },
+  { tab: 'events', label: 'Events', icon: 'events' },
+  { tab: 'rules', label: 'Rules', icon: 'rules' },
+  { tab: 'privacy', label: 'Privacy', icon: 'privacy' },
+  { tab: 'settings', label: 'Settings', icon: 'settings' },
+]
+
 type DriftItem = { path: string; kind: string; expected?: string; actual?: string }
 
 function DriftDiffList({ items }: { items: DriftItem[] | null | undefined }) {
@@ -217,7 +225,7 @@ function AuthView({
 }) {
   const [mode, setMode] = useState<AuthMode>('login')
   const [publicConfig, setPublicConfig] = useState<AppPublicConfig>({
-    appVersion: '0.5.3',
+    appVersion: '0.5.4',
     turnstileSiteKey: null,
     passwordResetEnabled: false,
   })
@@ -1311,19 +1319,31 @@ function RulesTab({
 }) {
   if (rules.length === 0) {
     return (
-      <section className="card rules-empty-state">
-        <span className="rules-empty-icon" aria-hidden="true">◇</span>
-        <h2>No healing rules yet.</h2>
-        <p className="muted">Rules will appear here when schema changes are proposed for review.</p>
-      </section>
+      <>
+        <header className="rules-page-heading">
+          <img src="/icons/rules-detail.png" alt="" width="32" height="32" />
+          <h2>Healing rules</h2>
+        </header>
+        <section className="card rules-empty-state">
+          <img className="rules-empty-icon" src="/icons/rules-detail.png" alt="" width="52" height="52" />
+          <h2>No healing rules yet.</h2>
+          <p className="muted">Rules will appear here when schema changes are proposed for review.</p>
+        </section>
+      </>
     )
   }
   return (
-    <div className="card-grid">
-      {rules.map((rule) => (
-        <RuleCard key={rule.id} rule={rule} onApprove={onApprove} onReject={onReject} />
-      ))}
-    </div>
+    <>
+      <header className="rules-page-heading">
+        <img src="/icons/rules-detail.png" alt="" width="32" height="32" />
+        <h2>Healing rules</h2>
+      </header>
+      <div className="card-grid">
+        {rules.map((rule) => (
+          <RuleCard key={rule.id} rule={rule} onApprove={onApprove} onReject={onReject} />
+        ))}
+      </div>
+    </>
   )
 }
 
@@ -1497,7 +1517,7 @@ export function App() {
           </div>
           <h1>DriftHeal</h1>
           <p className="muted">Loading your workspace...</p>
-          <span className="loading-version">Version 0.5.3</span>
+          <span className="loading-version">Version 0.5.4</span>
         </section>
       </main>
     )
@@ -1685,21 +1705,19 @@ export function App() {
           <img className="brand-logo" src="/logo.png" alt="" width="28" height="28" />
           DriftHeal
         </div>
-        <button type="button" className={tab === 'endpoints' ? 'active' : ''} onClick={() => setTab('endpoints')}>
-          Endpoints
-        </button>
-        <button type="button" className={tab === 'events' ? 'active' : ''} onClick={() => setTab('events')}>
-          Events
-        </button>
-        <button type="button" className={tab === 'rules' ? 'active' : ''} onClick={() => setTab('rules')}>
-          Rules
-        </button>
-        <button type="button" className={tab === 'privacy' ? 'active' : ''} onClick={() => setTab('privacy')}>
-          Privacy
-        </button>
-        <button type="button" className={tab === 'settings' ? 'active' : ''} onClick={() => setTab('settings')}>
-          Settings
-        </button>
+        {NAV_ITEMS.map(({ tab: navTab, label, icon }) => (
+          <button
+            key={navTab}
+            type="button"
+            className={tab === navTab ? 'active' : ''}
+            aria-current={tab === navTab ? 'page' : undefined}
+            aria-label={label}
+            onClick={() => setTab(navTab)}
+          >
+            <img src={`/icons/${icon}.png`} alt="" width="24" height="24" />
+            <span>{label}</span>
+          </button>
+        ))}
       </nav>
     </div>
   )

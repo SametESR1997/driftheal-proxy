@@ -66,8 +66,12 @@ describe('Brevo password reset email sender', () => {
     assert.match(String(payload.htmlContent), /<table role="presentation"/)
     assert.match(String(payload.htmlContent), /482913/)
     assert.match(String(payload.htmlContent), /10 minutes/)
+    assert.match(String(payload.htmlContent), /logo\.png\?email=1/)
+    assert.match(String(payload.htmlContent), /tap and hold the code to copy it/i)
+    assert.doesNotMatch(String(payload.htmlContent), /<script\b/i)
     assert.match(String(payload.htmlContent), /driftheal-help@outlook.com/)
-    assert.match(String(payload.textContent), /Verification code: 482913/)
+    assert.match(String(payload.textContent), /Your verification code: 482913/)
+    assert.match(String(payload.textContent), /tap and hold the code to copy it/i)
     assert.match(String(payload.textContent), /expires in 10 minutes/)
   })
 
@@ -138,7 +142,7 @@ describe('Confirm password, Turnstile, and password reset flow', () => {
       passwordResetEnabled: boolean
     }
     assert.deepEqual(cfg, {
-      appVersion: '0.5.3',
+      appVersion: '0.5.4',
       turnstileSiteKey: 'public-site-key',
       passwordResetEnabled: true,
     })
