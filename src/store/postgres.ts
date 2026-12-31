@@ -29,6 +29,7 @@ import type {
   UserRecord,
   WebhookEventRecord,
 } from './types.ts'
+import { isLocale, type Locale } from '../locale.ts'
 
 export interface PgQueryResult {
   rows: Record<string, unknown>[]
@@ -51,6 +52,7 @@ const mapUser = (row: Record<string, unknown>): UserRecord => ({
   createdAtIso: new Date(row.created_at as string | Date).toISOString(),
   erasedAtIso: row.erased_at ? new Date(row.erased_at as string | Date).toISOString() : null,
   failOpenEnabled: row.fail_open_enabled === undefined ? true : Boolean(row.fail_open_enabled),
+  locale: isLocale(row.locale) ? row.locale : null,
 })
 
 const mapEndpoint = (row: Record<string, unknown>): EndpointRecord => ({
@@ -204,14 +206,14 @@ export class PostgresStore implements DriftHealStore {
     return fn(this.pool)
   }
 
-  async createUser(input: { email: string; name: string; passwordHash: string }): Promise<UserRecord> {
+  async createUser(input: { email: string; name: string; passwordHash: string; locale?: Locale }): Promise<UserRecord> {
     const id = randomUUID()
     try {
       const { rows } = await this.pool.query(
-        `INSERT INTO users (id, email, name, password_hash)
-         VALUES ($1, $2, $3, $4)
+        `INSERT INTO users (id, email, name, password_hash, locale)
+         VALUES ($1, $2, $3, $4, $5)
          RETURNING *`,
-        [id, input.email.trim().toLowerCase(), input.name.trim(), input.passwordHash],
+        [id, input.email.trim().toLowerCase(), input.name.trim(), input.passwordHash, input.locale ?? 'en'],
       )
       return mapUser(rows[0])
     } catch (err) {
@@ -254,6 +256,15 @@ export class PostgresStore implements DriftHealStore {
     const { rows } = await this.pool.query(
       `UPDATE users SET fail_open_enabled = $2 WHERE id = $1 AND erased_at IS NULL RETURNING *`,
       [userId, enabled],
+    )
+    return rows[0] ? mapUser(rows[0]) : null
+  }
+
+  async updateUserLocale(userId: string, locale: Locale): Promise<UserRecord | null> {
+    if (!isUuid(userId)) return null
+    const { rows } = await this.pool.query(
+      `UPDATE users SET locale = $2 WHERE id = $1 AND erased_at IS NULL RETURNING *`,
+      [userId, locale],
     )
     return rows[0] ? mapUser(rows[0]) : null
   }

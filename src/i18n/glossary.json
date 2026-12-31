@@ -1,0 +1,122 @@
+{
+  "endpoint": {
+    "en": "endpoint",
+    "de": "Endpunkt",
+    "pt-BR": "endpoint",
+    "ja": "エンドポイント",
+    "fr": "point de terminaison",
+    "es": "endpoint"
+  },
+  "webhook": {
+    "en": "webhook",
+    "de": "Webhook",
+    "pt-BR": "webhook",
+    "ja": "Webhook",
+    "fr": "webhook",
+    "es": "webhook"
+  },
+  "payload": {
+    "en": "payload",
+    "de": "Payload",
+    "pt-BR": "payload",
+    "ja": "ペイロード",
+    "fr": "payload",
+    "es": "payload"
+  },
+  "Golden Schema": {
+    "en": "Golden Schema",
+    "de": "Golden Schema",
+    "pt-BR": "Golden Schema",
+    "ja": "Golden Schema",
+    "fr": "Golden Schema",
+    "es": "Golden Schema"
+  },
+  "schema drift": {
+    "en": "schema drift",
+    "de": "Schemaabweichung",
+    "pt-BR": "deriva de esquema",
+    "ja": "スキーマの差異",
+    "fr": "dérive de schéma",
+    "es": "deriva de esquema"
+  },
+  "fail-open": {
+    "en": "fail-open",
+    "de": "Fail-open",
+    "pt-BR": "fail-open",
+    "ja": "フェイルオープン",
+    "fr": "fail-open",
+    "es": "fail-open"
+  },
+  "JSON Pointer": {
+    "en": "JSON Pointer",
+    "de": "JSON Pointer",
+    "pt-BR": "JSON Pointer",
+    "ja": "JSON Pointer",
+    "fr": "JSON Pointer",
+    "es": "JSON Pointer"
+  },
+  "JSONata": {
+    "en": "JSONata",
+    "de": "JSONata",
+    "pt-BR": "JSONata",
+    "ja": "JSONata",
+    "fr": "JSONata",
+    "es": "JSONata"
+  },
+  "Standard Webhooks": {
+    "en": "Standard Webhooks",
+    "de": "Standard Webhooks",
+    "pt-BR": "Standard Webhooks",
+    "ja": "Standard Webhooks",
+    "fr": "Standard Webhooks",
+    "es": "Standard Webhooks"
+  },
+  "Liquid Glass": {
+    "en": "Liquid Glass",
+    "de": "Liquid Glass",
+    "pt-BR": "Liquid Glass",
+    "ja": "Liquid Glass",
+    "fr": "Liquid Glass",
+    "es": "Liquid Glass"
+  },
+  "idempotency key": {
+    "en": "idempotency key",
+    "de": "Idempotenzschlüssel",
+    "pt-BR": "chave de idempotência",
+    "ja": "冪等キー",
+    "fr": "clé d’idempotence",
+    "es": "clave de idempotencia"
+  },
+  "dead-letter queue": {
+    "en": "dead-letter queue",
+    "de": "Dead-Letter-Queue",
+    "pt-BR": "fila de mensagens não processadas",
+    "ja": "デッドレターキュー",
+    "fr": "file des messages non distribués",
+    "es": "cola de mensajes fallidos"
+  },
+  "replay": {
+    "en": "replay",
+    "de": "Wiederholung",
+    "pt-BR": "reprocessamento",
+    "ja": "再送",
+    "fr": "rejeu",
+    "es": "reenvío"
+  },
+  "TOTP": {
+    "en": "TOTP",
+    "de": "TOTP",
+    "pt-BR": "TOTP",
+    "ja": "TOTP",
+    "fr": "TOTP",
+    "es": "TOTP"
+  },
+  "SSRF": {
+    "en": "SSRF",
+    "de": "SSRF",
+    "pt-BR": "SSRF",
+    "ja": "SSRF",
+    "fr": "SSRF",
+    "es": "SSRF"
+  }
+}

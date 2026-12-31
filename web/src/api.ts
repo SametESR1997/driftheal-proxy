@@ -3,6 +3,7 @@ export interface User {
   name: string
   email: string
   failOpenEnabled: boolean
+  locale: 'en' | 'de' | 'pt-BR' | 'ja' | 'fr' | 'es' | null
 }
 
 export interface Endpoint {
@@ -104,6 +105,7 @@ export const api = {
     email: string
     password: string
     confirmPassword: string
+    locale?: User['locale']
     turnstileToken?: string
   }) =>
     request<{ user: User }>('/api/auth/register', { method: 'POST', body: JSON.stringify(payload) }),
@@ -168,6 +170,10 @@ export const api = {
   setFailOpenEnabled: (enabled: boolean) =>
     request<{ failOpenEnabled: boolean }>('/api/settings/fail-open', {
       method: 'PATCH', body: JSON.stringify({ enabled }),
+    }),
+  updateLocale: (locale: User['locale']) =>
+    request<{ user: User }>('/api/settings/locale', {
+      method: 'PATCH', body: JSON.stringify({ locale }),
     }),
   deleteEndpoint: (endpointId: string) =>
     request<{ status: string }>(`/api/endpoints/${endpointId}`, { method: 'DELETE' }),

@@ -4,6 +4,18 @@ All notable changes to DriftHeal Proxy are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-31
+
+### Added
+
+- Added English, German, Brazilian Portuguese, Japanese, French, and Spanish translations for the web interface and Telegram drift alerts, with browser-language detection and an explicit language picker.
+- Added a saved account locale preference, exposed through the authenticated settings API and applied to Telegram drift alerts.
+
+### Changed
+
+- Kept project documentation and password reset email content in English.
+- Bumped the app, API, and delivery user-agent version to 0.6.0; incremented the PWA shell cache to v12.
+
 ## [0.5.5] - 2026-12-30
 
 ### Fixed

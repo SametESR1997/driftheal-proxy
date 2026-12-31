@@ -17,6 +17,43 @@ function extractSessionCookie(res: Response): string {
 }
 
 describe('Hono app integration', () => {
+  it('stores account locale preferences and returns them from auth routes', async () => {
+    const store = new MemoryStore()
+    const app = createApp({ store, masterKey: generateMasterKey() })
+    const registration = await app.request('/api/auth/register', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Locale User',
+        email: 'locale@example.com',
+        password: 'password123',
+        confirmPassword: 'password123',
+        locale: 'de',
+      }),
+    })
+    assert.equal(registration.status, 201)
+    const cookie = extractSessionCookie(registration)
+    assert.equal(((await registration.json()) as { user: { locale: string } }).user.locale, 'de')
+
+    const changed = await app.request('/api/settings/locale', {
+      method: 'PATCH',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ locale: 'ja' }),
+    })
+    assert.equal(changed.status, 200)
+    assert.equal(((await changed.json()) as { user: { locale: string } }).user.locale, 'ja')
+    assert.equal((await store.findUserByEmail('locale@example.com'))?.locale, 'ja')
+
+    const me = await app.request('/api/auth/me', { headers: { cookie } })
+    assert.equal(((await me.json()) as { user: { locale: string } }).user.locale, 'ja')
+    const invalid = await app.request('/api/settings/locale', {
+      method: 'PATCH',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ locale: 'tr' }),
+    })
+    assert.equal(invalid.status, 400)
+  })
+
   it('keeps password reset status identical when email delivery fails', async () => {
     const store = new MemoryStore()
     await store.createUser({
@@ -485,7 +522,7 @@ describe('Hono app integration', () => {
       },
     })
     const publicConfig = await app.request('/api/config')
-    assert.equal((await publicConfig.json() as { appVersion: string }).appVersion, '0.5.5')
+    assert.equal((await publicConfig.json() as { appVersion: string }).appVersion, '0.6.0')
     const unauthenticatedToggle = await app.request('/api/settings/fail-open', {
       method: 'PATCH',
       headers: { 'content-type': 'application/json' },

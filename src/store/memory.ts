@@ -17,6 +17,7 @@ import type {
   UserRecord,
   WebhookEventRecord,
 } from './types.ts'
+import type { Locale } from '../locale.ts'
 
 export class MemoryStore implements DriftHealStore {
   private readonly users = new Map<string, UserRecord>()
@@ -29,7 +30,7 @@ export class MemoryStore implements DriftHealStore {
   private readonly rules = new Map<string, HealingRuleRecord>()
   private readonly audits: AuditLogRecord[] = []
 
-  async createUser(input: { email: string; name: string; passwordHash: string }): Promise<UserRecord> {
+  async createUser(input: { email: string; name: string; passwordHash: string; locale?: Locale }): Promise<UserRecord> {
     const normalizedEmail = input.email.trim().toLowerCase()
     for (const existing of this.users.values()) {
       if (existing.email === normalizedEmail) {
@@ -44,6 +45,7 @@ export class MemoryStore implements DriftHealStore {
       createdAtIso: new Date().toISOString(),
       erasedAtIso: null,
       failOpenEnabled: true,
+      locale: input.locale ?? 'en',
     }
     this.users.set(user.id, user)
     return user
@@ -73,6 +75,14 @@ export class MemoryStore implements DriftHealStore {
     const user = this.users.get(userId)
     if (!user || user.erasedAtIso) return null
     const updated = { ...user, failOpenEnabled: enabled }
+    this.users.set(userId, updated)
+    return updated
+  }
+
+  async updateUserLocale(userId: string, locale: Locale): Promise<UserRecord | null> {
+    const user = this.users.get(userId)
+    if (!user || user.erasedAtIso) return null
+    const updated = { ...user, locale }
     this.users.set(userId, updated)
     return updated
   }

@@ -39,6 +39,7 @@ Destination Service
 
 ## Features
 
+- **Six-language experience**: English, German, Brazilian Portuguese, Japanese, French, and Spanish across the web interface and Telegram drift alerts. The browser language is detected on first use, and signed-in accounts can save their language preference. Project documentation and password reset emails remain in English.
 - **Provider-specific authentication before parsing**: Constant-time shared-secret, Bearer, and Basic Auth verification (`custom`, `n8n`, `make`, `zapier`), base64 HMAC-SHA256 for `shopify`, Stripe-Signature (`v1`, 300 s tolerance, key rotation), and Standard Webhooks HMAC-SHA256 `v1` or Ed25519 `v2a` with timestamp replay checks and same-algorithm key rotation.
 - **Zero-loss durable ingestion**: Raw HTTP bodies are stored as `BYTEA` in PostgreSQL before returning `202 Accepted`; duplicate idempotency keys return `200 duplicate`; storage failures return `503`.
 - **Golden Schema & drift detection**: Infer Draft 2020-12 schemas from sample payloads, review and approve them, and detect missing/extra/type-mismatched fields at runtime.

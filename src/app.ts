@@ -9,6 +9,7 @@ import { secureHeaders } from 'hono/secure-headers'
 import { timeout } from 'hono/timeout'
 import type { RuleSuggester } from './ai/suggest.ts'
 import { verifyTurnstileToken, type TurnstileConfig } from './auth/turnstile.ts'
+import { translate, translatePlural } from './i18n.ts'
 import {
   decryptSecretWithKeyRing,
   encryptSecret,
@@ -51,6 +52,7 @@ import {
 import { DEFAULT_MAX_BODY_BYTES, ingestWebhook } from './webhook/ingest.ts'
 import { maskForLogOrAi, validateMaskPaths } from './webhook/mask.ts'
 import { APP_VERSION } from './version.ts'
+import { isLocale } from './locale.ts'
 
 const SESSION_COOKIE = 'dh_session'
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000
@@ -582,15 +584,23 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
         return c.json({ status: 'ignored' }, 200)
       }
       const rule = await store.findHealingRuleById(parsed.ruleId)
+      const localeOwnerId = rule?.ownerId ?? config.telegram.ownerId
+      const callbackLocale = localeOwnerId
+        ? (await store.findUserById(localeOwnerId))?.locale ?? 'en'
+        : 'en'
       if (!rule || (config.telegram.ownerId && rule.ownerId !== config.telegram.ownerId)) {
-        await answerTelegramCallback(config.telegram, parsed.callbackQueryId, 'Rule not found')
+        await answerTelegramCallback(
+          config.telegram,
+          parsed.callbackQueryId,
+          translate('telegram.rule_not_found', {}, callbackLocale),
+        )
         return c.json({ status: 'not_found' }, 200)
       }
       if (rule.status !== 'proposed') {
         await answerTelegramCallback(
           config.telegram,
           parsed.callbackQueryId,
-          `Rule already ${rule.status}`,
+          translate('telegram.rule_already_decided', {}, callbackLocale),
         )
         return c.json({ status: 'already_decided', ruleStatus: rule.status }, 200)
       }
@@ -598,7 +608,11 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
       const approvedBy = nextStatus === 'approved' ? rule.ownerId : null
       const updatedRule = await store.setHealingRuleStatus(rule.id, rule.ownerId, nextStatus, approvedBy)
       if (!updatedRule) {
-        await answerTelegramCallback(config.telegram, parsed.callbackQueryId, 'Rule already decided')
+        await answerTelegramCallback(
+          config.telegram,
+          parsed.callbackQueryId,
+          translate('telegram.rule_already_decided', {}, callbackLocale),
+        )
         return c.json({ status: 'already_decided' }, 200)
       }
       let requeuedEvents = 0
@@ -637,7 +651,11 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
       await answerTelegramCallback(
         config.telegram,
         parsed.callbackQueryId,
-        requeuedEvents > 0 ? `Rule ${nextStatus} (${requeuedEvents} requeued)` : `Rule ${nextStatus}`,
+        nextStatus === 'approved'
+          ? requeuedEvents > 0
+            ? translatePlural('telegram.rule_approved_requeued', requeuedEvents, {}, callbackLocale)
+            : translate('telegram.rule_approved', {}, callbackLocale)
+          : translate('telegram.rule_rejected', {}, callbackLocale),
       )
       return c.json({ status: nextStatus, ruleId: rule.id, requeuedEvents }, 200)
     },
@@ -716,6 +734,7 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
     const name = typeof body?.name === 'string' ? body.name.trim() : ''
     const password = typeof body?.password === 'string' ? body.password : ''
     const confirmPassword = typeof body?.confirmPassword === 'string' ? body.confirmPassword : ''
+    const locale = isLocale(body?.locale) ? body.locale : 'en'
     if (!email.includes('@') || !name || password.length < 8 || password.length > 256) {
       return c.json({ error: 'invalid_registration' }, 400)
     }
@@ -729,7 +748,7 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
     const passwordHash = await hashPassword(password)
     let user
     try {
-      user = await store.createUser({ email, name, passwordHash })
+      user = await store.createUser({ email, name, passwordHash, locale })
     } catch (err) {
       if (err instanceof Error && err.message === 'email_already_exists') {
         return c.json({ error: 'email_in_use' }, 409)
@@ -747,7 +766,7 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
       path: '/',
       maxAge: Math.floor(SESSION_TTL_MS / 1000),
     })
-    return c.json({ user: { id: user.id, name: user.name, email: user.email, failOpenEnabled: user.failOpenEnabled } }, 201)
+    return c.json({ user: { id: user.id, name: user.name, email: user.email, failOpenEnabled: user.failOpenEnabled, locale: user.locale } }, 201)
   })
 
   api.post('/auth/login', async (c) => {
@@ -775,7 +794,7 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
       path: '/',
       maxAge: Math.floor(SESSION_TTL_MS / 1000),
     })
-    return c.json({ user: { id: user.id, name: user.name, email: user.email, failOpenEnabled: user.failOpenEnabled } })
+    return c.json({ user: { id: user.id, name: user.name, email: user.email, failOpenEnabled: user.failOpenEnabled, locale: user.locale } })
   })
 
   api.post('/auth/forgot-password', async (c) => {
@@ -921,10 +940,25 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
     return c.json({ failOpenEnabled: updated.failOpenEnabled })
   })
 
+  api.patch('/settings/locale', async (c) => {
+    const body = await readJsonBody(c)
+    if (!isLocale(body?.locale)) return c.json({ error: 'invalid_locale' }, 400)
+    const updated = await store.updateUserLocale(c.var.userId, body.locale)
+    if (!updated) return c.json({ error: 'not_found' }, 404)
+    await store.recordAudit({
+      userRef: sha256Hex(c.var.userId),
+      action: 'settings.locale_changed',
+      resourceType: 'user_settings',
+      resourceId: c.var.userId,
+      metadata: { locale: updated.locale },
+    })
+    return c.json({ user: { id: updated.id, name: updated.name, email: updated.email, failOpenEnabled: updated.failOpenEnabled, locale: updated.locale } })
+  })
+
   api.get('/auth/me', async (c) => {
     const user = await store.findUserById(c.var.userId)
     if (!user || user.erasedAtIso) return c.json({ error: 'unauthorized' }, 401)
-    return c.json({ user: { id: user.id, name: user.name, email: user.email, failOpenEnabled: user.failOpenEnabled } })
+    return c.json({ user: { id: user.id, name: user.name, email: user.email, failOpenEnabled: user.failOpenEnabled, locale: user.locale } })
   })
 
   api.delete('/privacy/account', async (c) => {

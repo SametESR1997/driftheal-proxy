@@ -1,6 +1,8 @@
 import type { DriftFieldChange } from '../schema/drift.ts'
 import type { HealingRuleRecord } from '../store/types.ts'
 import { safeEqual } from '../webhook/auth.ts'
+import { translate, translateProvider } from '../i18n.ts'
+import type { Locale } from '../locale.ts'
 
 export interface TelegramConfig {
   botToken: string
@@ -14,6 +16,7 @@ export interface TelegramConfig {
 
 export interface DriftAlertInput {
   ownerId?: string
+  locale?: Locale
   endpointName: string
   provider: string
   rule: HealingRuleRecord
@@ -90,19 +93,22 @@ export function createTelegramNotifier(config: TelegramConfig): DriftNotifier {
     if (config.ownerId && input.rule.ownerId !== config.ownerId) {
       return
     }
+    const locale: Locale = input.locale ?? 'en'
+    const label = (key: string) => translate(key, {}, locale)
     const diffLines = input.driftErrors
       .slice(0, 6)
-      .map((d) => `- ${d.kind}: ${d.path}${d.expected ? ` (expected ${d.expected})` : ''}`)
+      .map((d) => '- ' + d.kind + ': ' + d.path + (d.expected ? ' (' + label('telegram.expected') + ' ' + d.expected + ')' : ''))
       .join('\n')
 
     const text = [
-      `DriftHeal Alert — Schema Drift Detected`,
-      `Endpoint: ${input.endpointName} (${input.provider})`,
-      `Rule: v${input.rule.version} [${input.rule.schemaFingerprint}]`,
-      diffLines ? `Diff:\n${diffLines}` : '',
-      `Proposed JSONata:\n${input.rule.jsonataExpression}`,
-      `Note: ${input.rule.explanation}`,
-      config.publicBaseUrl ? `Dashboard: ${config.publicBaseUrl}` : '',
+      label('telegram.drift_alert_title'),
+      label('telegram.endpoint') + ': ' + input.endpointName,
+      label('telegram.provider') + ': ' + translateProvider(input.provider, locale),
+      label('telegram.rule') + ': v' + input.rule.version + ' [' + input.rule.schemaFingerprint + ']',
+      diffLines ? label('telegram.diff') + ':\n' + diffLines : '',
+      label('telegram.proposed_jsonata') + ':\n' + input.rule.jsonataExpression,
+      label('telegram.note') + ': ' + input.rule.explanation,
+      config.publicBaseUrl ? label('telegram.dashboard') + ': ' + config.publicBaseUrl : '',
     ]
       .filter(Boolean)
       .join('\n\n')
@@ -117,8 +123,8 @@ export function createTelegramNotifier(config: TelegramConfig): DriftNotifier {
           reply_markup: {
             inline_keyboard: [
               [
-                { text: 'Approve rule', callback_data: `approve:${input.rule.id}` },
-                { text: 'Reject rule', callback_data: `reject:${input.rule.id}` },
+                { text: label('telegram.approve_rule'), callback_data: `approve:${input.rule.id}` },
+                { text: label('telegram.reject_rule'), callback_data: `reject:${input.rule.id}` },
               ],
             ],
           },

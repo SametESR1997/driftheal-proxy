@@ -40,6 +40,7 @@ jobs:
       - run: pnpm run db:migrate
       - name: Verify SQL migrations are idempotent
         run: pnpm run db:migrate
+      - run: pnpm run check:i18n
       - run: pnpm run typecheck
       - run: pnpm run lint
       - run: pnpm test

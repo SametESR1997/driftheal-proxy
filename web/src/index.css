@@ -548,6 +548,21 @@ button.danger:not([data-glass-host]) {
   padding-top: 18px;
 }
 
+.settings-locale-row {
+  padding-top: 16px;
+}
+
+.language-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: min(100%, 280px);
+}
+
+.language-picker select {
+  min-height: 42px;
+}
+
 .settings-support-row {
   display: flex;
   align-items: center;
