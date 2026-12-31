@@ -14,6 +14,8 @@ FROM base AS web-build
 COPY package.json pnpm-lock.yaml ./
 RUN pnpm install --frozen-lockfile
 COPY vite.config.ts tsconfig.json tsconfig.web.json ./
+COPY src/i18n.ts src/locale.ts ./src/
+COPY src/i18n ./src/i18n
 COPY web ./web
 RUN pnpm run build:web
 
