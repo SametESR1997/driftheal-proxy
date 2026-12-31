@@ -35,7 +35,7 @@ describe('Telegram alerts & secure callback authorization', () => {
       deliver: async () => ({ ok: true, statusCode: 200, errorCode: null, durationMs: 5 }),
     })
 
-    const user = await store.createUser({ email: 'tg@example.com', name: 'TG', passwordHash: 'a:b' })
+    const user = await store.createUser({ email: 'tg@example.com', name: 'TG', passwordHash: 'a:b', locale: 'de' })
     const ep = await store.createEndpoint({
       ownerId: user.id,
       name: 'Orders TG',
@@ -66,6 +66,9 @@ describe('Telegram alerts & secure callback authorization', () => {
     assert.equal(ingestRes.status, 202)
     assert.equal(sentMessages.length, 1)
     assert.ok(String(sentMessages[0].text).includes('Orders TG'))
+    assert.ok(String(sentMessages[0].text).includes('Schemaabweichung erkannt'))
+    assert.ok(String(sentMessages[0].text).includes('Anbieter: Benutzerdefiniertes JSON'))
+    assert.ok(String((sentMessages[0].reply_markup as { inline_keyboard: Array<Array<{ text: string }>> }).inline_keyboard[0][0].text).includes('Regel genehmigen'))
 
     const [rule] = await store.listHealingRulesForOwner(user.id)
     assert.equal(rule.status, 'proposed')
@@ -134,6 +137,8 @@ describe('Telegram alerts & secure callback authorization', () => {
     assert.equal(((await approve2.json()) as { status: string }).status, 'already_decided')
     assert.equal((await store.findHealingRuleById(rule.id))?.status, 'approved')
     assert.ok(answered.length >= 2)
+    assert.ok(answered.some((answer) => String(answer.text).includes('Regel genehmigt')))
+    assert.ok(answered.some((answer) => String(answer.text).includes('Regel bereits entschieden')))
   })
 
   it('scopes Telegram alerts and callbacks strictly to ownerId to prevent cross-tenant leaks', async () => {

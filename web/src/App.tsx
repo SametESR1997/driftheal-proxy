@@ -13,11 +13,50 @@ import {
 } from './api.ts'
 import { TurnstileWidget } from './components/TurnstileWidget.tsx'
 import { validateMaskPathsInput } from './maskPaths.ts'
+import { formatDateTime, formatNumber, isSupportedLocale, LOCALE_NAMES, setActiveLocale, SUPPORTED_LOCALES, translate, translateEnum, translatePlural, translateProvider, type Locale } from './i18n.ts'
 
 const GITHUB_REPO_URL = 'https://github.com/SametESR1997/driftheal-proxy'
 const SUPPORT_EMAIL = 'driftheal-help@outlook.com'
 const LIQUID_GLASS_STORAGE_KEY = 'driftheal-liquid-glass-effects'
 const THEME_STORAGE_KEY = 'driftheal-theme'
+const LOCALE_STORAGE_KEY = 'driftheal-locale'
+
+function browserLocale(): Locale {
+  const tags = navigator.languages?.length ? navigator.languages : [navigator.language]
+  for (const tag of tags) {
+    const normalized = tag.toLowerCase()
+    if (normalized === 'pt' || normalized.startsWith('pt-br')) return 'pt-BR'
+    if (normalized.startsWith('de')) return 'de'
+    if (normalized.startsWith('ja')) return 'ja'
+    if (normalized.startsWith('fr')) return 'fr'
+    if (normalized.startsWith('es')) return 'es'
+    if (normalized.startsWith('en')) return 'en'
+  }
+  return 'en'
+}
+
+function readLocalePreference(): Locale {
+  try {
+    const saved = window.localStorage.getItem(LOCALE_STORAGE_KEY)
+    if (isSupportedLocale(saved)) return saved
+  } catch {
+    // Fall back to the browser's preferred supported locale.
+  }
+  return browserLocale()
+}
+
+function LanguagePicker({ locale, onChange }: { locale: Locale; onChange: (locale: Locale) => void }) {
+  return (
+    <label className="language-picker">
+      <span>{translate("ui.language")}</span>
+      <select aria-label={translate("ui.language")} value={locale} onChange={(event) => {
+        if (isSupportedLocale(event.target.value)) onChange(event.target.value)
+      }}>
+        {SUPPORTED_LOCALES.map((option) => <option key={option} value={option}>{LOCALE_NAMES[option]}</option>)}
+      </select>
+    </label>
+  )
+}
 
 function readLiquidGlassPreference() {
   try {
@@ -46,8 +85,7 @@ function GitHubIcon() {
 function SupportLink() {
   return (
     <a className="github-link support-link" href={`mailto:${SUPPORT_EMAIL}?subject=DriftHeal%20Proxy%20Support`}>
-      Email support
-    </a>
+      {translate("ui.email_support")}</a>
   )
 }
 
@@ -63,8 +101,8 @@ function LiquidGlassPreference({
   return (
     <div className={`liquid-glass-preference${compact ? ' compact' : ''}`}>
       <LiquidGlassSwitch
-        label="Liquid Glass Effects"
-        description={compact ? undefined : 'Use animated glass refraction and frosted surfaces.'}
+        label={translate("ui.liquid_glass_effects")}
+        description={compact ? undefined : translate("ui.use_animated_glass_refraction_and_frosted_surfaces")}
         theme={document.documentElement.dataset.theme === 'light' ? 'light' : 'dark'}
         checked={enabled}
         onChange={onChange}
@@ -77,10 +115,10 @@ function ThemePreference({ theme, onChange }: { theme: 'dark' | 'light'; onChang
   return (
     <div className="theme-preference-row">
       <div className="theme-preference-copy">
-        <strong>Daylight Mode</strong>
-        <span>Use a bright appearance for this device.</span>
+        <strong>{translate("ui.daylight_mode")}</strong>
+        <span>{translate("ui.use_a_bright_appearance_for_this_device")}</span>
       </div>
-      <LiquidGlassSwitch label="Daylight Mode" theme={theme} checked={theme === 'light'} onChange={(enabled) => onChange(enabled ? 'light' : 'dark')} />
+      <LiquidGlassSwitch label={translate("ui.daylight_mode")} theme={theme} checked={theme === 'light'} onChange={(enabled) => onChange(enabled ? 'light' : 'dark')} />
     </div>
   )
 }
@@ -124,11 +162,11 @@ function PrimaryActionButton({
 type Tab = 'endpoints' | 'events' | 'rules' | 'privacy' | 'settings'
 
 const NAV_ITEMS: Array<{ tab: Tab; label: string; icon: string }> = [
-  { tab: 'endpoints', label: 'Endpoints', icon: 'endpoints' },
-  { tab: 'events', label: 'Events', icon: 'events' },
-  { tab: 'rules', label: 'Rules', icon: 'rules' },
-  { tab: 'privacy', label: 'Privacy', icon: 'privacy' },
-  { tab: 'settings', label: 'Settings', icon: 'settings' },
+  { tab: 'endpoints', label: "ui.endpoints", icon: 'endpoints' },
+  { tab: 'events', label: "ui.events", icon: 'events' },
+  { tab: 'rules', label: "ui.rules", icon: 'rules' },
+  { tab: 'privacy', label: "ui.privacy", icon: 'privacy' },
+  { tab: 'settings', label: "ui.settings", icon: 'settings' },
 ]
 
 type DriftItem = { path: string; kind: string; expected?: string; actual?: string }
@@ -141,8 +179,8 @@ function DriftDiffList({ items }: { items: DriftItem[] | null | undefined }) {
         <div className="diff-item" key={`${item.path}-${item.kind}-${idx}`}>
           <span className="badge drift_detected">{item.kind}</span>
           <strong>{item.path}</strong>
-          {item.expected ? <span className="muted">expected: {item.expected}</span> : null}
-          {item.actual ? <span className="muted">actual: {item.actual}</span> : null}
+          {item.expected ? <span className="muted">{translate("ui.expected")}{" "}{item.expected}</span> : null}
+          {item.actual ? <span className="muted">{translate("ui.actual")}{" "}{item.actual}</span> : null}
         </div>
       ))}
     </div>
@@ -163,8 +201,8 @@ function MaskPathsEditor({
 
   return (
     <div className="field mask-path-editor">
-      <label>Custom mask paths</label>
-      <p className="muted">JSON Pointer paths, for example /customer/nationalId or /users/*/code.</p>
+      <label>{translate("ui.custom_mask_paths")}</label>
+      <p className="muted">{translate("ui.json_pointer_paths_for_example_customer_nationalid_or_users_code")}</p>
       {value.map((path, index) => {
         const inputId = `${idPrefix}-mask-path-${index}`
         return (
@@ -173,8 +211,8 @@ function MaskPathsEditor({
               id={inputId}
               type="text"
               value={path}
-              placeholder="/customer/nationalId"
-              aria-label={`Mask path ${index + 1}`}
+              placeholder={translate("ui.sample_mask_path")}
+              aria-label={`${translate("ui.mask_path")}${index + 1}`}
               aria-invalid={error === 'invalid_mask_path'}
               onChange={(event) => {
                 const next = [...value]
@@ -185,19 +223,18 @@ function MaskPathsEditor({
             <button
               type="button"
               className="secondary"
-              aria-label={`Remove mask path ${index + 1}`}
+              aria-label={`${translate("ui.remove_mask_path")}${index + 1}`}
               onClick={() => onChange(value.filter((_, itemIndex) => itemIndex !== index))}
             >
-              Remove
-            </button>
+              {translate("ui.remove")}</button>
           </div>
         )
       })}
       {error ? (
         <p className="input-error" role="alert">
-          {error === 'too_many_mask_paths'
-            ? 'Use no more than 50 mask paths.'
-            : 'Each path must be a valid JSON Pointer, up to 200 characters.'}
+          {translate(error === 'too_many_mask_paths'
+            ? "ui.use_no_more_than_50_mask_paths"
+            : "ui.each_path_must_be_a_valid_json_pointer_up_to_200_characters")}
         </p>
       ) : null}
       <button
@@ -206,26 +243,29 @@ function MaskPathsEditor({
         disabled={value.length >= 50}
         onClick={() => onChange([...value, ''])}
       >
-        Add mask path
-      </button>
+        {translate("ui.add_mask_path")}</button>
     </div>
   )
 }
 
 function AuthView({
   onAuthenticated,
+  locale,
+  onLocaleChange,
   glassEnabled,
   onGlassEnabledChange,
   theme,
 }: {
   onAuthenticated: (user: User) => void
+  locale: Locale
+  onLocaleChange: (locale: Locale) => void
   glassEnabled: boolean
   onGlassEnabledChange: (enabled: boolean) => void
   theme: 'dark' | 'light'
 }) {
   const [mode, setMode] = useState<AuthMode>('login')
   const [publicConfig, setPublicConfig] = useState<AppPublicConfig>({
-    appVersion: '0.5.5',
+    appVersion: '0.6.0',
     turnstileSiteKey: null,
     passwordResetEnabled: false,
   })
@@ -276,17 +316,18 @@ function AuthView({
 
       try {
         if (needsTurnstile && !turnstileToken) {
-          return 'Please complete the human verification check.'
+          return "ui.please_complete_the_human_verification_check"
         }
         if (mode === 'register') {
           if (password !== confirmPassword) {
-            return 'Passwords do not match.'
+            return "ui.passwords_do_not_match"
           }
           const res = await api.register({
             name,
             email,
             password,
             confirmPassword,
+            locale,
             turnstileToken: turnstileToken || undefined,
           })
           onAuthenticated(res.user)
@@ -308,15 +349,15 @@ function AuthView({
           })
           setResetEmail(email)
           setResendCount(1)
-          setInfo('If an account exists for that email, a 6-digit reset code has been sent.')
+          setInfo("ui.if_an_account_exists_for_that_email_a_6_digit_reset_code_has_been_sent")
           switchMode('reset', true)
           return null
         }
         if (password !== confirmPassword) {
-          return 'Passwords do not match.'
+          return "ui.passwords_do_not_match"
         }
         await api.resetPassword({ email, code, password, confirmPassword })
-        setInfo('Password updated. Please sign in with your new password.')
+        setInfo("ui.password_updated_please_sign_in_with_your_new_password")
         switchMode('login', true)
         return null
       } catch (err) {
@@ -325,15 +366,15 @@ function AuthView({
           setTurnstileResetKey((k) => k + 1)
         }
         const msg = err instanceof Error ? err.message : 'Request failed'
-        if (msg === 'captcha_failed') return 'Verification check failed. Please try again.'
-        if (msg === 'passwords_do_not_match') return 'Passwords do not match.'
-        if (msg === 'invalid_or_expired_code') return 'Invalid or expired reset code.'
-        if (msg === 'invalid_credentials') return 'The email or password is incorrect. Check your details or reset your password.'
-        if (msg === 'email_in_use') return 'An account with this email address already exists. Try signing in or reset your password.'
-        if (msg === 'invalid_registration') return 'Please check your name, email, and password requirements.'
-        if (msg === 'email_not_configured') return 'Password reset is temporarily unavailable. Please contact support.'
-        if (msg === 'rate_limited') return 'Too many attempts. Please wait a moment and try again.'
-        return msg
+        if (msg === 'captcha_failed') return "ui.verification_check_failed_please_try_again"
+        if (msg === 'passwords_do_not_match') return "ui.passwords_do_not_match"
+        if (msg === 'invalid_or_expired_code') return "ui.invalid_or_expired_reset_code"
+        if (msg === 'invalid_credentials') return "ui.the_email_or_password_is_incorrect_check_your_details_or_reset_your_password"
+        if (msg === 'email_in_use') return "ui.an_account_with_this_email_address_already_exists_try_signing_in_or_reset_your_password"
+        if (msg === 'invalid_registration') return "ui.please_check_your_name_email_and_password_requirements"
+        if (msg === 'email_not_configured') return "ui.password_reset_is_temporarily_unavailable_please_contact_support"
+        if (msg === 'rate_limited') return "ui.too_many_attempts_please_wait_a_moment_and_try_again"
+        return "ui.request_failed"
       }
     },
     null,
@@ -343,7 +384,7 @@ function AuthView({
     if (resendCount >= 3) return
     if (publicConfig.turnstileSiteKey && !turnstileToken) {
       setResendVerificationRequired(true)
-      setResendError('Complete the human verification check, then request another code.')
+      setResendError("ui.complete_the_human_verification_check_then_request_another_code")
       return
     }
     setResending(true)
@@ -359,15 +400,15 @@ function AuthView({
       setTurnstileResetKey((key) => key + 1)
       setResendVerificationRequired(false)
       setInfo(nextCount >= 3
-        ? 'The maximum of 3 reset code requests has been reached. Please contact support if you still need help.'
-        : 'If an account exists for that email, a new 6-digit reset code has been sent.')
+        ? "ui.the_maximum_of_3_reset_code_requests_has_been_reached_please_contact_support_if_you_still_need_help"
+        : "ui.if_an_account_exists_for_that_email_a_new_6_digit_reset_code_has_been_sent")
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Request failed'
       setResendError(msg === 'captcha_failed'
-        ? 'Verification check failed. Please try again.'
+        ? "ui.verification_check_failed_please_try_again"
         : msg === 'rate_limited'
-          ? 'Too many attempts. Please wait a moment and try again.'
-          : 'The reset code could not be sent. Please try again or contact support.')
+          ? "ui.too_many_attempts_please_wait_a_moment_and_try_again"
+          : "ui.the_reset_code_could_not_be_sent_please_try_again_or_contact_support")
       if (msg === 'captcha_failed') {
         setTurnstileToken('')
         setTurnstileResetKey((key) => key + 1)
@@ -380,28 +421,27 @@ function AuthView({
   const authContent = (
     <>
       <h1 className="auth-brand">
-        <img className="brand-logo lg" src="/logo.png" alt="DriftHeal logo" width="36" height="36" />
-        DriftHeal
-      </h1>
+        <img className="brand-logo lg" src="/logo.png" alt={translate("ui.driftheal_logo")} width="36" height="36" />
+        {translate("ui.driftheal")}</h1>
       <p className="muted">
-        {mode === 'forgot'
-          ? 'Enter your email address to receive a 6-digit reset code.'
+          {mode === 'forgot'
+          ? translate("ui.enter_your_email_address_to_receive_a_6_digit_reset_code")
           : mode === 'reset'
-            ? 'Enter the 6-digit code from your email and choose a new password.'
-            : 'Detect webhook schema drift, mask sensitive data, and recover safely.'}
+            ? translate("ui.enter_the_6_digit_code_from_your_email_and_choose_a_new_password")
+            : translate("ui.detect_webhook_schema_drift_mask_sensitive_data_and_recover_safely")}
       </p>
-      {info ? <div className="notice">{info}</div> : null}
-      {error ? <div className="notice error">{error}</div> : null}
+      {info ? <div className="notice">{translate(info)}</div> : null}
+      {error ? <div className="notice error">{translate(error)}</div> : null}
       <form action={submitAction}>
         {mode === 'register' ? (
           <div className="field">
-            <label htmlFor={nameId}>Name</label>
+            <label htmlFor={nameId}>{translate("ui.name")}</label>
             <input id={nameId} name="name" required autoComplete="name" />
           </div>
         ) : null}
 
         <div className="field">
-          <label htmlFor={emailId}>Email</label>
+          <label htmlFor={emailId}>{translate("ui.email")}</label>
           <input
             id={emailId}
             name="email"
@@ -415,7 +455,7 @@ function AuthView({
 
         {mode === 'reset' ? (
           <div className="field">
-            <label htmlFor={codeId}>6-digit verification code</label>
+            <label htmlFor={codeId}>{translate("ui.6_digit_verification_code")}</label>
             <input
               id={codeId}
               name="code"
@@ -424,7 +464,7 @@ function AuthView({
               maxLength={6}
               required
               autoComplete="one-time-code"
-              placeholder="123456"
+              placeholder={translate("ui.sample_verification_code")}
             />
           </div>
         ) : null}
@@ -432,7 +472,7 @@ function AuthView({
         {mode !== 'forgot' ? (
           <div className="field">
             <label htmlFor={passwordId}>
-              {mode === 'reset' ? 'New password (at least 8 characters)' : 'Password (at least 8 characters)'}
+              {translate(mode === 'reset' ? "ui.new_password_at_least_8_characters" : "ui.password_at_least_8_characters")}
             </label>
             <input
               id={passwordId}
@@ -448,16 +488,15 @@ function AuthView({
 
         {mode === 'login' && publicConfig.passwordResetEnabled ? (
           <div className="auth-link-row forgot-link-row">
-            <button type="button" className="link-button" aria-label="Open password reset form" onClick={() => switchMode('forgot')}>
-              Forgot password?
-            </button>
+            <button type="button" className="link-button" aria-label={translate("ui.open_password_reset_form")} onClick={() => switchMode('forgot')}>
+              {translate("ui.forgot_password")}</button>
           </div>
         ) : null}
 
         {mode === 'register' || mode === 'reset' ? (
           <div className="field">
             <label htmlFor={confirmPasswordId}>
-              {mode === 'reset' ? 'Confirm new password' : 'Confirm password'}
+              {translate(mode === 'reset' ? "ui.confirm_new_password" : "ui.confirm_password")}
             </label>
             <input
               id={confirmPasswordId}
@@ -486,22 +525,22 @@ function AuthView({
             type="submit"
             disabled={isPending || (needsTurnstile && !turnstileToken)}
           >
-            {isPending
-              ? 'Please wait...'
+            {translate(isPending
+              ? "ui.please_wait"
               : mode === 'register'
-                ? 'Create account'
+                ? "ui.create_account"
                 : mode === 'login'
-                  ? 'Sign in'
+                  ? "ui.sign_in"
                   : mode === 'forgot'
-                    ? 'Send reset code'
-                    : 'Reset password'}
+                    ? "ui.send_reset_code"
+                    : "ui.reset_password")}
           </PrimaryActionButton>
           <button
             type="button"
             className="secondary"
             onClick={() => switchMode(mode === 'register' ? 'login' : mode === 'login' ? 'register' : 'login')}
           >
-            {mode === 'login' ? 'Sign up' : 'Back to sign in'}
+            {translate(mode === 'login' ? "ui.sign_up" : "ui.back_to_sign_in")}
           </button>
         </div>
 
@@ -509,21 +548,21 @@ function AuthView({
           <div className="auth-link-row reset-resend-row">
             {resendCount < 3 ? (
               <button type="button" className="link-button" onClick={() => void resendResetCode()} disabled={resending}>
-                {resending ? 'Sending...' : 'Didn’t receive the email? Resend code'}
+                {translate(resending ? "ui.sending" : "ui.didn_t_receive_the_email_resend_code")}
               </button>
             ) : null}
-            {resendError ? <p className="input-error" role="alert">{resendError}</p> : null}
+            {resendError ? <p className="input-error" role="alert">{translate(resendError)}</p> : null}
           </div>
         ) : null}
       </form>
       <div className="auth-footer">
+        <LanguagePicker locale={locale} onChange={onLocaleChange} />
         <LiquidGlassPreference enabled={glassEnabled} onChange={onGlassEnabledChange} compact />
         <SupportLink />
         <a className="github-link" href={GITHUB_REPO_URL} target="_blank" rel="noopener noreferrer">
           <GitHubIcon />
-          View on GitHub
-        </a>
-        <span className="auth-version">Version {publicConfig.appVersion}</span>
+          {translate("ui.view_on_github")}</a>
+        <span className="auth-version">{translate("ui.version")}{" "}{publicConfig.appVersion}</span>
       </div>
     </>
   )
@@ -561,7 +600,7 @@ function EndpointCard({
       <div className="row" style={{ justifyContent: 'space-between' }}>
         <h3>{ep.name}</h3>
         <span className={`badge ${ep.active ? 'delivered' : 'dlq'}`}>
-          {ep.provider} · {ep.mode} · {ep.active ? 'active' : 'paused'}
+          {translateProvider(ep.provider)} {" "}{translate("ui.separator")}{" "}{translateEnum('mode', ep.mode)} {" "}{translate("ui.separator")}{" "}{translateEnum('endpoint_state', ep.active ? 'active' : 'paused')}
         </span>
       </div>
       <div className="code-block">{proxyUrl}</div>
@@ -572,12 +611,11 @@ function EndpointCard({
           onClick={() => {
             void navigator.clipboard
               ?.writeText(proxyUrl)
-              .then(() => onMessage('Proxy URL copied to clipboard.'))
-              .catch(() => onMessage('Copy failed; you can select the URL manually.', true))
+              .then(() => onMessage('ui.proxy_url_copied_to_clipboard'))
+              .catch(() => onMessage('ui.copy_failed_you_can_select_the_url_manually', true))
           }}
         >
-          Copy URL
-        </button>
+          {translate("ui.copy_url")}</button>
         <button
           type="button"
           className="secondary"
@@ -588,7 +626,7 @@ function EndpointCard({
             setEditing((prev) => !prev)
           }}
         >
-          {editing ? 'Cancel' : 'Edit settings'}
+          {translate(editing ? "ui.cancel" : "ui.edit_settings")}
         </button>
         <button
           type="button"
@@ -597,13 +635,13 @@ function EndpointCard({
             try {
               await api.setEndpointActive(ep.id, !ep.active)
               await onChanged()
-              onMessage(ep.active ? 'Endpoint paused.' : 'Endpoint activated.')
-            } catch (err) {
-              onMessage(err instanceof Error ? err.message : 'Failed to update status', true)
+              onMessage(ep.active ? 'ui.endpoint_paused' : 'ui.endpoint_activated')
+            } catch {
+              onMessage('ui.failed_to_update_status', true)
             }
           }}
         >
-          {ep.active ? 'Pause' : 'Activate'}
+          {translate(ep.active ? "ui.pause" : "ui.activate")}
         </button>
         <button
           type="button"
@@ -615,20 +653,19 @@ function EndpointCard({
               await onChanged()
               onMessage(
                 nextMode === 'auto_heal'
-                  ? 'Switched to Auto Heal mode (deterministic renames only; AI rules still require approval).'
-                  : 'Switched to Safe mode (all new rules require manual approval).',
+                  ? 'ui.switched_to_auto_heal_mode_deterministic_renames_only_ai_rules_still_require_approval'
+                  : 'ui.switched_to_safe_mode_all_new_rules_require_manual_approval',
               )
-            } catch (err) {
-              onMessage(err instanceof Error ? err.message : 'Failed to update mode', true)
+            } catch {
+              onMessage('ui.failed_to_update_mode', true)
             }
           }}
         >
-          {ep.mode === 'safe' ? 'Enable Auto Heal' : 'Switch to Safe Mode'}
+          {translate(ep.mode === 'safe' ? "ui.enable_auto_heal" : "ui.switch_to_safe_mode")}
         </button>
         {!confirmDelete ? (
           <button type="button" className="danger" onClick={() => setConfirmDelete(true)}>
-            Delete
-          </button>
+            {translate("ui.delete")}</button>
         ) : (
           <button
             type="button"
@@ -637,21 +674,20 @@ function EndpointCard({
               try {
                 await api.deleteEndpoint(ep.id)
                 await onChanged()
-                onMessage('Endpoint deleted.')
-              } catch (err) {
-                onMessage(err instanceof Error ? err.message : 'Failed to delete endpoint', true)
+                onMessage('ui.endpoint_deleted')
+              } catch {
+                onMessage('ui.failed_to_delete_endpoint', true)
               }
             }}
           >
-            Confirm delete
-          </button>
+            {translate("ui.confirm_delete")}</button>
         )}
       </div>
 
       {editing ? (
         <div className="endpoint-settings-editor">
           <div className="field">
-            <label htmlFor={editUrlId}>Target URL (HTTPS)</label>
+            <label htmlFor={editUrlId}>{translate("ui.target_url_https")}</label>
             <input
               id={editUrlId}
               type="url"
@@ -661,10 +697,10 @@ function EndpointCard({
           </div>
           <MaskPathsEditor value={maskPathsDraft} onChange={setMaskPathsDraft} />
           <div className="field">
-            <label htmlFor={`drift-${ep.id}`}>Golden Schema drift policy</label>
+            <label htmlFor={`drift-${ep.id}`}>{translate("ui.golden_schema_drift_policy")}</label>
             <select id={`drift-${ep.id}`} value={driftPolicyDraft} onChange={(e) => setDriftPolicyDraft(e.target.value as Endpoint['driftPolicy'])}>
-              <option value="hold">Hold for review (default)</option>
-              <option value="deliver_original">Deliver original payload with warning headers</option>
+              <option value="hold">{translate("ui.hold_for_review_default")}</option>
+              <option value="deliver_original">{translate("ui.deliver_original_payload_with_warning_headers")}</option>
             </select>
           </div>
           <button
@@ -674,8 +710,8 @@ function EndpointCard({
               if (validationError) {
                 onMessage(
                   validationError === 'too_many_mask_paths'
-                    ? 'Use no more than 50 mask paths.'
-                    : 'Each path must be a valid JSON Pointer, up to 200 characters.',
+                    ? 'ui.use_no_more_than_50_mask_paths'
+                    : 'ui.each_path_must_be_a_valid_json_pointer_up_to_200_characters',
                   true,
                 )
                 return
@@ -684,48 +720,46 @@ function EndpointCard({
                 await api.updateEndpointSettings(ep.id, targetUrlDraft, maskPathsDraft, driftPolicyDraft)
                 setEditing(false)
                 await onChanged()
-                onMessage('Endpoint settings updated.')
-              } catch (err) {
-                onMessage(err instanceof Error ? err.message : 'Failed to update endpoint settings', true)
+                onMessage('ui.endpoint_settings_updated')
+              } catch {
+                onMessage('ui.failed_to_update_endpoint_settings', true)
               }
             }}
           >
-            Save settings
-          </button>
+            {translate("ui.save_settings")}</button>
         </div>
       ) : null}
 
       <p className="muted">
-        Target: {ep.targetUrl} · Auth: {ep.authConfigured ? ep.authType : 'none'} · Retention:{' '}
-        {ep.retentionDays}d
-      </p>
+        {translate("ui.target")}{" "}{ep.targetUrl} {" "}{translate("ui.auth")}{" "}{translateEnum('auth_type', ep.authConfigured ? ep.authType : 'none')} {" "}{translate("ui.retention")}{' '}
+        {formatNumber(ep.retentionDays)}{translate("ui.day_abbreviation")}</p>
       <p className="muted">
-        Custom mask paths: {ep.maskPaths?.length ? ep.maskPaths.join(', ') : 'none'}
+        {translate("ui.custom_mask_paths_2")}{" "}{ep.maskPaths?.length ? ep.maskPaths.join(', ') : translateEnum('auth_type', 'none')}
       </p>
-      <p className="muted">Golden Schema drift: {ep.driftPolicy ?? 'hold'}</p>
+      <p className="muted">{translate("ui.golden_schema_drift")}{" "}{translateEnum('drift_policy', ep.driftPolicy ?? 'hold')}</p>
 
       {ep.provider === 'standard_webhooks' ? (
         <details className="endpoint-settings-editor">
-          <summary>Rotate Standard Webhooks verification key</summary>
+          <summary>{translate("ui.rotate_standard_webhooks_verification_key")}</summary>
           <div className="field">
-            <label htmlFor={`sw-alg-${ep.id}`}>Algorithm</label>
+            <label htmlFor={`sw-alg-${ep.id}`}>{translate("ui.algorithm")}</label>
             <select id={`sw-alg-${ep.id}`} value={standardAlgorithm} onChange={(e) => setStandardAlgorithm(e.target.value as 'v1' | 'v2a')}>
-              <option value="v1">HMAC-SHA256 v1</option>
-              <option value="v2a">Ed25519 v2a</option>
+              <option value="v1">{translate("ui.hmac_sha256_v1")}</option>
+              <option value="v2a">{translate("ui.ed25519_v2a")}</option>
             </select>
           </div>
           {standardAlgorithm === 'v2a' ? (
             <div className="field">
-              <label htmlFor={`sw-endpoint-${ep.id}`}>Sender’s Standard Webhooks endpoint ID</label>
+              <label htmlFor={`sw-endpoint-${ep.id}`}>{translate("ui.sender_s_standard_webhooks_endpoint_id")}</label>
               <input id={`sw-endpoint-${ep.id}`} value={standardEndpointId} onChange={(e) => setStandardEndpointId(e.target.value)} />
             </div>
           ) : null}
           <div className="field">
-            <label htmlFor={`sw-current-${ep.id}`}>Current verification key</label>
+            <label htmlFor={`sw-current-${ep.id}`}>{translate("ui.current_verification_key")}</label>
             <input id={`sw-current-${ep.id}`} type="password" value={standardCurrentKey} onChange={(e) => setStandardCurrentKey(e.target.value)} placeholder={standardAlgorithm === 'v1' ? 'whsec_…' : 'whpk_…'} />
           </div>
           <div className="field">
-            <label htmlFor={`sw-previous-${ep.id}`}>Previous key during rotation (optional)</label>
+            <label htmlFor={`sw-previous-${ep.id}`}>{translate("ui.previous_key_during_rotation_optional")}</label>
             <input id={`sw-previous-${ep.id}`} type="password" value={standardPreviousKey} onChange={(e) => setStandardPreviousKey(e.target.value)} placeholder={standardAlgorithm === 'v1' ? 'whsec_…' : 'whpk_…'} />
           </div>
           <button type="button" onClick={async () => {
@@ -741,21 +775,21 @@ function EndpointCard({
               setStandardPreviousKey('')
               setStandardEndpointId('')
               await onChanged()
-              onMessage('Standard Webhooks verification keys updated.')
-            } catch (err) {
-              onMessage(err instanceof Error ? err.message : 'Failed to rotate verification keys.', true)
+              onMessage('ui.standard_webhooks_verification_keys_updated')
+            } catch {
+              onMessage('ui.failed_to_rotate_verification_keys', true)
             }
-          }}>Save verification keys</button>
+          }}>{translate("ui.save_verification_keys")}</button>
         </details>
       ) : null}
 
       {ep.goldenSchema ? (
         <details>
-          <summary>View Golden Schema</summary>
+          <summary>{translate("ui.view_golden_schema")}</summary>
           <pre className="code-block">{JSON.stringify(ep.goldenSchema, null, 2)}</pre>
         </details>
       ) : (
-        <p className="muted">Golden Schema: not set yet</p>
+        <p className="muted">{translate("ui.golden_schema_not_set_yet")}</p>
       )}
     </section>
   )
@@ -800,8 +834,8 @@ function EndpointsTab({
       if (maskPathsError) {
         onMessage(
           maskPathsError === 'too_many_mask_paths'
-            ? 'Use no more than 50 mask paths.'
-            : 'Each path must be a valid JSON Pointer, up to 200 characters.',
+            ? 'ui.use_no_more_than_50_mask_paths'
+            : 'ui.each_path_must_be_a_valid_json_pointer_up_to_200_characters',
           true,
         )
         return null
@@ -832,11 +866,9 @@ function EndpointsTab({
           driftPolicy: String(formData.get('driftPolicy') ?? 'hold') as Endpoint['driftPolicy'],
         })
         await onChanged()
-        onMessage(
-          `Endpoint created in ${mode === 'auto_heal' ? 'Auto Heal' : 'Safe'} Mode. Secret encrypted on the server.`,
-        )
-      } catch (err) {
-        onMessage(err instanceof Error ? err.message : 'Failed to create endpoint', true)
+        onMessage('ui.endpoint_created_secret_encrypted_on_the_server')
+      } catch {
+        onMessage('ui.failed_to_create_endpoint', true)
       }
       return null
     },
@@ -851,8 +883,8 @@ function EndpointsTab({
       const res = await api.inferSchema(targetIdVal, Array.isArray(sample) ? sample : [sample])
       setSuggestedSchema(res.suggestedSchema)
       setSelectedEndpointId(targetIdVal)
-    } catch (err) {
-      onMessage(err instanceof Error ? err.message : 'Invalid JSON sample', true)
+    } catch {
+      onMessage('ui.invalid_json_sample', true)
     }
   }
 
@@ -863,116 +895,116 @@ function EndpointsTab({
       await api.updateEndpointSchema(targetIdVal, suggestedSchema)
       setSuggestedSchema(null)
       await onChanged()
-      onMessage('Golden Schema approved.')
-    } catch (err) {
-      onMessage(err instanceof Error ? err.message : 'Failed to save schema', true)
+      onMessage('ui.golden_schema_approved')
+    } catch {
+      onMessage('ui.failed_to_save_schema', true)
     }
   }
 
   return (
     <>
       <section className="card">
-        <h2>Emergency fail-open switch</h2>
-        <p className="muted">Disable this to stop every endpoint from delivering original payloads during Golden Schema drift.</p>
+        <h2>{translate("ui.emergency_fail_open_switch")}</h2>
+        <p className="muted">{translate("ui.disable_this_to_stop_every_endpoint_from_delivering_original_payloads_during_golden_schema_drift")}</p>
         <label className="fail-open-toggle">
           <input type="checkbox" checked={user.failOpenEnabled} onChange={async (e) => {
             const enabled = e.target.checked
             try {
               const result = await api.setFailOpenEnabled(enabled)
               onUserChanged({ ...user, failOpenEnabled: result.failOpenEnabled })
-              onMessage(enabled ? 'Fail-open enabled for opted-in endpoints.' : 'Fail-open emergency switch is off.')
-            } catch (err) {
-              onMessage(err instanceof Error ? err.message : 'Failed to update fail-open setting.', true)
+              onMessage(enabled ? 'ui.fail_open_enabled_for_opted_in_endpoints' : 'ui.fail_open_emergency_switch_is_off')
+            } catch {
+              onMessage('ui.failed_to_update_fail_open_setting', true)
             }
           }} />
-          <span><strong>{user.failOpenEnabled ? 'Fail-open allowed' : 'Fail-open disabled'}</strong><small>Allow opted-in endpoints to deliver original payloads during Golden Schema drift.</small></span>
+          <span><strong>{translate(user.failOpenEnabled ? 'ui.fail_open_allowed' : 'ui.fail_open_disabled')}</strong><small>{translate("ui.allow_opted_in_endpoints_to_deliver_original_payloads_during_golden_schema_drift")}</small></span>
         </label>
       </section>
       <div className={endpoints.length > 0 ? 'section-grid two-col' : 'section-grid'}>
         <section className="card">
-          <h2>New Endpoint</h2>
+          <h2>{translate("ui.new_endpoint")}</h2>
           <form action={createAction}>
             <div className="field">
-              <label htmlFor={nameId}>Name</label>
-              <input id={nameId} name="name" placeholder="Orders Webhook" required />
+              <label htmlFor={nameId}>{translate("ui.name")}</label>
+              <input id={nameId} name="name" placeholder={translate("ui.orders_webhook")} required />
             </div>
             <div className="field">
-              <label htmlFor={providerId}>Provider</label>
+              <label htmlFor={providerId}>{translate("ui.provider")}</label>
               <select id={providerId} name="provider" value={providerDraft} onChange={(e) => setProviderDraft(e.target.value as Endpoint['provider'])}>
-                <option value="custom">Custom JSON</option>
-                <option value="n8n">n8n</option>
-                <option value="make">Make</option>
-                <option value="zapier">Zapier</option>
-                <option value="shopify">Shopify</option>
-                <option value="stripe">Stripe</option>
-                <option value="standard_webhooks">Standard Webhooks</option>
+                <option value="custom">{translate("ui.custom_json")}</option>
+                <option value="n8n">{translate("ui.n8n")}</option>
+                <option value="make">{translate("ui.make")}</option>
+                <option value="zapier">{translate("ui.zapier")}</option>
+                <option value="shopify">{translate("ui.shopify")}</option>
+                <option value="stripe">{translate("ui.stripe")}</option>
+                <option value="standard_webhooks">{translate("ui.standard_webhooks")}</option>
               </select>
             </div>
             {providerDraft === 'standard_webhooks' ? (
               <>
                 <div className="field">
-                  <label htmlFor="standard-algorithm">Standard Webhooks algorithm</label>
+                  <label htmlFor="standard-algorithm">{translate("ui.standard_webhooks_algorithm")}</label>
                   <select id="standard-algorithm" name="standardAlgorithm" value={standardAlgorithm} onChange={(e) => setStandardAlgorithm(e.target.value as 'v1' | 'v2a')}>
-                    <option value="v1">HMAC-SHA256 v1</option>
-                    <option value="v2a">Ed25519 v2a</option>
+                    <option value="v1">{translate("ui.hmac_sha256_v1")}</option>
+                    <option value="v2a">{translate("ui.ed25519_v2a")}</option>
                   </select>
                 </div>
                 {standardAlgorithm === 'v2a' ? (
                   <div className="field">
-                    <label htmlFor="standard-endpoint-id">Sender’s Standard Webhooks endpoint ID</label>
+                    <label htmlFor="standard-endpoint-id">{translate("ui.sender_s_standard_webhooks_endpoint_id")}</label>
                     <input id="standard-endpoint-id" name="standardEndpointId" required />
                   </div>
                 ) : null}
               </>
             ) : null}
             <div className="field">
-              <label htmlFor={modeId}>Healing mode</label>
+              <label htmlFor={modeId}>{translate("ui.healing_mode")}</label>
               <select id={modeId} name="mode" defaultValue="safe">
-                <option value="safe">Safe Mode (manual approval required for new rules)</option>
-                <option value="auto_heal">Auto Heal (verified deterministic renames only; AI still manual)</option>
+                <option value="safe">{translate("ui.safe_mode_manual_approval_required_for_new_rules")}</option>
+                <option value="auto_heal">{translate("ui.auto_heal_verified_deterministic_renames_only_ai_still_manual")}</option>
               </select>
             </div>
             <div className="field">
-              <label htmlFor={targetId}>Target URL (HTTPS)</label>
+              <label htmlFor={targetId}>{translate("ui.target_url_https")}</label>
               <input
                 id={targetId}
                 name="targetUrl"
                 type="url"
-                placeholder="https://api.example.com/hook"
+                placeholder={translate("ui.sample_target_url")}
                 required
               />
             </div>
             <div className="field">
-              <label htmlFor={secretId}>{providerDraft === 'standard_webhooks'
-                ? standardAlgorithm === 'v1' ? 'Current Standard Webhooks secret (whsec_…)': 'Current Standard Webhooks public key (whpk_…)'
-                : 'Verification secret (never shown again after saving)'}</label>
+              <label htmlFor={secretId}>{translate(providerDraft === 'standard_webhooks'
+                ? standardAlgorithm === 'v1' ? "ui.current_standard_webhooks_secret_whsec": "ui.current_standard_webhooks_public_key_whpk"
+                : "ui.verification_secret_never_shown_again_after_saving")}</label>
               <input id={secretId} name="secret" type="password" required />
             </div>
             {providerDraft === 'standard_webhooks' ? (
               <div className="field">
-                <label htmlFor="standard-previous-key">Previous key during rotation (optional)</label>
+                <label htmlFor="standard-previous-key">{translate("ui.previous_key_during_rotation_optional")}</label>
                 <input id="standard-previous-key" name="previousSecret" type="password" />
               </div>
             ) : null}
             <div className="field">
-              <label htmlFor="drift-policy">Golden Schema drift policy</label>
+              <label htmlFor="drift-policy">{translate("ui.golden_schema_drift_policy")}</label>
               <select id="drift-policy" name="driftPolicy" defaultValue="hold">
-                <option value="hold">Hold for review</option>
-                <option value="deliver_original">Deliver original payload with warning headers</option>
+                <option value="hold">{translate("ui.hold_for_review")}</option>
+                <option value="deliver_original">{translate("ui.deliver_original_payload_with_warning_headers")}</option>
               </select>
             </div>
             <MaskPathsEditor value={newMaskPaths} onChange={setNewMaskPaths} />
             <PrimaryActionButton glassEnabled={glassEnabled} type="submit" disabled={creating}>
-              {creating ? 'Saving...' : 'Create endpoint'}
+              {translate(creating ? "ui.saving" : "ui.create_endpoint")}
             </PrimaryActionButton>
           </form>
         </section>
 
         {endpoints.length > 0 ? (
           <section className="card">
-            <h2>Suggest Golden Schema</h2>
+            <h2>{translate("ui.suggest_golden_schema")}</h2>
             <div className="field">
-              <label htmlFor="schema-ep">Endpoint</label>
+              <label htmlFor="schema-ep">{translate("ui.endpoint")}</label>
               <select
                 id="schema-ep"
                 value={selectedEndpointId || endpoints[0].id}
@@ -986,7 +1018,7 @@ function EndpointsTab({
               </select>
             </div>
             <div className="field">
-              <label htmlFor="schema-sample">Sample JSON (object or array)</label>
+              <label htmlFor="schema-sample">{translate("ui.sample_json_object_or_array")}</label>
               <textarea
                 id="schema-sample"
                 value={sampleText}
@@ -995,12 +1027,10 @@ function EndpointsTab({
             </div>
             <div className="row">
               <button type="button" onClick={() => void handleInfer()}>
-                Suggest schema
-              </button>
+                {translate("ui.suggest_schema")}</button>
               {suggestedSchema ? (
                 <button type="button" className="secondary" onClick={() => void handleApproveSchema()}>
-                  Approve schema
-                </button>
+                  {translate("ui.approve_schema")}</button>
               ) : null}
             </div>
             {suggestedSchema ? (
@@ -1054,20 +1084,20 @@ function EventCard({
       <div className="row" style={{ justifyContent: 'space-between' }}>
         <div className="row">
           {ev.status === 'dlq' || ev.status === 'drift_detected' ? (
-            <input aria-label={`Select event ${ev.id} for batch replay`} type="checkbox" checked={selected} onChange={(e) => onSelect(ev.id, e.target.checked)} />
+            <input aria-label={`${translate("ui.select_event")}${ev.id}${translate("ui.for_batch_replay")}`} type="checkbox" checked={selected} onChange={(e) => onSelect(ev.id, e.target.checked)} />
           ) : null}
-          <strong>{ev.provider}</strong>
+          <strong>{translateProvider(ev.provider)}</strong>
         </div>
-        <span className={`badge ${ev.status}`}>{ev.status}</span>
+        <span className={`badge ${ev.status}`}>{translateEnum('event_status', ev.status)}</span>
       </div>
       <p className="muted">
-        {new Date(ev.receivedAtIso).toLocaleString()} · Attempts: {ev.attemptCount}
-        {ev.lastError ? ` · Error: ${ev.lastError}` : ''}
+        {formatDateTime(ev.receivedAtIso)} {" "}{translate("ui.attempts_2")}{" "}{formatNumber(ev.attemptCount)}
+        {ev.lastError ? ` · ${translate("ui.error")}${ev.lastError}` : ''}
       </p>
       {ev.healDecision ? (
         <p className="muted">
-          Healing: {ev.healDecision.mode} ·{' '}
-          {ev.healDecision.applied ? `applied (${ev.healDecision.origin})` : `declined`} ·{' '}
+          {translate("ui.healing")}{" "}{translateEnum('mode', ev.healDecision.mode)} {" "}{translate("ui.separator")}{' '}
+          {ev.healDecision.applied ? `${translateEnum('heal_result', 'applied')} (${translateEnum('rule_origin', ev.healDecision.origin)})` : translateEnum('heal_result', 'declined')} {" "}{translate("ui.separator")}{' '}
           {ev.healDecision.reason}
         </p>
       ) : null}
@@ -1075,34 +1105,32 @@ function EventCard({
       <pre className="code-block">{JSON.stringify(ev.maskedPayload, null, 2)}</pre>
       {ev.maskedTransformedBody !== null ? (
         <details>
-          <summary>Transformed output (masked)</summary>
+          <summary>{translate("ui.transformed_output_masked")}</summary>
           <pre className="code-block">{JSON.stringify(ev.maskedTransformedBody, null, 2)}</pre>
         </details>
       ) : null}
       <div className="row" style={{ marginTop: 8 }}>
         {ev.status !== 'erased' ? (
           <button type="button" className="secondary" onClick={() => void onReplay(ev.id)}>
-            Replay
-          </button>
+            {translate("ui.replay")}</button>
         ) : null}
         <button type="button" className="secondary" onClick={() => void toggleAttempts()}>
-          {loadingAttempts ? 'Loading...' : attempts !== null ? 'Hide attempts' : 'View attempts'}
+          {translate(loadingAttempts ? "ui.loading" : attempts !== null ? "ui.hide_attempts" : "ui.view_attempts")}
         </button>
       </div>
       {attempts !== null ? (
         attempts.length === 0 ? (
           <p className="muted" style={{ marginTop: 8 }}>
-            No delivery attempts yet.
-          </p>
+            {translate("ui.no_delivery_attempts_yet")}</p>
         ) : (
           <div className="diff-list">
             {attempts.map((a) => (
               <div className="diff-item" key={a.id}>
-                <span>#{a.attemptNumber}</span>
+                <span>{translate("ui.number_sign")}{a.attemptNumber}</span>
                 <span className={`badge ${a.errorCode ? 'dlq' : 'delivered'}`}>
                   {a.statusCode ?? 'err'}
                 </span>
-                <span>{a.durationMs}ms</span>
+                <span>{a.durationMs}{translate("ui.ms")}</span>
                 {a.errorCode ? <span className="muted">{a.errorCode}</span> : null}
               </div>
             ))}
@@ -1156,7 +1184,10 @@ function EventsTab({
     setBatchBusy(true)
     try {
       const result = await onReplayBatch(selectedIds, true)
-      setBatchPreview(`${result.eligibleCount ?? 0} eligible · ${result.skippedCount} skipped`)
+      setBatchPreview(translate('ui.batch_preview_eligible_skipped', {
+        eligible: formatNumber(result.eligibleCount ?? 0),
+        skipped: formatNumber(result.skippedCount),
+      }))
     } finally {
       setBatchBusy(false)
     }
@@ -1165,7 +1196,10 @@ function EventsTab({
     setBatchBusy(true)
     try {
       const result = await onReplayBatch(selectedIds, false)
-      setBatchPreview(`${result.acceptedCount ?? 0} queued · ${result.skippedCount} skipped`)
+      setBatchPreview(translate('ui.batch_preview_queued_skipped', {
+        queued: formatNumber(result.acceptedCount ?? 0),
+        skipped: formatNumber(result.skippedCount),
+      }))
       setSelectedIds([])
     } finally {
       setBatchBusy(false)
@@ -1175,14 +1209,14 @@ function EventsTab({
     <>
       <section className="card">
         <div className="field">
-          <label htmlFor={searchId}>Search event ID or idempotency key (batch selection max 25)</label>
+          <label htmlFor={searchId}>{translate("ui.search_event_id_or_idempotency_key_batch_selection_max_25")}</label>
           <div className="row">
             <input id={searchId} value={query} maxLength={255} onChange={(e) => onQueryChange(e.target.value)} />
-            <button type="button" onClick={() => { setSelectedIds([]); setBatchPreview(null); onSearch() }}>Search</button>
+            <button type="button" onClick={() => { setSelectedIds([]); setBatchPreview(null); onSearch() }}>{translate("ui.search")}</button>
           </div>
         </div>
         <div className="field" style={{ marginBottom: 0 }}>
-          <label htmlFor={filterId}>Status filter</label>
+          <label htmlFor={filterId}>{translate("ui.status_filter")}</label>
           <select
             id={filterId}
             value={statusFilter}
@@ -1192,28 +1226,26 @@ function EventsTab({
               onStatusFilterChange(e.target.value)
             }}
           >
-            <option value="">All</option>
-            <option value="drift_detected">drift_detected</option>
-            <option value="delivered">delivered</option>
-            <option value="retrying">retrying</option>
-            <option value="dlq">dlq</option>
-            <option value="accepted">accepted</option>
-            <option value="erased">erased</option>
+            <option value="">{translate("ui.all")}</option>
+            <option value="drift_detected">{translate("event_status.drift_detected")}</option>
+            <option value="delivered">{translate("event_status.delivered")}</option>
+            <option value="retrying">{translate("event_status.retrying")}</option>
+            <option value="dlq">{translate("event_status.dead_letter_queue")}</option>
+            <option value="accepted">{translate("event_status.accepted")}</option>
+            <option value="erased">{translate("event_status.erased")}</option>
           </select>
         </div>
         <div className="row" style={{ marginTop: 12 }}>
           <button type="button" className="secondary" disabled={!selectedIds.length || batchBusy} onClick={() => void previewBatch()}>
-            Preview batch ({selectedIds.length})
-          </button>
+            {translate("ui.preview_batch")}{selectedIds.length}{translate("ui.right_parenthesis")}</button>
           <button type="button" disabled={!selectedIds.length || batchBusy || !batchPreview} onClick={() => void queueBatch()}>
-            Queue eligible events
-          </button>
+            {translate("ui.queue_eligible_events")}</button>
           {batchPreview ? <span className="muted" aria-live="polite">{batchPreview}</span> : null}
         </div>
       </section>
       {events.length === 0 ? (
         <section className="card">
-          <p className="muted">No webhook events match this filter.</p>
+          <p className="muted">{translate("ui.no_webhook_events_match_this_filter")}</p>
         </section>
       ) : (
         <div className="card-grid">
@@ -1223,7 +1255,7 @@ function EventsTab({
         </div>
       )}
       {nextCursor ? <div className="row" style={{ justifyContent: 'center', marginTop: 16 }}>
-        <button type="button" className="secondary" onClick={() => void onLoadMore()}>Load more events</button>
+        <button type="button" className="secondary" onClick={() => void onLoadMore()}>{translate("ui.load_more_events")}</button>
       </div> : null}
     </>
   )
@@ -1260,18 +1292,18 @@ function RuleCard({
   return (
     <section className="card">
       <div className="row" style={{ justifyContent: 'space-between' }}>
-        <strong>Version v{rule.version}</strong>
+        <strong>{translate("ui.version_v")}{rule.version}</strong>
         <span className={`badge ${rule.status}`}>
-          {rule.status}
-          {rule.source ? ` · ${rule.source}` : ''}
+          {translateEnum('rule_status', rule.status)}
+          {rule.source ? ` · ${translateEnum('rule_origin', rule.source)}` : ''}
         </span>
       </div>
       <p className="muted">
-        {rule.explanation} · Uses: {rule.usageCount}
+        {rule.explanation} {" "}{translate("ui.uses")}{" "}{formatNumber(rule.usageCount)}
       </p>
       <DriftDiffList items={rule.sampleDiffMasked} />
       <div className="field">
-        <label htmlFor={exprId}>JSONata expression (editable for sandbox test only)</label>
+        <label htmlFor={exprId}>{translate("ui.jsonata_expression_editable_for_sandbox_test_only")}</label>
         <textarea
           id={exprId}
           value={expressionDraft}
@@ -1279,7 +1311,7 @@ function RuleCard({
         />
       </div>
       <div className="field">
-        <label htmlFor={sampleId}>Test with sample JSON</label>
+        <label htmlFor={sampleId}>{translate("ui.test_with_sample_json")}</label>
         <textarea
           id={sampleId}
           value={sampleText}
@@ -1288,16 +1320,13 @@ function RuleCard({
       </div>
       <div className="row">
         <button type="button" className="secondary" onClick={() => void handleTest()}>
-          Test
-        </button>
+          {translate("ui.test")}</button>
         {rule.status === 'proposed' ? (
           <>
             <button type="button" onClick={() => void onApprove(rule.id)}>
-              Approve
-            </button>
+              {translate("ui.approve")}</button>
             <button type="button" className="danger" onClick={() => void onReject(rule.id)}>
-              Reject
-            </button>
+              {translate("ui.reject")}</button>
           </>
         ) : null}
       </div>
@@ -1322,12 +1351,12 @@ function RulesTab({
       <>
         <header className="rules-page-heading">
           <img src="/icons/rules-detail.png" alt="" width="32" height="32" />
-          <h2>Healing rules</h2>
+          <h2>{translate("ui.healing_rules")}</h2>
         </header>
         <section className="card rules-empty-state">
           <img className="rules-empty-icon" src="/icons/rules-detail.png" alt="" width="52" height="52" />
-          <h2>No healing rules yet.</h2>
-          <p className="muted">Rules will appear here when schema changes are proposed for review.</p>
+          <h2>{translate("ui.no_healing_rules_yet")}</h2>
+          <p className="muted">{translate("ui.rules_will_appear_here_when_schema_changes_are_proposed_for_review")}</p>
         </section>
       </>
     )
@@ -1336,7 +1365,7 @@ function RulesTab({
     <>
       <header className="rules-page-heading">
         <img src="/icons/rules-detail.png" alt="" width="32" height="32" />
-        <h2>Healing rules</h2>
+        <h2>{translate("ui.healing_rules")}</h2>
       </header>
       <div className="card-grid">
         {rules.map((rule) => (
@@ -1359,26 +1388,20 @@ function PrivacyTab({
   const [confirmErase, setConfirmErase] = useState(false)
   return (
     <section className="card">
-      <h2>Privacy &amp; Data Erasure</h2>
+      <h2>{translate("ui.privacy_and_data_erasure")}</h2>
       <p className="muted">
-        Account: {user.name} ({user.email})
-      </p>
+        {translate("ui.account")}{user.name} {" "}{translate("ui.left_parenthesis")}{user.email}{translate("ui.right_parenthesis")}</p>
       <p className="muted">
-        Payloads shown in the dashboard are masked; stored raw bodies are cleared when their
-        retention window expires or when your account is erased.
-      </p>
+        {translate("ui.payloads_shown_in_the_dashboard_are_masked_stored_raw_bodies_are_cleared_when_their_retention_window_expires_or_when_your_account_is_erased")}</p>
       <div className="row">
         <button type="button" className="secondary" onClick={() => void onPurge()}>
-          Purge expired events
-        </button>
+          {translate("ui.purge_expired_events")}</button>
         {!confirmErase ? (
           <button type="button" className="danger" onClick={() => setConfirmErase(true)}>
-            Erase account &amp; data
-          </button>
+            {translate("ui.erase_account_and_data")}</button>
         ) : (
           <button type="button" className="danger" onClick={() => void onErase()}>
-            Confirm erasure (irreversible)
-          </button>
+            {translate("ui.confirm_erasure_irreversible")}</button>
         )}
       </div>
     </section>
@@ -1386,11 +1409,15 @@ function PrivacyTab({
 }
 
 function SettingsTab({
+  locale,
+  onLocaleChange,
   glassEnabled,
   onGlassEnabledChange,
   theme,
   onThemeChange,
 }: {
+  locale: Locale
+  onLocaleChange: (locale: Locale) => void
   glassEnabled: boolean
   onGlassEnabledChange: (enabled: boolean) => void
   theme: 'dark' | 'light'
@@ -1399,18 +1426,21 @@ function SettingsTab({
   return (
     <section className="card settings-card">
       <div className="settings-heading">
-        <span className="eyebrow">Appearance</span>
-        <h2>Interface preferences</h2>
-        <p className="muted">Choose your preferred theme and visual effects for this device.</p>
+        <span className="eyebrow">{translate("ui.appearance")}</span>
+        <h2>{translate("ui.interface_preferences")}</h2>
+        <p className="muted">{translate("ui.choose_your_preferred_theme_and_visual_effects_for_this_device")}</p>
       </div>
       <div className="settings-preference-row">
         <ThemePreference theme={theme} onChange={onThemeChange} />
         <LiquidGlassPreference enabled={glassEnabled} onChange={onGlassEnabledChange} />
       </div>
+      <div className="settings-locale-row">
+        <LanguagePicker locale={locale} onChange={onLocaleChange} />
+      </div>
       <div className="settings-support-row">
         <div>
-          <h3>Need help?</h3>
-          <p className="muted">Contact us about sign-in, password reset, or product feedback.</p>
+          <h3>{translate("ui.need_help")}</h3>
+          <p className="muted">{translate("ui.contact_us_about_sign_in_password_reset_or_product_feedback")}</p>
         </div>
         <SupportLink />
       </div>
@@ -1419,6 +1449,8 @@ function SettingsTab({
 }
 
 export function App() {
+  const [locale, setLocale] = useState<Locale>(readLocalePreference)
+  setActiveLocale(locale)
   const [user, setUser] = useState<User | null>(null)
   const [loading, setLoading] = useState(true)
   const [tab, setTab] = useState<Tab>('endpoints')
@@ -1451,6 +1483,30 @@ export function App() {
     }
   }
 
+  const updateLocale = async (nextLocale: Locale) => {
+    const previousLocale = locale
+    setNotice(null)
+    setLocale(nextLocale)
+    try {
+      window.localStorage.setItem(LOCALE_STORAGE_KEY, nextLocale)
+    } catch {
+      // The in-memory preference still applies when browser storage is unavailable.
+    }
+    if (!user) return
+    try {
+      const result = await api.updateLocale(nextLocale)
+      setUser(result.user)
+    } catch {
+      setLocale(previousLocale)
+      try {
+        window.localStorage.setItem(LOCALE_STORAGE_KEY, previousLocale)
+      } catch {
+        // Keep the in-memory value even when storage is unavailable.
+      }
+      setNotice({ text: translate('ui.the_language_preference_could_not_be_saved_please_try_again'), isError: true })
+    }
+  }
+
   useEffect(() => {
     document.documentElement.dataset.theme = theme
     document.querySelector('meta[name="theme-color"]')?.setAttribute('content', theme === 'light' ? '#eef4f8' : '#07111f')
@@ -1460,6 +1516,15 @@ export function App() {
     window.addEventListener('storage', syncTheme)
     return () => window.removeEventListener('storage', syncTheme)
   }, [theme])
+
+  useEffect(() => {
+    document.documentElement.lang = locale
+    try {
+      window.localStorage.setItem(LOCALE_STORAGE_KEY, locale)
+    } catch {
+      // The in-memory preference still applies when browser storage is unavailable.
+    }
+  }, [locale])
 
   const refreshData = async (filterStatus = statusFilter, query = eventQuery) => {
     const [epRes, evRes, ruleRes] = await Promise.all([
@@ -1492,6 +1557,7 @@ export function App() {
       .then(async (res) => {
         if (cancelled) return
         setUser(res.user)
+        setLocale(res.user.locale ?? readLocalePreference())
         await refreshData()
       })
       .catch(() => {
@@ -1505,7 +1571,7 @@ export function App() {
     }
   }, [])
 
-  const showMessage = (text: string, isError = false) => setNotice({ text, isError })
+  const showMessage = (message: string, isError = false) => setNotice({ text: translate(message), isError })
 
   if (loading) {
     return (
@@ -1515,9 +1581,9 @@ export function App() {
             <img src="/logo.png" alt="" width="38" height="38" />
             <span className="loading-spinner" aria-hidden="true" />
           </div>
-          <h1>DriftHeal</h1>
-          <p className="muted">Loading your workspace...</p>
-          <span className="loading-version">Version 0.5.5</span>
+          <h1>{translate("ui.driftheal")}</h1>
+          <p className="muted">{translate("ui.loading_your_workspace")}</p>
+          <span className="loading-version">{translate("ui.version")} {" "}{translate("ui.0_6_0")}</span>
         </section>
       </main>
     )
@@ -1526,11 +1592,14 @@ export function App() {
   if (!user) {
     return (
       <AuthView
+        locale={locale}
+        onLocaleChange={(nextLocale) => void updateLocale(nextLocale)}
         glassEnabled={glassEnabled}
         onGlassEnabledChange={updateGlassPreference}
         theme={theme}
         onAuthenticated={(u) => {
           setUser(u)
+          setLocale(u.locale ?? readLocalePreference())
           void refreshData()
         }}
       />
@@ -1547,13 +1616,11 @@ export function App() {
         <header className="topbar">
           <h1 className="topbar-brand">
             <img className="brand-logo" src="/logo.png" alt="" width="28" height="28" />
-            DriftHeal
-          </h1>
+            {translate("ui.driftheal")}</h1>
           <div className="topbar-actions">
             <a className="github-link" href={GITHUB_REPO_URL} target="_blank" rel="noopener noreferrer">
               <GitHubIcon />
-              GitHub
-            </a>
+              {translate("ui.github")}</a>
             <button
               type="button"
               className="secondary"
@@ -1567,30 +1634,29 @@ export function App() {
                 })
               }}
             >
-              Sign out
-            </button>
+              {translate("ui.sign_out")}</button>
           </div>
         </header>
 
-        <section className="stats-stage" aria-label="Overview metrics">
+        <section className="stats-stage" aria-label={translate("ui.overview_metrics")}>
           <div className="stats-grid">
             {[
-              { label: 'Endpoints', value: endpoints.length, tone: '' },
-              { label: 'Delivered', value: deliveredCount, tone: 'ok' },
-              { label: 'Drift', value: driftCount, tone: 'warn' },
-              { label: 'Pending', value: pendingRulesCount, tone: 'warn' },
+              { label: "ui.endpoints", value: endpoints.length, tone: '' },
+              { label: "ui.delivered", value: deliveredCount, tone: 'ok' },
+              { label: "ui.drift", value: driftCount, tone: 'warn' },
+              { label: "ui.pending", value: pendingRulesCount, tone: 'warn' },
             ].map(({ label, value, tone }) => {
               const content = (
                 <>
-                  <div className={`stat-value ${tone}`}>{value}</div>
-                  <div className="stat-label">{label}</div>
+                  <div className={`stat-value ${tone}`}>{formatNumber(value)}</div>
+                  <div className="stat-label">{translate(label)}</div>
                 </>
               )
               return glassEnabled ? (
                 <GlassCard
                   key={label}
                   role="group"
-                  aria-label={`${label}: ${value}`}
+                  aria-label={`${translate(label)}: ${value}`}
                   surface="hybrid"
                   className="flex min-h-[68px] flex-col items-center justify-center rounded-2xl p-2 text-center sm:min-h-[78px] sm:p-3"
                 >
@@ -1636,9 +1702,9 @@ export function App() {
               try {
                 const res = await api.replayEvent(eventId)
                 await refreshData()
-                showMessage(`Replay outcome: ${res.outcome}`)
-              } catch (err) {
-                showMessage(err instanceof Error ? err.message : 'Replay failed', true)
+                showMessage(translate("ui.replay_outcome_outcome", { outcome: translateEnum('replay_outcome', res.outcome) }))
+              } catch {
+                showMessage('ui.replay_failed', true)
               }
             }}
             onReplayBatch={async (eventIds, dryRun) => {
@@ -1655,16 +1721,14 @@ export function App() {
               const res = await api.approveRule(id)
               await refreshData()
               const requeued = res.requeuedEvents ?? 0
-              showMessage(
-                requeued > 0
-                  ? `Rule approved. ${requeued} waiting event${requeued === 1 ? '' : 's'} queued for delivery.`
-                  : 'Rule approved.',
-              )
+              showMessage(requeued > 0
+                ? translatePlural('ui.rule_approved_waiting_events', requeued)
+                : 'ui.rule_approved')
             }}
             onReject={async (id) => {
               await api.rejectRule(id)
               await refreshData()
-              showMessage('Rule rejected.')
+              showMessage('ui.rule_rejected')
             }}
           />
         ) : null}
@@ -1674,7 +1738,7 @@ export function App() {
             onPurge={async () => {
               const res = await api.purgeExpired()
               await refreshData()
-              showMessage(`Purged ${res.purgedCount} expired events.`)
+              showMessage(translatePlural('ui.purged_expired_events', res.purgedCount))
             }}
             onErase={async () => {
               await api.eraseAccount()
@@ -1683,39 +1747,37 @@ export function App() {
               setEvents([])
               setEventsNextCursor(null)
               setRules([])
-              showMessage('Your account and personal data have been erased.')
+              showMessage('ui.your_account_and_personal_data_have_been_erased')
             }}
           />
         ) : null}
         {tab === 'settings' ? (
-          <SettingsTab glassEnabled={glassEnabled} onGlassEnabledChange={updateGlassPreference} theme={theme} onThemeChange={updateTheme} />
+          <SettingsTab locale={locale} onLocaleChange={(nextLocale) => void updateLocale(nextLocale)} glassEnabled={glassEnabled} onGlassEnabledChange={updateGlassPreference} theme={theme} onThemeChange={updateTheme} />
         ) : null}
 
         <footer className="app-footer">
-          <span>DriftHeal · Safe Mode webhook recovery</span>
+          <span>{translate("ui.driftheal_safe_mode_webhook_recovery")}</span>
           <a href={GITHUB_REPO_URL} target="_blank" rel="noopener noreferrer">
             <GitHubIcon />
-            SametESR1997/driftheal-proxy
-          </a>
+            {translate("ui.sametesr1997_driftheal_proxy")}</a>
         </footer>
       </main>
 
-      <nav className="bottom-nav" aria-label="Primary navigation">
+      <nav className="bottom-nav" aria-label={translate("ui.primary_navigation")}>
         <div className="nav-brand">
           <img className="brand-logo" src="/logo.png" alt="" width="28" height="28" />
-          DriftHeal
-        </div>
+          {translate("ui.driftheal")}</div>
         {NAV_ITEMS.map(({ tab: navTab, label, icon }) => (
           <button
             key={navTab}
             type="button"
             className={tab === navTab ? 'active' : ''}
             aria-current={tab === navTab ? 'page' : undefined}
-            aria-label={label}
+            aria-label={translate(label)}
             onClick={() => setTab(navTab)}
           >
             <img src={`/icons/${icon}.png`} alt="" width="24" height="24" />
-            <span>{label}</span>
+            <span>{translate(label)}</span>
           </button>
         ))}
       </nav>

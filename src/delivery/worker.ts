@@ -327,8 +327,10 @@ export async function processSingleEvent(
                 }
               }
               if (options.notifyDrift) {
+                const alertOwner = await store.findUserById(endpoint.ownerId)
                 await options.notifyDrift({
                   ownerId: endpoint.ownerId,
+                  locale: alertOwner?.locale ?? 'en',
                   endpointName: endpoint.name,
                   provider: endpoint.provider,
                   rule,

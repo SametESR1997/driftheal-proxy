@@ -38,7 +38,7 @@ A global JSON parser middleware is **not** applied to webhook routes (`POST /w/:
 
 - Source provider signature headers and secret headers are stripped from `safe_headers` and **never forwarded** to the destination. Non-sensitive allowlisted metadata headers (`x-shopify-topic`, `x-shopify-shop-domain`, `x-shopify-webhook-id`, `x-shopify-api-version`, `stripe-webhook-attempt`, `x-request-id`, `x-idempotency-key`) are forwarded with CR/LF sanitization. An optional separate `targetSecret` can be encrypted per endpoint and sent as `x-driftheal-target-secret`.
 
-## 2. Data Model (PostgreSQL — `db/001_init.sql` … `db/008_validate_v040_provider.sql`)
+## 2. Data Model (PostgreSQL — `db/001_init.sql` … `db/009_user_locale.sql`)
 
 `src/db/migrate.ts` applies every `*.sql` file in `db/` in sorted filename order, with a transaction per migration. The Docker entrypoint applies them before starting the API; all migrations are idempotent and CI runs them twice:
 
@@ -50,8 +50,9 @@ A global JSON parser middleware is **not** applied to webhook routes (`POST /w/:
 - `006_mask_rules.sql`: `endpoints.mask_paths` (`jsonb`) for custom JSON Pointer masking rules (with `*` wildcard support).
 - `007_v040.sql`: owner fail-open setting, endpoint drift policy, Standard Webhooks provider/auth-type constraints, per-event lease generation, audit metadata, and cursor/queue indexes. Provider and auth-type checks are added as `NOT VALID` so old rows are not scanned during the main migration.
 - `008_validate_v040_provider.sql`: validates both provider and auth-type constraints in a separate migration transaction.
+- `009_user_locale.sql`: stores the account locale (`en`, `de`, `pt-BR`, `ja`, `fr`, or `es`).
 
-- `users`: `id`, `email` (`NULL` on erasure), `name` (`NULL` on erasure), `password_hash` (`NULL` on erasure), `fail_open_enabled`, `created_at`, `erased_at`.
+- `users`: `id`, `email` (`NULL` on erasure), `name` (`NULL` on erasure), `password_hash` (`NULL` on erasure), `fail_open_enabled`, `locale`, `created_at`, `erased_at`.
 - `sessions`: `token_hash` (`sha256` of opaque cookie token), `user_id`, `created_at`, `expires_at`.
 - `password_reset_codes` (`db/002_password_reset.sql`): `id`, `user_id` (`REFERENCES users(id)`), `code_hash` (`sha256` of `user_id:code`), `expires_at`, `attempts`, `used_at`, `created_at`, with a partial index on `(user_id, created_at DESC) WHERE used_at IS NULL`.
 - `endpoints`: `id`, `owner_id`, `name`, `provider`, `target_url`, `auth_type`, `auth_config_encrypted`, `target_secret_encrypted`, `mode` (`safe` | `auto_heal`), `drift_policy` (`hold` | `deliver_original`), `golden_schema` (`jsonb`), `active`, `retention_days`, `max_body_bytes`, `created_at`, `updated_at`.
@@ -76,14 +77,14 @@ A global JSON parser middleware is **not** applied to webhook routes (`POST /w/:
 
 ## 4. React 19 Dashboard (Mobile-First & Desktop-Responsive PWA)
 
-Single-column bottom-nav layout on mobile (`< 900px`) and sticky left sidebar with multi-column grids on desktop (`>= 900px`), including auth screens (Sign In, Sign Up with confirm password, Forgot/Reset Password with optional Cloudflare Turnstile widget configured via `GET /api/config`) and four core views:
+Single-column bottom-nav layout on mobile (`< 900px`) and sticky left sidebar with multi-column grids on desktop (`>= 900px`), including English, German, Brazilian Portuguese, Japanese, French, and Spanish UI text, an account-persisted language preference, auth screens (Sign In, Sign Up with confirm password, Forgot/Reset Password with optional Cloudflare Turnstile widget configured via `GET /api/config`) and four core views:
 
 1. **Endpoints**: Create, edit target URL and custom JSON Pointer `maskPaths` (including `*` wildcards), pause/activate, delete, copy proxy URL, infer and approve Golden Schema.
 2. **Events**: Status filter, event ID/idempotency-key search, signed cursor pagination, drift diff badges, masked original/transformed payload preview, delivery attempts, and single or previewed batch replay.
 3. **Rules**: Proposed/approved JSONata rules, editable sandbox test runner, and Approve/Reject actions.
 4. **Privacy**: Manual expired-event purge and GDPR account erasure.
 
-The service worker (`driftheal-shell-v11`) caches shell assets only and never caches `/api/`, `/w/`, or `/webhooks/`.
+The service worker (`driftheal-shell-v12`) caches shell assets only and never caches `/api/`, `/w/`, or `/webhooks/`.
 
 ## 5. Privacy and Security Controls
 

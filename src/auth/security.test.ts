@@ -152,7 +152,7 @@ describe('Confirm password, Turnstile, and password reset flow', () => {
       passwordResetEnabled: boolean
     }
     assert.deepEqual(cfg, {
-      appVersion: '0.5.5',
+      appVersion: '0.6.0',
       turnstileSiteKey: 'public-site-key',
       passwordResetEnabled: true,
     })

@@ -41,8 +41,6 @@ Choose exactly one algorithm for each endpoint: HMAC-SHA256 `v1` using `whsec_..
 
 DriftHeal verifies `webhook-id`, the Unix-seconds `webhook-timestamp`, and `webhook-signature` over the exact body bytes before parsing. `webhook-id` becomes the endpoint-scoped idempotency key. Reusing it with a different body returns `409 idempotency_conflict`.
 
-## 5. n8n
-
 ## 4. n8n
 
 1. Create an **n8n** endpoint in DriftHeal with a shared secret.

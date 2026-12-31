@@ -1,6 +1,7 @@
 import type { DriftFieldChange, JsonSchema } from '../schema/drift.ts'
 import type { EndpointAuthConfig, Provider } from '../webhook/auth.ts'
 import type { NewWebhookEvent, WebhookStore } from '../webhook/ingest.ts'
+import type { Locale } from '../locale.ts'
 
 export type EndpointMode = 'safe' | 'auto_heal'
 
@@ -36,6 +37,7 @@ export interface UserRecord {
   createdAtIso: string
   erasedAtIso: string | null
   failOpenEnabled: boolean
+  locale: Locale | null
 }
 
 export interface SessionRecord {
@@ -189,11 +191,12 @@ export type ClaimEventResult =
 export type QueueEventReplayResult = 'queued' | 'not_found' | 'erased' | 'busy' | 'not_replayable'
 
 export interface DriftHealStore extends WebhookStore {
-  createUser(input: { email: string; name: string; passwordHash: string }): Promise<UserRecord>
+  createUser(input: { email: string; name: string; passwordHash: string; locale?: Locale }): Promise<UserRecord>
   findUserByEmail(email: string): Promise<UserRecord | null>
   findUserById(userId: string): Promise<UserRecord | null>
   updateUserPassword(userId: string, passwordHash: string): Promise<void>
   updateUserFailOpenEnabled(userId: string, enabled: boolean): Promise<UserRecord | null>
+  updateUserLocale(userId: string, locale: Locale): Promise<UserRecord | null>
 
   createSession(input: { tokenHash: string; userId: string; expiresAtIso: string }): Promise<void>
   findSession(tokenHash: string, nowIso: string): Promise<SessionRecord | null>
