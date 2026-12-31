@@ -2,6 +2,7 @@ import { lookup as dnsLookup } from 'node:dns/promises'
 import http from 'node:http'
 import https from 'node:https'
 import { isIP } from 'node:net'
+import { APP_VERSION } from '../version.ts'
 
 export interface TargetUrlPolicy {
   allowHttpForDev?: boolean
@@ -265,7 +266,7 @@ export function buildDeliveryHeaders(input: {
   }
   headers['content-type'] = input.contentType
   headers['content-length'] = input.bodyLength
-  headers['user-agent'] = 'DriftHeal-Proxy/0.6.0'
+  headers['user-agent'] = `DriftHeal-Proxy/${APP_VERSION}`
   headers['x-driftheal-event-id'] = input.eventId
   if (input.idempotencyKey && /^[\x20-\x7e]{1,255}$/.test(input.idempotencyKey)) {
     headers['x-idempotency-key'] = input.idempotencyKey

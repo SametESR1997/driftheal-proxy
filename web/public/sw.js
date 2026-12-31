@@ -1,4 +1,4 @@
-const SHELL_CACHE = 'driftheal-shell-v12'
+const SHELL_CACHE = 'driftheal-shell-v13'
 const SHELL_ASSETS = [
   '/',
   '/manifest.webmanifest',

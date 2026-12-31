@@ -173,7 +173,7 @@
   "ui.version_v": "Version v",
   "ui.uses": "· Utilisations :",
   "ui.left_parenthesis": "(",
-  "ui.0_6_0": "0.6.0",
+  "ui.0_6_1": "0.6.1",
   "ui.delivered": "Livrés",
   "ui.drift": "Dérives",
   "ui.pending": "En attente",
@@ -275,5 +275,15 @@
   "telegram.rule_approved": "Règle approuvée",
   "telegram.rule_rejected": "Règle rejetée",
   "telegram.rule_approved_requeued_one": "Règle approuvée ; 1 événement ajouté à la file de livraison",
-  "telegram.rule_approved_requeued_other": "Règle approuvée ; {count} événements ajoutés à la file de livraison"
+  "telegram.rule_approved_requeued_other": "Règle approuvée ; {count} événements ajoutés à la file de livraison",
+  "ui.account_security": "Sécurité du compte",
+  "ui.change_password": "Utilisez votre mot de passe actuel pour en définir un nouveau.",
+  "ui.current_password": "Mot de passe actuel",
+  "ui.new_password": "Nouveau mot de passe",
+  "ui.password_requirements_hint": "Utilisez 8 à 256 caractères et évitez les mots de passe courants.",
+  "ui.new_password_is_too_common": "Choisissez un mot de passe moins courant.",
+  "ui.current_password_incorrect": "Le mot de passe actuel est incorrect.",
+  "ui.password_changed_other_sessions_signed_out": "Mot de passe modifié. Les autres sessions ont été déconnectées.",
+  "ui.update_password": "Mettre à jour le mot de passe",
+  "ui.password_change_failed": "Impossible de modifier le mot de passe. Veuillez réessayer."
 }
