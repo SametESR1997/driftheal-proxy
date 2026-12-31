@@ -7,9 +7,9 @@ import { generateMasterKey } from '../crypto/secrets.ts'
 import { MemoryStore } from '../store/memory.ts'
 
 function extractCookie(res: Response): string {
-  const match = (res.headers.get('set-cookie') ?? '').match(/dh_session=([^;]+)/)
+  const match = (res.headers.get('set-cookie') ?? '').match(/(__Host-dh_session|dh_session_dev|dh_session)=([^;]+)/)
   assert.ok(match)
-  return `dh_session=${match[1]}`
+  return `${match[1]}=${match[2]}`
 }
 
 describe('Provider end-to-end flows & endpoint deletion', () => {
@@ -37,8 +37,8 @@ describe('Provider end-to-end flows & endpoint deletion', () => {
       body: JSON.stringify({
         name: 'A',
         email: 'prov-a@example.com',
-        password: 'password123',
-        confirmPassword: 'password123',
+        password: 'Maple-Quartz!47',
+        confirmPassword: 'Maple-Quartz!47',
       }),
     })
     const cookieA = extractCookie(regA)
@@ -49,8 +49,8 @@ describe('Provider end-to-end flows & endpoint deletion', () => {
       body: JSON.stringify({
         name: 'B',
         email: 'prov-b@example.com',
-        password: 'password123',
-        confirmPassword: 'password123',
+        password: 'Maple-Quartz!47',
+        confirmPassword: 'Maple-Quartz!47',
       }),
     })
     const cookieB = extractCookie(regB)

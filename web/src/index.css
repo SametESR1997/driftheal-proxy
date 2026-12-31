@@ -552,6 +552,29 @@ button.danger:not([data-glass-host]) {
   padding-top: 16px;
 }
 
+.settings-password-row {
+  margin-top: 20px;
+  padding-top: 18px;
+  border-top: 1px solid var(--border);
+}
+
+.settings-password-row h3 {
+  margin: 0 0 4px;
+  font-size: 0.95rem;
+}
+
+.settings-password-row > .muted {
+  margin: 0 0 14px;
+}
+
+.settings-password-form {
+  width: min(100%, 420px);
+}
+
+.settings-password-form .muted {
+  margin: 0;
+}
+
 .language-picker {
   display: flex;
   flex-direction: column;

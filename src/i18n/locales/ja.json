@@ -173,7 +173,7 @@
   "ui.version_v": "バージョン v",
   "ui.uses": "· 使用回数:",
   "ui.left_parenthesis": "（",
-  "ui.0_6_0": "0.6.0",
+  "ui.0_6_1": "0.6.1",
   "ui.delivered": "配信済み",
   "ui.drift": "差異",
   "ui.pending": "保留中",
@@ -275,5 +275,15 @@
   "telegram.rule_approved": "ルールを承認しました",
   "telegram.rule_rejected": "ルールを却下しました",
   "telegram.rule_approved_requeued_one": "ルールを承認しました。イベントを1件、配信キューに追加しました",
-  "telegram.rule_approved_requeued_other": "ルールを承認しました。イベントを {count} 件、配信キューに追加しました"
+  "telegram.rule_approved_requeued_other": "ルールを承認しました。イベントを {count} 件、配信キューに追加しました",
+  "ui.account_security": "アカウントのセキュリティ",
+  "ui.change_password": "現在のパスワードを使って新しいパスワードを設定します。",
+  "ui.current_password": "現在のパスワード",
+  "ui.new_password": "新しいパスワード",
+  "ui.password_requirements_hint": "8〜256文字で、よく使われるパスワードは避けてください。",
+  "ui.new_password_is_too_common": "より一般的でないパスワードを選んでください。",
+  "ui.current_password_incorrect": "現在のパスワードが正しくありません。",
+  "ui.password_changed_other_sessions_signed_out": "パスワードを変更しました。他のセッションからサインアウトしました。",
+  "ui.update_password": "パスワードを更新",
+  "ui.password_change_failed": "パスワードを変更できませんでした。もう一度お試しください。"
 }

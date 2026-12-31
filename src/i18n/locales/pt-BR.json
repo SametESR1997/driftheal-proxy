@@ -173,7 +173,7 @@
   "ui.version_v": "Versão v",
   "ui.uses": "· Usos:",
   "ui.left_parenthesis": "(",
-  "ui.0_6_0": "0.6.0",
+  "ui.0_6_1": "0.6.1",
   "ui.delivered": "Entregues",
   "ui.drift": "Divergências",
   "ui.pending": "Pendentes",
@@ -275,5 +275,15 @@
   "telegram.rule_approved": "Regra aprovada",
   "telegram.rule_rejected": "Regra rejeitada",
   "telegram.rule_approved_requeued_one": "Regra aprovada; 1 evento entrou na fila de entrega",
-  "telegram.rule_approved_requeued_other": "Regra aprovada; {count} eventos entraram na fila de entrega"
+  "telegram.rule_approved_requeued_other": "Regra aprovada; {count} eventos entraram na fila de entrega",
+  "ui.account_security": "Segurança da conta",
+  "ui.change_password": "Use sua senha atual para definir uma nova.",
+  "ui.current_password": "Senha atual",
+  "ui.new_password": "Nova senha",
+  "ui.password_requirements_hint": "Use de 8 a 256 caracteres e evite senhas muito comuns.",
+  "ui.new_password_is_too_common": "Escolha uma senha menos comum.",
+  "ui.current_password_incorrect": "A senha atual está incorreta.",
+  "ui.password_changed_other_sessions_signed_out": "Senha alterada. As outras sessões foram encerradas.",
+  "ui.update_password": "Atualizar senha",
+  "ui.password_change_failed": "Não foi possível alterar a senha. Tente novamente."
 }

@@ -126,6 +126,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  changePassword: (payload: { currentPassword: string; password: string; confirmPassword: string }) =>
+    request<{ status: string }>('/api/auth/change-password', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   logout: () => request<{ status: string }>('/api/auth/logout', { method: 'POST' }),
 
   listEndpoints: () => request<{ endpoints: Endpoint[] }>('/api/endpoints'),

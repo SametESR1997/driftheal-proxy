@@ -4,6 +4,25 @@ All notable changes to DriftHeal Proxy are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.1] - 2027-01-01
+
+### Added
+
+- Added an account password-change flow that verifies the current password, applies the same local common-password policy as registration and reset, keeps the current browser signed in with a new session, and revokes other sessions.
+- Added a versioned local common-password denylist. Passwords remain 8–256 characters; composition rules are not imposed and password candidates are not sent to an external service.
+- Added structured, request-correlated success and failure login events with pseudonymous user references and no password, email, reset code, TOTP, session token, or API token fields.
+
+### Changed
+
+- Set production HSTS to `max-age=31536000; includeSubDomains` without preload. Local HTTP development does not emit HSTS and uses `dh_session_dev`; production uses the `__Host-dh_session` cookie with `Path=/`, `Secure`, `HttpOnly`, `SameSite=Lax`, and no `Domain`.
+- Login replaces the current browser's prior session. Successful password changes rotate that browser's session and revoke the user's other sessions. Authenticated API responses use `Cache-Control: no-store`.
+- Clear the legacy `dh_session` cookie on API responses. Users with an existing session must sign in again after upgrading.
+- Bumped the app, API, and delivery user-agent version to 0.6.1 and the PWA shell cache to v13.
+
+### Fixed
+
+- Apply the common-password policy to both password registration and email reset.
+
 ## [0.6.0] - 2026-12-31
 
 ### Added

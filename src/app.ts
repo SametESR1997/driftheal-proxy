@@ -1,5 +1,5 @@
 import { createHmac, randomInt } from 'node:crypto'
-import { Hono } from 'hono'
+import { Hono, type Context } from 'hono'
 import type { HttpBindings } from '@hono/node-server'
 import { bodyLimit } from 'hono/body-limit'
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie'
@@ -8,6 +8,7 @@ import { requestId } from 'hono/request-id'
 import { secureHeaders } from 'hono/secure-headers'
 import { timeout } from 'hono/timeout'
 import type { RuleSuggester } from './ai/suggest.ts'
+import { isCommonPassword } from './auth/password-policy.ts'
 import { verifyTurnstileToken, type TurnstileConfig } from './auth/turnstile.ts'
 import { translate, translatePlural } from './i18n.ts'
 import {
@@ -54,7 +55,8 @@ import { maskForLogOrAi, validateMaskPaths } from './webhook/mask.ts'
 import { APP_VERSION } from './version.ts'
 import { isLocale } from './locale.ts'
 
-const SESSION_COOKIE = 'dh_session'
+const LEGACY_SESSION_COOKIE = 'dh_session'
+const DEVELOPMENT_SESSION_COOKIE = 'dh_session_dev'
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000
 const RESET_CODE_TTL_MS = 10 * 60 * 1000
 const RESET_CODE_MAX_ATTEMPTS = 5
@@ -292,6 +294,39 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
       : 1
   const metrics = config.metrics ?? defaultMetrics
   const logger = config.logger ?? defaultLogger
+  const sessionCookieName = secureCookies ? '__Host-dh_session' : DEVELOPMENT_SESSION_COOKIE
+  const clearLegacySessionCookie = (c: Context<AppEnv>) =>
+    deleteCookie(c, LEGACY_SESSION_COOKIE, { path: '/', secure: secureCookies, sameSite: 'Lax' })
+  const loginUserRef = (email: string) =>
+    createHmac('sha256', masterKey).update(`auth-login:${email || 'unknown'}`).digest('hex')
+  const deleteBrowserSessions = async (c: Context<AppEnv>) => {
+    for (const name of new Set([sessionCookieName, LEGACY_SESSION_COOKIE])) {
+      const token = getCookie(c, name)
+      if (token) await store.deleteSession(sha256Hex(token))
+    }
+  }
+  const issueSession = async (c: Context<AppEnv>, userId: string) => {
+    const token = generateSessionToken()
+    const tokenHash = sha256Hex(token)
+    const expiresAtIso = new Date(nowMs() + SESSION_TTL_MS).toISOString()
+    await store.createSession({ tokenHash, userId, expiresAtIso })
+    setCookie(c, sessionCookieName, token, {
+      httpOnly: true,
+      sameSite: 'Lax',
+      secure: secureCookies,
+      path: '/',
+      maxAge: Math.floor(SESSION_TTL_MS / 1000),
+    })
+  }
+  const logLogin = (c: Context<AppEnv>, outcome: 'success' | 'failure', userRef?: string) => {
+    logger.info({
+      component: 'auth',
+      operation: 'login',
+      requestId: c.get('requestId'),
+      outcome,
+      ...(userRef ? { meta: { userRef } } : {}),
+    })
+  }
   const authRateLimit = createRateLimiter({
     windowMs: 60_000,
     maxRequests: config.authRateLimitMax ?? 20,
@@ -341,6 +376,7 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
   app.use(
     '*',
     secureHeaders({
+      strictTransportSecurity: secureCookies ? 'max-age=31536000; includeSubDomains' : false,
       crossOriginResourcePolicy: false,
       contentSecurityPolicy: {
         defaultSrc: ["'self'"],
@@ -662,6 +698,11 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
   )
 
   const api = new Hono<AppEnv>()
+  api.use('*', async (c, next) => {
+    await next()
+    if (getCookie(c, LEGACY_SESSION_COOKIE)) clearLegacySessionCookie(c)
+    c.header('Cache-Control', 'no-store')
+  })
   api.use(
     '*',
     bodyLimit({
@@ -741,6 +782,9 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
     if (password !== confirmPassword) {
       return c.json({ error: 'passwords_do_not_match' }, 400)
     }
+    if (isCommonPassword(password)) {
+      return c.json({ error: 'common_password' }, 400)
+    }
     const existing = await store.findUserByEmail(email)
     if (existing) {
       return c.json({ error: 'email_in_use' }, 409)
@@ -755,45 +799,31 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
       }
       throw err
     }
-    const token = generateSessionToken()
-    const tokenHash = sha256Hex(token)
-    const expiresAtIso = new Date(nowMs() + SESSION_TTL_MS).toISOString()
-    await store.createSession({ tokenHash, userId: user.id, expiresAtIso })
-    setCookie(c, SESSION_COOKIE, token, {
-      httpOnly: true,
-      sameSite: 'Lax',
-      secure: secureCookies,
-      path: '/',
-      maxAge: Math.floor(SESSION_TTL_MS / 1000),
-    })
+    await deleteBrowserSessions(c)
+    await issueSession(c, user.id)
     return c.json({ user: { id: user.id, name: user.name, email: user.email, failOpenEnabled: user.failOpenEnabled, locale: user.locale } }, 201)
   })
 
   api.post('/auth/login', async (c) => {
     const body = await readJsonBody(c)
     if (!(await checkTurnstile(body, c.req.raw.headers, c.env?.incoming?.socket?.remoteAddress))) {
+      logLogin(c, 'failure')
       return c.json({ error: 'captcha_failed' }, 403)
     }
     const email = typeof body?.email === 'string' ? body.email.trim().toLowerCase() : ''
     const password = typeof body?.password === 'string' ? body.password : ''
     if (!email || !password || password.length > 256) {
+      logLogin(c, 'failure', sha256Hex(email || 'unknown'))
       return c.json({ error: 'invalid_credentials' }, 401)
     }
     const user = await store.findUserByEmail(email)
     if (!user || !user.passwordHash || !(await verifyPassword(password, user.passwordHash))) {
+      logLogin(c, 'failure', user ? sha256Hex(user.id) : loginUserRef(email))
       return c.json({ error: 'invalid_credentials' }, 401)
     }
-    const token = generateSessionToken()
-    const tokenHash = sha256Hex(token)
-    const expiresAtIso = new Date(nowMs() + SESSION_TTL_MS).toISOString()
-    await store.createSession({ tokenHash, userId: user.id, expiresAtIso })
-    setCookie(c, SESSION_COOKIE, token, {
-      httpOnly: true,
-      sameSite: 'Lax',
-      secure: secureCookies,
-      path: '/',
-      maxAge: Math.floor(SESSION_TTL_MS / 1000),
-    })
+    await deleteBrowserSessions(c)
+    await issueSession(c, user.id)
+    logLogin(c, 'success', sha256Hex(user.id))
     return c.json({ user: { id: user.id, name: user.name, email: user.email, failOpenEnabled: user.failOpenEnabled, locale: user.locale } })
   })
 
@@ -868,6 +898,9 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
     if (password.length < 8 || password.length > 256) {
       return c.json({ error: 'invalid_password' }, 400)
     }
+    if (isCommonPassword(password)) {
+      return c.json({ error: 'common_password' }, 400)
+    }
     if (password !== confirmPassword) {
       return c.json({ error: 'passwords_do_not_match' }, 400)
     }
@@ -902,17 +935,14 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
   })
 
   api.post('/auth/logout', async (c) => {
-    const token = getCookie(c, SESSION_COOKIE)
-    if (token) {
-      await store.deleteSession(sha256Hex(token))
-    }
-    deleteCookie(c, SESSION_COOKIE, { path: '/' })
+    await deleteBrowserSessions(c)
+    deleteCookie(c, sessionCookieName, { path: '/', secure: secureCookies, sameSite: 'Lax' })
     return c.json({ status: 'ok' })
   })
 
   // Authenticated tenant-scoped routes
   api.use('*', async (c, next) => {
-    const token = getCookie(c, SESSION_COOKIE)
+    const token = getCookie(c, sessionCookieName)
     if (!token) return c.json({ error: 'unauthorized' }, 401)
     const tokenHash = sha256Hex(token)
     const session = await store.findSession(tokenHash, new Date(nowMs()).toISOString())
@@ -923,6 +953,53 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
     c.set('sessionTokenHash', tokenHash)
     await next()
     return
+  })
+
+  api.post('/auth/change-password', async (c) => {
+    const body = await readJsonBody(c)
+    const currentPassword = typeof body?.currentPassword === 'string' ? body.currentPassword : ''
+    const password = typeof body?.password === 'string' ? body.password : ''
+    const confirmPassword = typeof body?.confirmPassword === 'string' ? body.confirmPassword : ''
+    if (password.length < 8 || password.length > 256) {
+      return c.json({ error: 'invalid_password' }, 400)
+    }
+    if (isCommonPassword(password)) {
+      return c.json({ error: 'common_password' }, 400)
+    }
+    if (password !== confirmPassword) {
+      return c.json({ error: 'passwords_do_not_match' }, 400)
+    }
+
+    const user = await store.findUserById(c.var.userId)
+    if (!currentPassword || currentPassword.length > 256 || !user?.passwordHash ||
+      !(await verifyPassword(currentPassword, user.passwordHash))) {
+      logger.info({
+        component: 'auth',
+        operation: 'password_change',
+        requestId: c.get('requestId'),
+        outcome: 'failure',
+        meta: { userRef: sha256Hex(c.var.userId) },
+      })
+      return c.json({ error: 'invalid_current_password' }, 401)
+    }
+
+    await store.updateUserPassword(user.id, await hashPassword(password))
+    await store.deleteSessionsByUser(user.id)
+    await issueSession(c, user.id)
+    await store.recordAudit({
+      userRef: sha256Hex(user.id),
+      action: 'password.changed',
+      resourceType: 'user',
+      resourceId: sha256Hex(user.id),
+    })
+    logger.info({
+      component: 'auth',
+      operation: 'password_change',
+      requestId: c.get('requestId'),
+      outcome: 'success',
+      meta: { userRef: sha256Hex(user.id) },
+    })
+    return c.json({ status: 'ok' })
   })
 
   api.patch('/settings/fail-open', async (c) => {
@@ -968,7 +1045,7 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
       sha256Hex(userId),
       new Date(nowMs()).toISOString(),
     )
-    deleteCookie(c, SESSION_COOKIE, { path: '/' })
+    deleteCookie(c, sessionCookieName, { path: '/', secure: secureCookies, sameSite: 'Lax' })
     return erased ? c.json({ status: 'erased' }) : c.json({ error: 'not_found' }, 404)
   })
 

@@ -173,7 +173,7 @@
   "ui.version_v": "Version v",
   "ui.uses": "· Verwendungen:",
   "ui.left_parenthesis": "(",
-  "ui.0_6_0": "0.6.0",
+  "ui.0_6_1": "0.6.1",
   "ui.delivered": "Zugestellt",
   "ui.drift": "Abweichungen",
   "ui.pending": "Ausstehend",
@@ -275,5 +275,15 @@
   "telegram.rule_approved": "Regel genehmigt",
   "telegram.rule_rejected": "Regel abgelehnt",
   "telegram.rule_approved_requeued_one": "Regel genehmigt; 1 Ereignis zur Zustellung eingereiht",
-  "telegram.rule_approved_requeued_other": "Regel genehmigt; {count} Ereignisse zur Zustellung eingereiht"
+  "telegram.rule_approved_requeued_other": "Regel genehmigt; {count} Ereignisse zur Zustellung eingereiht",
+  "ui.account_security": "Kontosicherheit",
+  "ui.change_password": "Lege mit deinem aktuellen Passwort ein neues fest.",
+  "ui.current_password": "Aktuelles Passwort",
+  "ui.new_password": "Neues Passwort",
+  "ui.password_requirements_hint": "Verwende 8 bis 256 Zeichen und vermeide häufig verwendete Passwörter.",
+  "ui.new_password_is_too_common": "Wähle ein weniger verbreitetes Passwort.",
+  "ui.current_password_incorrect": "Das aktuelle Passwort ist falsch.",
+  "ui.password_changed_other_sessions_signed_out": "Passwort geändert. Andere Sitzungen wurden beendet.",
+  "ui.update_password": "Passwort aktualisieren",
+  "ui.password_change_failed": "Das Passwort konnte nicht geändert werden. Bitte versuche es erneut."
 }

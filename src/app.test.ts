@@ -11,9 +11,9 @@ import { verifyShopifyHmac, verifyStripeSignature } from './webhook/auth.ts'
 
 function extractSessionCookie(res: Response): string {
   const raw = res.headers.get('set-cookie') ?? ''
-  const match = raw.match(/dh_session=([^;]+)/)
-  assert.ok(match, 'expected dh_session cookie')
-  return `dh_session=${match[1]}`
+  const match = raw.match(/(__Host-dh_session|dh_session_dev|dh_session)=([^;]+)/)
+  assert.ok(match, 'expected session cookie')
+  return `${match[1]}=${match[2]}`
 }
 
 describe('Hono app integration', () => {
@@ -26,8 +26,8 @@ describe('Hono app integration', () => {
       body: JSON.stringify({
         name: 'Locale User',
         email: 'locale@example.com',
-        password: 'password123',
-        confirmPassword: 'password123',
+        password: 'Maple-Quartz!47',
+        confirmPassword: 'Maple-Quartz!47',
         locale: 'de',
       }),
     })
@@ -154,8 +154,8 @@ describe('Hono app integration', () => {
       body: JSON.stringify({
         name: 'Alice',
         email: 'alice@example.com',
-        password: 'password123',
-        confirmPassword: 'password123',
+        password: 'Maple-Quartz!47',
+        confirmPassword: 'Maple-Quartz!47',
       }),
     })
     assert.equal(regA.status, 201)
@@ -242,8 +242,8 @@ describe('Hono app integration', () => {
       body: JSON.stringify({
         name: 'Bob',
         email: 'bob@example.com',
-        password: 'password123',
-        confirmPassword: 'password123',
+        password: 'Maple-Quartz!47',
+        confirmPassword: 'Maple-Quartz!47',
       }),
     })
     const cookieB = extractSessionCookie(regB)
@@ -344,8 +344,8 @@ describe('Hono app integration', () => {
       body: JSON.stringify({
         name: 'Quota User',
         email: 'quota@example.com',
-        password: 'password123',
-        confirmPassword: 'password123',
+        password: 'Maple-Quartz!47',
+        confirmPassword: 'Maple-Quartz!47',
       }),
     })
     const cookie = extractSessionCookie(registration)
@@ -415,8 +415,8 @@ describe('Hono app integration', () => {
       body: JSON.stringify({
         name: 'Rule User',
         email: 'rule-state@example.com',
-        password: 'password123',
-        confirmPassword: 'password123',
+        password: 'Maple-Quartz!47',
+        confirmPassword: 'Maple-Quartz!47',
       }),
     })
     const cookie = extractSessionCookie(registration)
@@ -473,8 +473,8 @@ describe('Hono app integration', () => {
       body: JSON.stringify({
         name: 'Replay User',
         email: 'replay-wake@example.com',
-        password: 'password123',
-        confirmPassword: 'password123',
+        password: 'Maple-Quartz!47',
+        confirmPassword: 'Maple-Quartz!47',
       }),
     })
     const cookie = extractSessionCookie(registration)
@@ -522,7 +522,7 @@ describe('Hono app integration', () => {
       },
     })
     const publicConfig = await app.request('/api/config')
-    assert.equal((await publicConfig.json() as { appVersion: string }).appVersion, '0.6.0')
+    assert.equal((await publicConfig.json() as { appVersion: string }).appVersion, '0.6.1')
     const unauthenticatedToggle = await app.request('/api/settings/fail-open', {
       method: 'PATCH',
       headers: { 'content-type': 'application/json' },
@@ -535,8 +535,8 @@ describe('Hono app integration', () => {
       body: JSON.stringify({
         name: 'Policy User',
         email: 'policy@example.com',
-        password: 'password123',
-        confirmPassword: 'password123',
+        password: 'Maple-Quartz!47',
+        confirmPassword: 'Maple-Quartz!47',
       }),
     })
     const cookie = extractSessionCookie(registration)
@@ -604,7 +604,7 @@ describe('Hono app integration', () => {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
         name: 'Other User', email: 'other-policy@example.com',
-        password: 'password123', confirmPassword: 'password123',
+        password: 'Maple-Quartz!47', confirmPassword: 'Maple-Quartz!47',
       }),
     })
     const otherCookie = extractSessionCookie(otherUser)
@@ -696,8 +696,8 @@ describe('Hono app integration', () => {
       body: JSON.stringify({
         name: 'Race',
         email: 'race@example.com',
-        password: 'password123',
-        confirmPassword: 'password123',
+        password: 'Maple-Quartz!47',
+        confirmPassword: 'Maple-Quartz!47',
       }),
     })
     assert.equal(raceRes.status, 409)
@@ -705,14 +705,14 @@ describe('Hono app integration', () => {
     const secondAuth = await app.request('/api/auth/login', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ email: 'nobody@example.com', password: 'password123' }),
+      body: JSON.stringify({ email: 'nobody@example.com', password: 'Maple-Quartz!47' }),
     })
     assert.equal(secondAuth.status, 401)
 
     const limitedAuth = await app.request('/api/auth/login', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ email: 'nobody@example.com', password: 'password123' }),
+      body: JSON.stringify({ email: 'nobody@example.com', password: 'Maple-Quartz!47' }),
     })
     assert.equal(limitedAuth.status, 429)
     assert.ok(limitedAuth.headers.get('retry-after'))

@@ -1,4 +1,4 @@
-import { useActionState, useEffect, useId, useState, type ReactNode } from 'react'
+import { useActionState, useEffect, useId, useState, type FormEvent, type ReactNode } from 'react'
 import { GlassButton } from '@/components/liquid-glass/glass-button'
 import { GlassCard } from '@/components/liquid-glass/glass-card'
 import { Switch as LiquidGlassSwitch } from '@/components/liquid-glass/controls/Switch'
@@ -265,7 +265,7 @@ function AuthView({
 }) {
   const [mode, setMode] = useState<AuthMode>('login')
   const [publicConfig, setPublicConfig] = useState<AppPublicConfig>({
-    appVersion: '0.6.0',
+    appVersion: '0.6.1',
     turnstileSiteKey: null,
     passwordResetEnabled: false,
   })
@@ -370,6 +370,7 @@ function AuthView({
         if (msg === 'passwords_do_not_match') return "ui.passwords_do_not_match"
         if (msg === 'invalid_or_expired_code') return "ui.invalid_or_expired_reset_code"
         if (msg === 'invalid_credentials') return "ui.the_email_or_password_is_incorrect_check_your_details_or_reset_your_password"
+        if (msg === 'common_password') return "ui.new_password_is_too_common"
         if (msg === 'email_in_use') return "ui.an_account_with_this_email_address_already_exists_try_signing_in_or_reset_your_password"
         if (msg === 'invalid_registration') return "ui.please_check_your_name_email_and_password_requirements"
         if (msg === 'email_not_configured') return "ui.password_reset_is_temporarily_unavailable_please_contact_support"
@@ -483,6 +484,7 @@ function AuthView({
               required
               autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
             />
+            {mode !== 'login' ? <p className="muted">{translate("ui.password_requirements_hint")}</p> : null}
           </div>
         ) : null}
 
@@ -1408,6 +1410,68 @@ function PrivacyTab({
   )
 }
 
+function PasswordChangeForm() {
+  const [currentPassword, setCurrentPassword] = useState('')
+  const [password, setPassword] = useState('')
+  const [confirmPassword, setConfirmPassword] = useState('')
+  const [pending, setPending] = useState(false)
+  const [notice, setNotice] = useState<{ key: string; isError: boolean } | null>(null)
+  const currentPasswordId = useId()
+  const passwordId = useId()
+  const confirmPasswordId = useId()
+
+  const submit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    setNotice(null)
+    setPending(true)
+    try {
+      await api.changePassword({ currentPassword, password, confirmPassword })
+      setCurrentPassword('')
+      setPassword('')
+      setConfirmPassword('')
+      setNotice({ key: "ui.password_changed_other_sessions_signed_out", isError: false })
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'request_failed'
+      const key = message === 'invalid_current_password'
+        ? "ui.current_password_incorrect"
+        : message === 'common_password'
+          ? "ui.new_password_is_too_common"
+          : message === 'invalid_password'
+            ? "ui.password_requirements_hint"
+            : message === 'passwords_do_not_match'
+              ? "ui.passwords_do_not_match"
+              : "ui.password_change_failed"
+      setNotice({ key, isError: true })
+    } finally {
+      setPending(false)
+    }
+  }
+
+  return (
+    <div className="settings-password-row">
+      <h3>{translate("ui.account_security")}</h3>
+      <p className="muted">{translate("ui.change_password")}</p>
+      {notice ? <div className={notice.isError ? 'notice error' : 'notice'} role={notice.isError ? 'alert' : 'status'}>{translate(notice.key)}</div> : null}
+      <form className="settings-password-form" onSubmit={(event) => void submit(event)}>
+        <div className="field">
+          <label htmlFor={currentPasswordId}>{translate("ui.current_password")}</label>
+          <input id={currentPasswordId} type="password" autoComplete="current-password" maxLength={256} required value={currentPassword} onChange={(event) => setCurrentPassword(event.target.value)} />
+        </div>
+        <div className="field">
+          <label htmlFor={passwordId}>{translate("ui.new_password")}</label>
+          <input id={passwordId} type="password" autoComplete="new-password" minLength={8} maxLength={256} required value={password} onChange={(event) => setPassword(event.target.value)} />
+        </div>
+        <div className="field">
+          <label htmlFor={confirmPasswordId}>{translate("ui.confirm_new_password")}</label>
+          <input id={confirmPasswordId} type="password" autoComplete="new-password" minLength={8} maxLength={256} required value={confirmPassword} onChange={(event) => setConfirmPassword(event.target.value)} />
+          <p className="muted">{translate("ui.password_requirements_hint")}</p>
+        </div>
+        <button type="submit" className="primary-action" disabled={pending}>{translate(pending ? "ui.please_wait" : "ui.update_password")}</button>
+      </form>
+    </div>
+  )
+}
+
 function SettingsTab({
   locale,
   onLocaleChange,
@@ -1437,6 +1501,7 @@ function SettingsTab({
       <div className="settings-locale-row">
         <LanguagePicker locale={locale} onChange={onLocaleChange} />
       </div>
+      <PasswordChangeForm />
       <div className="settings-support-row">
         <div>
           <h3>{translate("ui.need_help")}</h3>
@@ -1583,7 +1648,7 @@ export function App() {
           </div>
           <h1>{translate("ui.driftheal")}</h1>
           <p className="muted">{translate("ui.loading_your_workspace")}</p>
-          <span className="loading-version">{translate("ui.version")} {" "}{translate("ui.0_6_0")}</span>
+          <span className="loading-version">{translate("ui.version")} {" "}{translate("ui.0_6_1")}</span>
         </section>
       </main>
     )
