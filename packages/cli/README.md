@@ -36,4 +36,4 @@ driftheal schema validate --data '{"schema":{},"payload":{}}'
 
 `--json` emits stable English JSON keys. `--lang` accepts `en`, `de`, `pt-BR`, `ja`, `fr`, or `es`; otherwise the system locale is used. `--no-color` is accepted for scripts and pipes. Exit codes are `0` for success, `1` for invalid schema input, `2` for command/configuration errors, `3` for authentication errors, and `4` for API errors.
 
-The initial CLI release manages remote endpoints, events, and rules. Local webhook tunneling is not available in this build yet.
+For a tunnel, create an endpoint with delivery mode CLI tunnel, create an API token with the tunnels:open scope, sign in, and run driftheal tunnel open <endpoint-id> --target http://127.0.0.1:8080/hooks on a machine that can reach the local service. The target must use HTTP or HTTPS with localhost, 127.0.0.1, or [::1]. The CLI connects to the DriftHeal server over WSS, forwards payloads to that exact local URL, reconnects when the tunnel session expires, and never accepts a destination URL from a webhook payload.

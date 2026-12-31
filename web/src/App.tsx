@@ -701,7 +701,7 @@ function EndpointCard({
 
       {editing ? (
         <div className="endpoint-settings-editor">
-          <div className="field">
+          {ep.targetKind === 'http' ? <div className="field">
             <label htmlFor={editUrlId}>{translate("ui.target_url_https")}</label>
             <input
               id={editUrlId}
@@ -709,7 +709,7 @@ function EndpointCard({
               value={targetUrlDraft}
               onChange={(e) => setTargetUrlDraft(e.target.value)}
             />
-          </div>
+          </div> : null}
           <MaskPathsEditor value={maskPathsDraft} onChange={setMaskPathsDraft} />
           <div className="field">
             <label htmlFor={`drift-${ep.id}`}>{translate("ui.golden_schema_drift_policy")}</label>
@@ -746,8 +746,9 @@ function EndpointCard({
       ) : null}
 
       <p className="muted">
-        {translate("ui.target")}{" "}{ep.targetUrl} {" "}{translate("ui.auth")}{" "}{translateEnum('auth_type', ep.authConfigured ? ep.authType : 'none')} {" "}{translate("ui.retention")}{' '}
+        {translate("ui.target")}{" "}{ep.targetKind === 'cli_tunnel' ? translate('ui.cli_tunnel') : ep.targetUrl} {" "}{translate("ui.auth")}{" "}{translateEnum('auth_type', ep.authConfigured ? ep.authType : 'none')} {" "}{translate("ui.retention")}{' '}
         {formatNumber(ep.retentionDays)}{translate("ui.day_abbreviation")}</p>
+      {ep.targetKind === 'cli_tunnel' ? <p className="muted">{translate('ui.cli_tunnel_command_help')} <code>{'driftheal tunnel open '}{ep.id}{' --target http://127.0.0.1:8080/path'}</code></p> : null}
       <p className="muted">
         {translate("ui.custom_mask_paths_2")}{" "}{ep.maskPaths?.length ? ep.maskPaths.join(', ') : translateEnum('auth_type', 'none')}
       </p>
@@ -829,9 +830,11 @@ function EndpointsTab({
   const providerId = useId()
   const modeId = useId()
   const targetId = useId()
+  const targetKindId = useId()
   const secretId = useId()
   const [newMaskPaths, setNewMaskPaths] = useState<string[]>([])
   const [providerDraft, setProviderDraft] = useState<Endpoint['provider']>('custom')
+  const [targetKindDraft, setTargetKindDraft] = useState<Endpoint['targetKind']>('http')
   const [standardAlgorithm, setStandardAlgorithm] = useState<'v1' | 'v2a'>('v1')
   const [sampleText, setSampleText] = useState('{"id":"ord_1","totalAmount":42}')
   const [selectedEndpointId, setSelectedEndpointId] = useState<string>('')
@@ -874,7 +877,8 @@ function EndpointsTab({
         await api.createEndpoint({
           name: String(formData.get('name') ?? ''),
           provider,
-          targetUrl: String(formData.get('targetUrl') ?? ''),
+          targetKind: String(formData.get('targetKind') ?? 'http') as Endpoint['targetKind'],
+          targetUrl: String(formData.get('targetKind') ?? 'http') === 'cli_tunnel' ? '' : String(formData.get('targetUrl') ?? ''),
           mode,
           auth,
           maskPaths: newMaskPaths,
@@ -980,14 +984,21 @@ function EndpointsTab({
               </select>
             </div>
             <div className="field">
+              <label htmlFor={targetKindId}>{translate('ui.delivery_mode')}</label>
+              <select id={targetKindId} name="targetKind" value={targetKindDraft} onChange={(e) => setTargetKindDraft(e.target.value as Endpoint['targetKind'])}>
+                <option value="http">{translate('ui.http_delivery')}</option>
+                <option value="cli_tunnel">{translate('ui.cli_tunnel')}</option>
+              </select>
+            </div>
+            <div className="field">
               <label htmlFor={targetId}>{translate("ui.target_url_https")}</label>
-              <input
+              {targetKindDraft === 'http' ? <input
                 id={targetId}
                 name="targetUrl"
                 type="url"
                 placeholder={translate("ui.sample_target_url")}
                 required
-              />
+              /> : <p className="muted">{translate('ui.cli_tunnel_local_target')}</p>}
             </div>
             <div className="field">
               <label htmlFor={secretId}>{translate(providerDraft === 'standard_webhooks'

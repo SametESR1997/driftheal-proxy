@@ -10,11 +10,13 @@ import {
   suggestSimpleRenameRule,
   validateAgainstGoldenSchema,
 } from '../schema/drift.ts'
-import type { DriftHealStore, HealDecision, WebhookEventRecord } from '../store/types.ts'
+import type { DriftHealStore, EndpointTargetKind, HealDecision, WebhookEventRecord } from '../store/types.ts'
 import { runSafeJsonataTransform } from '../transform/jsonata.ts'
 import { deliverWebhookSafely, type DeliveryResponse, type TargetUrlPolicy } from './ssrf.ts'
 
 export type DeliverFn = (input: {
+  endpointId: string
+  targetKind: EndpointTargetKind
   targetUrl: string
   body: Uint8Array
   contentType: string
@@ -482,6 +484,8 @@ export async function processSingleEvent(
 
     const attemptNumber = event.attemptCount + 1
     const delivery = await deliver({
+      endpointId: endpoint.id,
+      targetKind: endpoint.targetKind,
       targetUrl: endpoint.targetUrl,
       body: outgoingBytes,
       contentType: event.contentType ?? 'application/json',

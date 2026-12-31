@@ -17,6 +17,7 @@ import { MemoryStore } from './store/memory.ts'
 import { PostgresStore } from './store/postgres.ts'
 import type { DriftHealStore } from './store/types.ts'
 import { closeJsonataWorkerPool } from './transform/jsonata.ts'
+import { TunnelHub } from './tunnel/hub.ts'
 
 const port = Number(process.env.PORT ?? 3000)
 const isProd = process.env.NODE_ENV === 'production'
@@ -121,6 +122,7 @@ if (maintenanceMode) {
     Number.isFinite(rawProxyHops) && rawProxyHops >= 1 ? Math.floor(rawProxyHops) : 1
 
   let shuttingDown = false
+  const tunnelHub = new TunnelHub(store)
   let workerRunning = false
   let workerRescheduleTimer: NodeJS.Timeout | null = null
   let workerPendingKick = false
@@ -168,6 +170,7 @@ if (maintenanceMode) {
           urlPolicy: { allowHttpForDev },
           suggestRule,
           notifyDrift,
+          deliver: (input) => tunnelHub.deliver(input),
         })
         hasImmediateWork = result.processed > 0
         const [queueDepth, deadLetterDepth] = await Promise.all([
@@ -270,6 +273,11 @@ if (maintenanceMode) {
   const server = serve({ fetch: app.fetch, port, hostname: '0.0.0.0' }, (info) => {
     console.log(`DriftHeal Proxy listening on http://0.0.0.0:${info.port}`)
   })
+  server.on('upgrade', (request, socket, head) => {
+    void tunnelHub.handleUpgrade(request, socket, head)
+      .then((handled) => { if (!handled) socket.destroy() })
+      .catch(() => socket.destroy())
+  })
 
   const shutdown = () => {
     if (shuttingDown) return
@@ -277,6 +285,7 @@ if (maintenanceMode) {
     if (workerRescheduleTimer) clearTimeout(workerRescheduleTimer)
     if (workerPollTimer) clearInterval(workerPollTimer)
     clearInterval(retentionTimer)
+    tunnelHub.close()
     server.close(() => {
       const drain = activeWorkerPromise
         ? Promise.race([activeWorkerPromise, new Promise((resolve) => setTimeout(resolve, 5000))])

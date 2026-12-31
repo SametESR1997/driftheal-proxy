@@ -335,5 +335,10 @@
   "ui.enter_authenticator_or_recovery_code": "認証コードまたはリカバリーコードを入力してください。",
   "ui.authenticator_or_recovery_code_is_invalid": "認証コードまたはリカバリーコードが無効です。",
   "ui.authenticator_code_invalid": "認証コードが無効です。",
-  "ui.rotate_recovery_codes": "リカバリーコードを更新"
+  "ui.rotate_recovery_codes": "リカバリーコードを更新",
+  "ui.delivery_mode": "配信モード",
+  "ui.http_delivery": "HTTP 送信先",
+  "ui.cli_tunnel": "CLI トンネル",
+  "ui.cli_tunnel_local_target": "トンネルを開くときに CLI でループバック先を指定します。",
+  "ui.cli_tunnel_command_help": "ローカルサービスに接続できる端末で次のコマンドを実行してください:"
 }

@@ -146,6 +146,18 @@ describe('Hono app integration', () => {
       body: JSON.stringify({ name: 'CLI user', email: 'cli@example.com', password: 'Maple-Quartz!47', confirmPassword: 'Maple-Quartz!47' }),
     })
     const cookie = extractSessionCookie(registration)
+    const tunnel = await app.request('/api/endpoints', {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: 'CLI tunnel', provider: 'custom', targetKind: 'cli_tunnel',
+        auth: { type: 'shared_secret', headerName: 'x-webhook-secret', secret: 'incoming-secret' },
+      }),
+    })
+    assert.equal(tunnel.status, 201)
+    const tunnelEndpoint = (await tunnel.json() as { endpoint: { targetKind: string; targetUrl: string } }).endpoint
+    assert.equal(tunnelEndpoint.targetKind, 'cli_tunnel')
+    assert.equal(tunnelEndpoint.targetUrl, 'tunnel://cli')
     const created = await app.request('/api/auth/tokens', {
       method: 'POST',
       headers: { cookie, 'content-type': 'application/json' },

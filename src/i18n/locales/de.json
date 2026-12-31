@@ -335,5 +335,10 @@
   "ui.enter_authenticator_or_recovery_code": "Gib deinen Authenticator- oder Wiederherstellungscode ein.",
   "ui.authenticator_or_recovery_code_is_invalid": "Authenticator- oder Wiederherstellungscode ist ungültig.",
   "ui.authenticator_code_invalid": "Authenticator-Code ist ungültig.",
-  "ui.rotate_recovery_codes": "Wiederherstellungscodes erneuern"
+  "ui.rotate_recovery_codes": "Wiederherstellungscodes erneuern",
+  "ui.delivery_mode": "Zustellungsmodus",
+  "ui.http_delivery": "HTTP-Ziel",
+  "ui.cli_tunnel": "CLI-Tunnel",
+  "ui.cli_tunnel_local_target": "Die CLI gibt beim Öffnen des Tunnels ein Loopback-Ziel an.",
+  "ui.cli_tunnel_command_help": "Führe diesen Befehl auf dem Rechner aus, der deinen lokalen Dienst erreicht:"
 }

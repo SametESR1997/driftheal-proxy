@@ -13,6 +13,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Added API token management to the web Settings screen.
 - Added mandatory TOTP setup for interactive accounts, encrypted TOTP secrets, rate-limited login checks, and ten single-use hashed recovery codes.
 - Added active-session listing and revocation with device labels, last-seen time, 60-minute idle expiry, seven-day absolute expiry, and re-authentication for sensitive actions.
+- Added scoped WSS CLI tunnels that deliver queued webhooks only to an explicitly configured loopback service.
 
 ## [0.6.1] - 2027-01-01
 

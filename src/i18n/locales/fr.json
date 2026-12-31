@@ -335,5 +335,10 @@
   "ui.enter_authenticator_or_recovery_code": "Saisissez votre code d’authentification ou de récupération.",
   "ui.authenticator_or_recovery_code_is_invalid": "Le code d’authentification ou de récupération est invalide.",
   "ui.authenticator_code_invalid": "Le code d’authentification est invalide.",
-  "ui.rotate_recovery_codes": "Renouveler les codes de récupération"
+  "ui.rotate_recovery_codes": "Renouveler les codes de récupération",
+  "ui.delivery_mode": "Mode de livraison",
+  "ui.http_delivery": "Cible HTTP",
+  "ui.cli_tunnel": "Tunnel CLI",
+  "ui.cli_tunnel_local_target": "La CLI fournit une cible locale lors de l’ouverture du tunnel.",
+  "ui.cli_tunnel_command_help": "Exécutez cette commande sur l’appareil qui peut accéder à votre service local :"
 }

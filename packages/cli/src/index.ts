@@ -4,9 +4,10 @@ import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { Ajv2020 } from 'ajv/dist/2020.js'
 import { message, type Locale } from './messages.js'
+import { runTunnel } from './tunnel.js'
 
 type Config = { apiUrl: string; token: string }
-type Options = { json: boolean; lang: Locale; apiUrl?: string; data?: string; params: string[] }
+type Options = { json: boolean; lang: Locale; apiUrl?: string; data?: string; target?: string; params: string[] }
 const configPath = join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'driftheal', 'config.json')
 const localeAliases: Record<string, Locale> = { en: 'en', de: 'de', 'pt-BR': 'pt-BR', 'pt-br': 'pt-BR', pt: 'pt-BR', ja: 'ja', fr: 'fr', es: 'es' }
 
@@ -20,22 +21,24 @@ function parseOptions(args: string[]): Options {
   const params: string[] = []
   let apiUrl: string | undefined
   let data: string | undefined
+  let target: string | undefined
   let json = false
   let langArg: string | undefined
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]
     if (arg === '--json' || arg === '--no-color') json = arg === '--json' || json
     else if (arg === '--help' || arg === '-h') params.push('help')
-    else if (arg === '--api-url' || arg === '--data' || arg === '--lang') {
+    else if (arg === '--api-url' || arg === '--data' || arg === '--lang' || arg === '--target') {
       const value = args[++i]
       if (!value) throw new Error(`missing_value:${arg}`)
       if (arg === '--api-url') apiUrl = value
       else if (arg === '--data') data = value
+      else if (arg === '--target') target = value
       else langArg = value
     } else if (arg.startsWith('--')) throw new Error(`unknown_option:${arg}`)
     else params.push(arg)
   }
-  return { json, lang: resolveLocale(langArg), apiUrl, data, params }
+  return { json, lang: resolveLocale(langArg), apiUrl, data, target, params }
 }
 
 async function loadConfig(): Promise<Config | null> {
@@ -159,6 +162,17 @@ async function run(): Promise<void> {
     process.stdout.write(`${message(locale, 'loggedIn')}\n`)
     return
   }
+  if (group === 'tunnel' && action === 'open') {
+    const config = await loadConfig()
+    if (!config) throw new Error('not_logged_in')
+    if (options.apiUrl) config.apiUrl = validateApiUrl(options.apiUrl)
+    if (!options.target) throw new Error('tunnel_target_required')
+    await runTunnel(config, rest[0] || '', options.target, {
+      connected: message(locale, 'tunnelConnected'),
+      reconnecting: message(locale, 'tunnelReconnecting'),
+    })
+    return
+  }
   if (group === 'schema' && action === 'validate') {
     if (!options.data) throw new Error('data_required')
     const parsed = JSON.parse(options.data) as { schema?: unknown; payload?: unknown }
@@ -223,6 +237,15 @@ try {
   } else if (messageText === 'invalid_config') {
     process.stderr.write(`${message(locale, 'invalidConfig')}\n`)
     process.exitCode = 3
+  } else if (messageText === 'tunnel_target_required') {
+    process.stderr.write(message(locale, 'tunnelTargetRequired') + '\n')
+    process.exitCode = 2
+  } else if (messageText === 'invalid_local_target') {
+    process.stderr.write(message(locale, 'invalidTunnelTarget') + '\n')
+    process.exitCode = 2
+  } else if (messageText === 'invalid_endpoint_id') {
+    process.stderr.write(message(locale, 'invalidTunnelEndpoint') + '\n')
+    process.exitCode = 2
   } else {
     const code = (error as NodeJS.ErrnoException)?.code
     process.stderr.write(`${message(locale, 'requestFailed')}: ${messageText}\n`)

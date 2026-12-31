@@ -175,6 +175,7 @@ function sanitizeEndpoint(ep: EndpointRecord, masterKey?: Buffer, previousMaster
     id: ep.id,
     name: ep.name,
     provider: ep.provider,
+    targetKind: ep.targetKind,
     proxyPath: `/w/${ep.id}`,
     targetUrl: ep.targetUrl,
     authType: ep.authType,
@@ -1415,7 +1416,10 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
     const body = await readJsonBody(c)
     const name = typeof body?.name === 'string' ? body.name.trim() : ''
     const provider = body?.provider as Provider
-    const targetUrl = typeof body?.targetUrl === 'string' ? body.targetUrl.trim() : ''
+    const targetKind = body?.targetKind === undefined ? 'http' : body.targetKind
+    const targetUrl = targetKind === 'cli_tunnel'
+      ? 'tunnel://cli'
+      : typeof body?.targetUrl === 'string' ? body.targetUrl.trim() : ''
     const mode = (body?.mode as EndpointMode | undefined) ?? 'safe'
     const driftPolicy = body?.driftPolicy === undefined ? 'hold' : body.driftPolicy
     const auth = parseAuthInput(body?.auth)
@@ -1426,13 +1430,14 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
         : 30
 
     if (!name || !VALID_PROVIDERS.has(provider) || !VALID_MODES.has(mode) || !auth ||
+        (targetKind !== 'http' && targetKind !== 'cli_tunnel') ||
         (driftPolicy !== 'hold' && driftPolicy !== 'deliver_original') ||
         (provider === 'standard_webhooks') !== (auth.type === 'standard_webhooks')) {
       return c.json({ error: 'invalid_endpoint' }, 400)
     }
-    const urlCheck = validateTargetUrlSyntax(targetUrl, config.urlPolicy)
-    if (!urlCheck.ok) {
-      return c.json({ error: urlCheck.reason }, 400)
+    if (targetKind === 'http') {
+      const urlCheck = validateTargetUrlSyntax(targetUrl, config.urlPolicy)
+      if (!urlCheck.ok) return c.json({ error: urlCheck.reason }, 400)
     }
     let goldenSchema: JsonSchema | null = null
     if (body?.goldenSchema !== undefined && body?.goldenSchema !== null) {
@@ -1455,6 +1460,7 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
         ownerId: c.var.userId,
         name,
         provider,
+        targetKind,
         targetUrl,
         authType: auth.type,
         authConfigEncrypted: encryptSecret(JSON.stringify(auth), masterKey),
@@ -1493,6 +1499,9 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
       patch.mode = body.mode as EndpointMode
     }
     if (typeof body.targetUrl === 'string') {
+      const existingEndpoint = await store.findEndpointForOwner(c.req.param('id'), c.var.userId)
+      if (!existingEndpoint) return c.json({ error: 'not_found' }, 404)
+      if (existingEndpoint.targetKind !== 'http') return c.json({ error: 'tunnel_target_is_configured_by_cli' }, 400)
       const check = validateTargetUrlSyntax(body.targetUrl.trim(), config.urlPolicy)
       if (!check.ok) return c.json({ error: check.reason }, 400)
       patch.targetUrl = body.targetUrl.trim()

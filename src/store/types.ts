@@ -4,6 +4,7 @@ import type { NewWebhookEvent, WebhookStore } from '../webhook/ingest.ts'
 import type { Locale } from '../locale.ts'
 
 export type EndpointMode = 'safe' | 'auto_heal'
+export type EndpointTargetKind = 'http' | 'cli_tunnel'
 
 export type EventStatus =
   | 'accepted'
@@ -87,6 +88,7 @@ export interface EndpointRecord {
   ownerId: string
   name: string
   provider: Provider
+  targetKind: EndpointTargetKind
   targetUrl: string
   authType: EndpointAuthConfig['type']
   authConfigEncrypted: string | null
@@ -167,6 +169,7 @@ export interface CreateEndpointInput {
   ownerId: string
   name: string
   provider: Provider
+  targetKind?: EndpointTargetKind
   targetUrl: string
   authType: EndpointAuthConfig['type']
   authConfigEncrypted: string

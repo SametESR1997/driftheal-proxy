@@ -88,6 +88,7 @@ const mapEndpoint = (row: Record<string, unknown>): EndpointRecord => ({
   ownerId: String(row.owner_id),
   name: String(row.name),
   provider: row.provider as EndpointRecord['provider'],
+  targetKind: row.target_kind === 'cli_tunnel' ? 'cli_tunnel' : 'http',
   targetUrl: String(row.target_url),
   authType: row.auth_type as EndpointRecord['authType'],
   authConfigEncrypted: (row.auth_config_encrypted as string | null) ?? null,
@@ -595,17 +596,18 @@ export class PostgresStore implements DriftHealStore {
       }
       const { rows } = await client.query(
         `INSERT INTO endpoints (
-           id, owner_id, name, provider, target_url, auth_type,
+           id, owner_id, name, provider, target_kind, target_url, auth_type,
            auth_config_encrypted, target_secret_encrypted, mode,
            golden_schema, mask_paths, retention_days, max_body_bytes, drift_policy
          )
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13,$14,$15)
          RETURNING *`,
         [
           id,
           input.ownerId,
           input.name,
           input.provider,
+          input.targetKind ?? 'http',
           input.targetUrl,
           input.authType,
           input.authConfigEncrypted,

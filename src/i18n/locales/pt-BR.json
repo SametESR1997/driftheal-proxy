@@ -335,5 +335,10 @@
   "ui.enter_authenticator_or_recovery_code": "Informe seu código do autenticador ou de recuperação.",
   "ui.authenticator_or_recovery_code_is_invalid": "O código do autenticador ou de recuperação é inválido.",
   "ui.authenticator_code_invalid": "O código do autenticador é inválido.",
-  "ui.rotate_recovery_codes": "Renovar códigos de recuperação"
+  "ui.rotate_recovery_codes": "Renovar códigos de recuperação",
+  "ui.delivery_mode": "Modo de entrega",
+  "ui.http_delivery": "Destino HTTP",
+  "ui.cli_tunnel": "Túnel da CLI",
+  "ui.cli_tunnel_local_target": "A CLI fornece um destino local ao abrir o túnel.",
+  "ui.cli_tunnel_command_help": "Execute este comando no dispositivo que consegue acessar seu serviço local:"
 }

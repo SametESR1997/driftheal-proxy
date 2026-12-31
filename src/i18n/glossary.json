@@ -134,5 +134,21 @@
     "ja": "スコープ",
     "fr": "permission",
     "es": "permiso"
+  },
+  "CLI tunnel": {
+    "en": "CLI tunnel",
+    "de": "CLI-Tunnel",
+    "pt-BR": "túnel da CLI",
+    "ja": "CLI トンネル",
+    "fr": "tunnel CLI",
+    "es": "túnel de CLI"
+  },
+  "loopback target": {
+    "en": "loopback target",
+    "de": "Loopback-Ziel",
+    "pt-BR": "destino de loopback",
+    "ja": "ループバック先",
+    "fr": "cible loopback",
+    "es": "destino de loopback"
   }
 }

@@ -335,5 +335,10 @@
   "ui.enter_authenticator_or_recovery_code": "Enter your authenticator or recovery code.",
   "ui.authenticator_or_recovery_code_is_invalid": "Authenticator or recovery code is invalid.",
   "ui.authenticator_code_invalid": "Authenticator code is invalid.",
-  "ui.rotate_recovery_codes": "Rotate recovery codes"
+  "ui.rotate_recovery_codes": "Rotate recovery codes",
+  "ui.delivery_mode": "Delivery mode",
+  "ui.http_delivery": "HTTP target",
+  "ui.cli_tunnel": "CLI tunnel",
+  "ui.cli_tunnel_local_target": "The CLI supplies a loopback target when the tunnel is opened.",
+  "ui.cli_tunnel_command_help": "Start this command on the machine that can reach your local service:"
 }

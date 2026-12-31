@@ -31,6 +31,7 @@ export interface Endpoint {
   id: string
   name: string
   provider: 'custom' | 'n8n' | 'make' | 'zapier' | 'shopify' | 'stripe' | 'standard_webhooks'
+  targetKind: 'http' | 'cli_tunnel'
   proxyPath: string
   targetUrl: string
   authType: string
@@ -172,6 +173,7 @@ export const api = {
   createEndpoint: (payload: {
     name: string
     provider: Endpoint['provider']
+    targetKind: Endpoint['targetKind']
     targetUrl: string
     mode: Endpoint['mode']
     auth: Record<string, unknown>
