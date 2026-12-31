@@ -151,7 +151,7 @@ function verifyStandardWebhooks(
 }
 
 export function safeEqual(a: string | Uint8Array, b: string | Uint8Array): boolean {
-  // Hash both sides to fixed 32-byte digests so timingSafeEqual never throws or leaks length.
+  // Hash both sides to ephemeral fixed-length operands for timingSafeEqual; never persist them as password hashes.
   const digestA = createHash('sha256').update(a).digest()
   const digestB = createHash('sha256').update(b).digest()
   return timingSafeEqual(digestA, digestB)
