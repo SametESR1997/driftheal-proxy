@@ -38,12 +38,19 @@ export interface UserRecord {
   erasedAtIso: string | null
   failOpenEnabled: boolean
   locale: Locale | null
+  totpSecretEncrypted: string | null
+  totpPendingSecretEncrypted: string | null
+  totpEnabledAtIso: string | null
+  totpLastCounter: number
 }
 
 export interface SessionRecord {
+  id: string
   tokenHash: string
   userId: string
   createdAtIso: string
+  lastSeenAtIso: string
+  deviceLabel: string
   expiresAtIso: string
 }
 
@@ -216,10 +223,19 @@ export interface DriftHealStore extends WebhookStore {
   updateUserFailOpenEnabled(userId: string, enabled: boolean): Promise<UserRecord | null>
   updateUserLocale(userId: string, locale: Locale): Promise<UserRecord | null>
 
-  createSession(input: { tokenHash: string; userId: string; expiresAtIso: string }): Promise<void>
+  createSession(input: { tokenHash: string; userId: string; expiresAtIso: string; createdAtIso?: string; deviceLabel?: string }): Promise<void>
   findSession(tokenHash: string, nowIso: string): Promise<SessionRecord | null>
   deleteSession(tokenHash: string): Promise<void>
+  listSessionsByUser(userId: string, nowIso: string): Promise<SessionRecord[]>
+  deleteSessionById(sessionId: string, userId: string): Promise<boolean>
+  deleteOtherSessions(userId: string, exceptTokenHash: string): Promise<number>
   deleteSessionsByUser(userId: string): Promise<void>
+
+  setPendingTotpSecret(userId: string, encryptedSecret: string): Promise<boolean>
+  enableTotp(userId: string, encryptedSecret: string, recoveryCodeHashes: string[], lastCounter: number, nowIso: string): Promise<boolean>
+  consumeTotpCounter(userId: string, counter: number, nowIso: string): Promise<boolean>
+  consumeTotpRecoveryCode(userId: string, codeHash: string, nowIso: string): Promise<boolean>
+  replaceTotpRecoveryCodes(userId: string, recoveryCodeHashes: string[], nowIso: string): Promise<boolean>
 
   createApiToken(input: {
     ownerId: string

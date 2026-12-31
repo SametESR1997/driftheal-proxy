@@ -228,6 +228,7 @@ if (maintenanceMode) {
     metricsToken,
     metrics: defaultMetrics,
     logger,
+    requireTotpMfa: true,
     checkReady: pgPool
       ? async () => {
           await pgPool.query('SELECT 1')

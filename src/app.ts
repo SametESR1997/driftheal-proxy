@@ -9,6 +9,7 @@ import { secureHeaders } from 'hono/secure-headers'
 import { timeout } from 'hono/timeout'
 import type { RuleSuggester } from './ai/suggest.ts'
 import { isCommonPassword } from './auth/password-policy.ts'
+import { createTotpUri, generateTotpSecret, matchTotpCounter } from './auth/totp.ts'
 import { verifyTurnstileToken, type TurnstileConfig } from './auth/turnstile.ts'
 import { translate, translatePlural } from './i18n.ts'
 import {
@@ -75,6 +76,25 @@ const VALID_EVENT_STATUSES = new Set<EventStatus>([
 ])
 
 const EVENT_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const RECOVERY_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+
+function createRecoveryCodes(): string[] {
+  return Array.from({ length: 10 }, () => {
+    const raw = [...randomBytes(12)].map((byte) => RECOVERY_ALPHABET[byte & 31]).join('')
+    return `${raw.slice(0, 4)}-${raw.slice(4, 8)}-${raw.slice(8)}`
+  })
+}
+
+function normalizeRecoveryCode(value: string): string | null {
+  const normalized = value.toUpperCase().replace(/[\s-]/g, '')
+  return /^[A-HJ-NP-Z2-9]{12}$/.test(normalized) ? normalized : null
+}
+
+function sessionDeviceLabel(userAgent: string): string {
+  const browser = /Edg\//.test(userAgent) ? 'Edge' : /Firefox\//.test(userAgent) ? 'Firefox' : /Chrome\//.test(userAgent) ? 'Chrome' : /Safari\//.test(userAgent) ? 'Safari' : 'Browser'
+  const platform = /Android/.test(userAgent) ? 'Android' : /iPhone|iPad|iPod/.test(userAgent) ? 'iOS' : /Windows/.test(userAgent) ? 'Windows' : /Mac OS X/.test(userAgent) ? 'macOS' : /Linux/.test(userAgent) ? 'Linux' : ''
+  return platform ? `${browser} on ${platform}` : browser
+}
 
 function encodeEventCursor(ownerId: string, receivedAtIso: string, id: string, key: Buffer): string {
   const payload = Buffer.from(JSON.stringify({ ownerId, receivedAtIso, id })).toString('base64url')
@@ -124,6 +144,7 @@ export interface AppConfig {
   metrics?: MetricsRegistry
   logger?: Logger
   maintenanceMode?: boolean
+  requireTotpMfa?: boolean
 }
 
 type AppEnv = {
@@ -133,6 +154,8 @@ type AppEnv = {
     sessionTokenHash: string
     authKind: 'session' | 'api_token'
     apiTokenScopes: ApiTokenScope[]
+    mfaEnabled: boolean
+    sessionId: string
   }
 }
 
@@ -310,8 +333,12 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
   const issueSession = async (c: Context<AppEnv>, userId: string) => {
     const token = generateSessionToken()
     const tokenHash = sha256Hex(token)
+    const createdAtIso = new Date(nowMs()).toISOString()
     const expiresAtIso = new Date(nowMs() + SESSION_TTL_MS).toISOString()
-    await store.createSession({ tokenHash, userId, expiresAtIso })
+    await store.createSession({
+      tokenHash, userId, createdAtIso, expiresAtIso,
+      deviceLabel: sessionDeviceLabel(c.req.header('user-agent') ?? ''),
+    })
     setCookie(c, sessionCookieName, token, {
       httpOnly: true,
       sameSite: 'Lax',
@@ -329,11 +356,35 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
       ...(userRef ? { meta: { userRef } } : {}),
     })
   }
+  const verifyUserMfa = async (
+    user: NonNullable<Awaited<ReturnType<DriftHealStore['findUserById']>>>,
+    value: string,
+    allowRecoveryCode: boolean,
+  ): Promise<boolean> => {
+    if (!user.totpEnabledAtIso || !user.totpSecretEncrypted) return false
+    if (/^\d{6}$/.test(value)) {
+      try {
+        const secret = decryptSecretWithKeyRing(user.totpSecretEncrypted, masterKey, previousMasterKeys)
+        const counter = matchTotpCounter(secret, value, nowMs())
+        return counter !== null && await store.consumeTotpCounter(user.id, counter, new Date(nowMs()).toISOString())
+      } catch {
+        return false
+      }
+    }
+    if (!allowRecoveryCode) return false
+    const recoveryCode = normalizeRecoveryCode(value)
+    if (!recoveryCode) return false
+    return store.consumeTotpRecoveryCode(
+      user.id, sha256Hex(`${user.id}:recovery:${recoveryCode}`), new Date(nowMs()).toISOString(),
+    )
+  }
   const authRateLimit = createRateLimiter({
     windowMs: 60_000,
     maxRequests: config.authRateLimitMax ?? 20,
     nowMs,
   })
+  const mfaRateLimit = createRateLimiter({ windowMs: 15 * 60_000, maxRequests: 10, nowMs })
+  const mfaSetupRateLimit = createRateLimiter({ windowMs: 15 * 60_000, maxRequests: 10, nowMs })
   const passwordResetRequestLimit = createRateLimiter({
     windowMs: 15 * 60_000,
     maxRequests: 3,
@@ -803,7 +854,7 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
     }
     await deleteBrowserSessions(c)
     await issueSession(c, user.id)
-    return c.json({ user: { id: user.id, name: user.name, email: user.email, failOpenEnabled: user.failOpenEnabled, locale: user.locale } }, 201)
+    return c.json({ user: { id: user.id, name: user.name, email: user.email, failOpenEnabled: user.failOpenEnabled, locale: user.locale, mfaEnabled: Boolean(user.totpEnabledAtIso) } }, 201)
   })
 
   api.post('/auth/login', async (c) => {
@@ -823,10 +874,43 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
       logLogin(c, 'failure', user ? sha256Hex(user.id) : loginUserRef(email))
       return c.json({ error: 'invalid_credentials' }, 401)
     }
+    if (user.totpEnabledAtIso) {
+      const mfaLimit = mfaRateLimit('totp_login', user.id)
+      if (!mfaLimit.allowed) {
+        c.header('Retry-After', String(mfaLimit.retryAfterSec))
+        return c.json({ error: 'rate_limited' }, 429)
+      }
+      const mfaCode = typeof body?.mfaCode === 'string' ? body.mfaCode.trim() : ''
+      if (!mfaCode) {
+        logLogin(c, 'failure', sha256Hex(user.id))
+        return c.json({ error: 'mfa_required' }, 401)
+      }
+      let mfaValid = false
+      if (/^\d{6}$/.test(mfaCode) && user.totpSecretEncrypted) {
+        try {
+          const secret = decryptSecretWithKeyRing(user.totpSecretEncrypted, masterKey, previousMasterKeys)
+          const counter = matchTotpCounter(secret, mfaCode, nowMs())
+          mfaValid = counter !== null && await store.consumeTotpCounter(user.id, counter, new Date(nowMs()).toISOString())
+        } catch {
+          mfaValid = false
+        }
+      } else {
+        const recoveryCode = normalizeRecoveryCode(mfaCode)
+        if (recoveryCode) {
+          mfaValid = await store.consumeTotpRecoveryCode(
+            user.id, sha256Hex(`${user.id}:recovery:${recoveryCode}`), new Date(nowMs()).toISOString(),
+          )
+        }
+      }
+      if (!mfaValid) {
+        logLogin(c, 'failure', sha256Hex(user.id))
+        return c.json({ error: 'invalid_mfa_code' }, 401)
+      }
+    }
     await deleteBrowserSessions(c)
     await issueSession(c, user.id)
     logLogin(c, 'success', sha256Hex(user.id))
-    return c.json({ user: { id: user.id, name: user.name, email: user.email, failOpenEnabled: user.failOpenEnabled, locale: user.locale } })
+    return c.json({ user: { id: user.id, name: user.name, email: user.email, failOpenEnabled: user.failOpenEnabled, locale: user.locale, mfaEnabled: Boolean(user.totpEnabledAtIso) } })
   })
 
   api.post('/auth/forgot-password', async (c) => {
@@ -956,6 +1040,8 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
       c.set('sessionTokenHash', '')
       c.set('authKind', 'api_token')
       c.set('apiTokenScopes', apiToken.scopes)
+      c.set('mfaEnabled', Boolean(user.totpEnabledAtIso))
+      c.set('sessionId', '')
       const path = c.req.path.replace(/^\/api/, '')
       const method = c.req.method.toUpperCase()
       let requiredScope: ApiTokenScope | null = null
@@ -989,6 +1075,15 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
     c.set('sessionTokenHash', tokenHash)
     c.set('authKind', 'session')
     c.set('apiTokenScopes', [...API_TOKEN_SCOPES])
+    c.set('mfaEnabled', Boolean(user.totpEnabledAtIso))
+    c.set('sessionId', session.id)
+    const path = c.req.path.replace(/^\/api/, '')
+    if (config.requireTotpMfa && !user.totpEnabledAtIso && ![
+      '/auth/me', '/auth/logout', '/auth/mfa/totp/setup', '/auth/mfa/totp/enable',
+    ].includes(path)) {
+      c.header('Cache-Control', 'no-store')
+      return c.json({ error: 'mfa_setup_required' }, 403)
+    }
     await next()
     return
   })
@@ -1049,6 +1144,160 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
       resourceType: 'api_token', resourceId: tokenId,
     })
     return c.json({ status: 'revoked' })
+  })
+
+  api.post('/auth/mfa/totp/setup', async (c) => {
+    if (c.var.authKind !== 'session') return c.json({ error: 'session_auth_required' }, 403)
+    const limit = mfaSetupRateLimit('totp_setup', c.var.userId)
+    if (!limit.allowed) {
+      c.header('Retry-After', String(limit.retryAfterSec))
+      return c.json({ error: 'rate_limited' }, 429)
+    }
+    const user = await store.findUserById(c.var.userId)
+    if (!user || user.erasedAtIso) return c.json({ error: 'unauthorized' }, 401)
+    if (user.totpEnabledAtIso) return c.json({ error: 'mfa_already_enabled' }, 409)
+    const secret = generateTotpSecret()
+    const encryptedSecret = encryptSecret(secret, masterKey)
+    if (!await store.setPendingTotpSecret(user.id, encryptedSecret)) {
+      return c.json({ error: 'mfa_setup_unavailable' }, 409)
+    }
+    c.header('Cache-Control', 'no-store')
+    return c.json({ secret, otpauthUri: createTotpUri(secret, user.email ?? user.id) })
+  })
+
+  api.post('/auth/mfa/totp/enable', async (c) => {
+    if (c.var.authKind !== 'session') return c.json({ error: 'session_auth_required' }, 403)
+    const body = await readJsonBody(c)
+    const currentPassword = typeof body?.currentPassword === 'string' ? body.currentPassword : ''
+    const code = typeof body?.code === 'string' ? body.code.trim() : ''
+    const user = await store.findUserById(c.var.userId)
+    if (!user || user.erasedAtIso || !user.passwordHash || user.totpEnabledAtIso) {
+      return c.json({ error: user?.totpEnabledAtIso ? 'mfa_already_enabled' : 'unauthorized' }, user?.totpEnabledAtIso ? 409 : 401)
+    }
+    if (!currentPassword || currentPassword.length > 256 || !(await verifyPassword(currentPassword, user.passwordHash))) {
+      return c.json({ error: 'invalid_current_password' }, 401)
+    }
+    const limit = mfaRateLimit('totp_enable', user.id)
+    if (!limit.allowed) {
+      c.header('Retry-After', String(limit.retryAfterSec))
+      return c.json({ error: 'rate_limited' }, 429)
+    }
+    if (!user.totpPendingSecretEncrypted) return c.json({ error: 'mfa_setup_required' }, 409)
+    let secret: string
+    try {
+      secret = decryptSecretWithKeyRing(user.totpPendingSecretEncrypted, masterKey, previousMasterKeys)
+    } catch {
+      return c.json({ error: 'mfa_setup_unavailable' }, 409)
+    }
+    const acceptedCounter = matchTotpCounter(secret, code, nowMs())
+    if (acceptedCounter === null) return c.json({ error: 'invalid_mfa_code' }, 401)
+    const recoveryCodes = createRecoveryCodes()
+    const hashes = recoveryCodes.map((value) => sha256Hex(`${user.id}:recovery:${normalizeRecoveryCode(value)}`))
+    const enabledAtIso = new Date(nowMs()).toISOString()
+    const enabled = await store.enableTotp(user.id, user.totpPendingSecretEncrypted, hashes, acceptedCounter, enabledAtIso)
+    if (!enabled) return c.json({ error: 'mfa_setup_unavailable' }, 409)
+    await store.recordAudit({
+      userRef: sha256Hex(user.id), action: 'auth.mfa_totp_enabled',
+      resourceType: 'user', resourceId: sha256Hex(user.id),
+    })
+    logger.info({
+      component: 'auth', operation: 'mfa_totp_enable', requestId: c.get('requestId'),
+      outcome: 'success', meta: { userRef: sha256Hex(user.id) },
+    })
+    c.header('Cache-Control', 'no-store')
+    return c.json({ mfaEnabled: true, recoveryCodes })
+  })
+
+  api.post('/auth/mfa/totp/recovery-codes/rotate', async (c) => {
+    if (c.var.authKind !== 'session' || !c.var.mfaEnabled) return c.json({ error: 'mfa_required' }, 403)
+    const body = await readJsonBody(c)
+    const currentPassword = typeof body?.currentPassword === 'string' ? body.currentPassword : ''
+    const code = typeof body?.totpCode === 'string' ? body.totpCode.trim() : ''
+    const user = await store.findUserById(c.var.userId)
+    if (!user || user.erasedAtIso || !user.passwordHash) return c.json({ error: 'unauthorized' }, 401)
+    if (!currentPassword || currentPassword.length > 256 || !(await verifyPassword(currentPassword, user.passwordHash))) {
+      return c.json({ error: 'invalid_current_password' }, 401)
+    }
+    const limit = mfaRateLimit('totp_recovery_rotate', user.id)
+    if (!limit.allowed) {
+      c.header('Retry-After', String(limit.retryAfterSec))
+      return c.json({ error: 'rate_limited' }, 429)
+    }
+    if (!/^\d{6}$/.test(code) || !await verifyUserMfa(user, code, false)) {
+      return c.json({ error: 'invalid_mfa_code' }, 401)
+    }
+    const recoveryCodes = createRecoveryCodes()
+    const hashes = recoveryCodes.map((value) => sha256Hex(`${user.id}:recovery:${normalizeRecoveryCode(value)}`))
+    if (!await store.replaceTotpRecoveryCodes(user.id, hashes, new Date(nowMs()).toISOString())) {
+      return c.json({ error: 'mfa_setup_unavailable' }, 409)
+    }
+    await store.recordAudit({
+      userRef: sha256Hex(user.id), action: 'auth.mfa_recovery_codes_rotated',
+      resourceType: 'user', resourceId: sha256Hex(user.id),
+    })
+    c.header('Cache-Control', 'no-store')
+    return c.json({ recoveryCodes })
+  })
+
+  api.get('/auth/sessions', async (c) => {
+    const sessions = await store.listSessionsByUser(c.var.userId, new Date(nowMs()).toISOString())
+    return c.json({ sessions: sessions.map((session) => ({
+      id: session.id, createdAtIso: session.createdAtIso, lastSeenAtIso: session.lastSeenAtIso,
+      deviceLabel: session.deviceLabel, absoluteExpiryIso: session.expiresAtIso,
+      current: session.id === c.var.sessionId,
+    })) })
+  })
+
+  api.delete('/auth/sessions/:id', async (c) => {
+    const body = await readJsonBody(c)
+    const currentPassword = typeof body?.currentPassword === 'string' ? body.currentPassword : ''
+    const mfaCode = typeof body?.mfaCode === 'string' ? body.mfaCode.trim() : ''
+    const user = await store.findUserById(c.var.userId)
+    if (!user || user.erasedAtIso || !user.passwordHash) return c.json({ error: 'unauthorized' }, 401)
+    if (!currentPassword || currentPassword.length > 256 || !(await verifyPassword(currentPassword, user.passwordHash))) {
+      return c.json({ error: 'invalid_current_password' }, 401)
+    }
+    const limit = mfaRateLimit('session_revoke', user.id)
+    if (!limit.allowed) {
+      c.header('Retry-After', String(limit.retryAfterSec))
+      return c.json({ error: 'rate_limited' }, 429)
+    }
+    if (user.totpEnabledAtIso && !await verifyUserMfa(user, mfaCode, true)) {
+      return c.json({ error: mfaCode ? 'invalid_mfa_code' : 'mfa_required' }, 401)
+    }
+    if (c.req.param('id') === c.var.sessionId) return c.json({ error: 'current_session' }, 409)
+    const revoked = await store.deleteSessionById(c.req.param('id'), c.var.userId)
+    if (!revoked) return c.json({ error: 'not_found' }, 404)
+    await store.recordAudit({
+      userRef: sha256Hex(user.id), action: 'auth.session_revoked',
+      resourceType: 'session', resourceId: c.req.param('id'),
+    })
+    return c.json({ status: 'revoked' })
+  })
+
+  api.post('/auth/sessions/revoke-others', async (c) => {
+    const body = await readJsonBody(c)
+    const currentPassword = typeof body?.currentPassword === 'string' ? body.currentPassword : ''
+    const mfaCode = typeof body?.mfaCode === 'string' ? body.mfaCode.trim() : ''
+    const user = await store.findUserById(c.var.userId)
+    if (!user || user.erasedAtIso || !user.passwordHash) return c.json({ error: 'unauthorized' }, 401)
+    if (!currentPassword || currentPassword.length > 256 || !(await verifyPassword(currentPassword, user.passwordHash))) {
+      return c.json({ error: 'invalid_current_password' }, 401)
+    }
+    const limit = mfaRateLimit('sessions_revoke_others', user.id)
+    if (!limit.allowed) {
+      c.header('Retry-After', String(limit.retryAfterSec))
+      return c.json({ error: 'rate_limited' }, 429)
+    }
+    if (user.totpEnabledAtIso && !await verifyUserMfa(user, mfaCode, true)) {
+      return c.json({ error: mfaCode ? 'invalid_mfa_code' : 'mfa_required' }, 401)
+    }
+    const revokedCount = await store.deleteOtherSessions(user.id, c.var.sessionTokenHash)
+    await store.recordAudit({
+      userRef: sha256Hex(user.id), action: 'auth.other_sessions_revoked',
+      resourceType: 'user', resourceId: sha256Hex(user.id), metadata: { revokedCount },
+    })
+    return c.json({ revokedCount })
   })
 
   api.post('/auth/change-password', async (c) => {
@@ -1125,13 +1374,13 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
       resourceId: c.var.userId,
       metadata: { locale: updated.locale },
     })
-    return c.json({ user: { id: updated.id, name: updated.name, email: updated.email, failOpenEnabled: updated.failOpenEnabled, locale: updated.locale } })
+    return c.json({ user: { id: updated.id, name: updated.name, email: updated.email, failOpenEnabled: updated.failOpenEnabled, locale: updated.locale, mfaEnabled: Boolean(updated.totpEnabledAtIso) } })
   })
 
   api.get('/auth/me', async (c) => {
     const user = await store.findUserById(c.var.userId)
     if (!user || user.erasedAtIso) return c.json({ error: 'unauthorized' }, 401)
-    return c.json({ user: { id: user.id, name: user.name, email: user.email, failOpenEnabled: user.failOpenEnabled, locale: user.locale } })
+    return c.json({ user: { id: user.id, name: user.name, email: user.email, failOpenEnabled: user.failOpenEnabled, locale: user.locale, mfaEnabled: Boolean(user.totpEnabledAtIso) } })
   })
 
   api.delete('/privacy/account', async (c) => {

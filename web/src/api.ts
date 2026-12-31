@@ -4,6 +4,16 @@ export interface User {
   email: string
   failOpenEnabled: boolean
   locale: 'en' | 'de' | 'pt-BR' | 'ja' | 'fr' | 'es' | null
+  mfaEnabled: boolean
+}
+
+export interface SessionSummary {
+  id: string
+  createdAtIso: string
+  lastSeenAtIso: string
+  deviceLabel: string
+  absoluteExpiryIso: string
+  current: boolean
 }
 
 export type ApiTokenScope = 'endpoints:read' | 'endpoints:write' | 'events:read' | 'events:replay' | 'rules:read' | 'rules:write' | 'tunnels:open'
@@ -120,7 +130,7 @@ export const api = {
     turnstileToken?: string
   }) =>
     request<{ user: User }>('/api/auth/register', { method: 'POST', body: JSON.stringify(payload) }),
-  login: (payload: { email: string; password: string; turnstileToken?: string }) =>
+  login: (payload: { email: string; password: string; mfaCode?: string; turnstileToken?: string }) =>
     request<{ user: User }>('/api/auth/login', { method: 'POST', body: JSON.stringify(payload) }),
   forgotPassword: (payload: { email: string; turnstileToken?: string }) =>
     request<{ status: string }>('/api/auth/forgot-password', {
@@ -146,6 +156,16 @@ export const api = {
   createApiToken: (payload: { scopes: ApiTokenScope[]; expiresInDays: number }) =>
     request<{ token: string; apiToken: Omit<ApiTokenSummary, 'lastUsedAtIso' | 'revokedAtIso'> }>('/api/auth/tokens', { method: 'POST', body: JSON.stringify(payload) }),
   revokeApiToken: (id: string) => request<{ status: string }>(`/api/auth/tokens/${id}`, { method: 'DELETE' }),
+  startTotpSetup: () => request<{ secret: string; otpauthUri: string }>('/api/auth/mfa/totp/setup', { method: 'POST' }),
+  enableTotp: (payload: { currentPassword: string; code: string }) =>
+    request<{ mfaEnabled: boolean; recoveryCodes: string[] }>('/api/auth/mfa/totp/enable', { method: 'POST', body: JSON.stringify(payload) }),
+  rotateTotpRecoveryCodes: (payload: { currentPassword: string; totpCode: string }) =>
+    request<{ recoveryCodes: string[] }>('/api/auth/mfa/totp/recovery-codes/rotate', { method: 'POST', body: JSON.stringify(payload) }),
+  listSessions: () => request<{ sessions: SessionSummary[] }>('/api/auth/sessions'),
+  revokeSession: (id: string, payload: { currentPassword: string; mfaCode: string }) =>
+    request<{ status: string }>(`/api/auth/sessions/${id}`, { method: 'DELETE', body: JSON.stringify(payload) }),
+  revokeOtherSessions: (payload: { currentPassword: string; mfaCode: string }) =>
+    request<{ revokedCount: number }>('/api/auth/sessions/revoke-others', { method: 'POST', body: JSON.stringify(payload) }),
   logout: () => request<{ status: string }>('/api/auth/logout', { method: 'POST' }),
 
   listEndpoints: () => request<{ endpoints: Endpoint[] }>('/api/endpoints'),

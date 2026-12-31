@@ -55,6 +55,20 @@ const mapUser = (row: Record<string, unknown>): UserRecord => ({
   erasedAtIso: row.erased_at ? new Date(row.erased_at as string | Date).toISOString() : null,
   failOpenEnabled: row.fail_open_enabled === undefined ? true : Boolean(row.fail_open_enabled),
   locale: isLocale(row.locale) ? row.locale : null,
+  totpSecretEncrypted: (row.totp_secret_encrypted as string | null) ?? null,
+  totpPendingSecretEncrypted: (row.totp_pending_secret_encrypted as string | null) ?? null,
+  totpEnabledAtIso: row.totp_enabled_at ? new Date(row.totp_enabled_at as string | Date).toISOString() : null,
+  totpLastCounter: Number(row.totp_last_counter ?? -1),
+})
+
+const mapSession = (row: Record<string, unknown>): SessionRecord => ({
+  id: String(row.session_id),
+  tokenHash: String(row.token_hash),
+  userId: String(row.user_id),
+  createdAtIso: new Date(row.created_at as string | Date).toISOString(),
+  lastSeenAtIso: new Date(row.last_seen_at as string | Date).toISOString(),
+  deviceLabel: String(row.device_label ?? 'Unknown device'),
+  expiresAtIso: new Date(row.expires_at as string | Date).toISOString(),
 })
 
 const mapApiToken = (row: Record<string, unknown>): ApiTokenRecord => ({
@@ -283,35 +297,128 @@ export class PostgresStore implements DriftHealStore {
     return rows[0] ? mapUser(rows[0]) : null
   }
 
-  async createSession(input: { tokenHash: string; userId: string; expiresAtIso: string }): Promise<void> {
+  async createSession(input: { tokenHash: string; userId: string; expiresAtIso: string; createdAtIso?: string; deviceLabel?: string }): Promise<void> {
     await this.pool.query(
-      `INSERT INTO sessions (token_hash, user_id, expires_at) VALUES ($1, $2, $3)`,
-      [input.tokenHash, input.userId, input.expiresAtIso],
+      `INSERT INTO sessions (token_hash, user_id, created_at, last_seen_at, expires_at, device_label)
+       VALUES ($1, $2, $3::timestamptz, $3::timestamptz, $4::timestamptz, $5)`,
+      [input.tokenHash, input.userId, input.createdAtIso ?? new Date().toISOString(), input.expiresAtIso, input.deviceLabel ?? 'Unknown device'],
     )
   }
 
   async findSession(tokenHash: string, nowIso: string): Promise<SessionRecord | null> {
     const { rows } = await this.pool.query(
-      `SELECT * FROM sessions WHERE token_hash = $1 AND expires_at > $2 LIMIT 1`,
+      `UPDATE sessions SET last_seen_at = $2::timestamptz
+       WHERE token_hash = $1 AND expires_at > $2::timestamptz
+         AND last_seen_at > $2::timestamptz - interval '60 minutes'
+       RETURNING *`,
       [tokenHash, nowIso],
     )
     if (!rows[0]) return null
-    return {
-      tokenHash: String(rows[0].token_hash),
-      userId: String(rows[0].user_id),
-      createdAtIso: new Date(rows[0].created_at as string | Date).toISOString(),
-      expiresAtIso: new Date(rows[0].expires_at as string | Date).toISOString(),
-    }
+    return mapSession(rows[0])
   }
 
   async deleteSession(tokenHash: string): Promise<void> {
     await this.pool.query(`DELETE FROM sessions WHERE token_hash = $1`, [tokenHash])
   }
 
+  async listSessionsByUser(userId: string, nowIso: string): Promise<SessionRecord[]> {
+    if (!isUuid(userId)) return []
+    const { rows } = await this.pool.query(
+      `SELECT * FROM sessions WHERE user_id = $1 AND expires_at > $2::timestamptz
+       AND last_seen_at > $2::timestamptz - interval '60 minutes'
+       ORDER BY last_seen_at DESC`,
+      [userId, nowIso],
+    )
+    return rows.map(mapSession)
+  }
+
+  async deleteSessionById(sessionId: string, userId: string): Promise<boolean> {
+    if (!isUuid(sessionId) || !isUuid(userId)) return false
+    const { rowCount } = await this.pool.query(
+      `DELETE FROM sessions WHERE session_id = $1 AND user_id = $2`, [sessionId, userId],
+    )
+    return (rowCount ?? 0) > 0
+  }
+
+  async deleteOtherSessions(userId: string, exceptTokenHash: string): Promise<number> {
+    if (!isUuid(userId)) return 0
+    const { rowCount } = await this.pool.query(
+      `DELETE FROM sessions WHERE user_id = $1 AND token_hash <> $2`, [userId, exceptTokenHash],
+    )
+    return rowCount ?? 0
+  }
+
   async deleteSessionsByUser(userId: string): Promise<void> {
     if (!isUuid(userId)) return
     await this.pool.query(`DELETE FROM sessions WHERE user_id = $1`, [userId])
     await this.pool.query(`DELETE FROM api_tokens WHERE owner_id = $1`, [userId])
+  }
+
+  async setPendingTotpSecret(userId: string, encryptedSecret: string): Promise<boolean> {
+    if (!isUuid(userId)) return false
+    const { rowCount } = await this.pool.query(
+      `UPDATE users SET totp_pending_secret_encrypted = $2
+       WHERE id = $1 AND erased_at IS NULL AND totp_enabled_at IS NULL`, [userId, encryptedSecret],
+    )
+    return (rowCount ?? 0) > 0
+  }
+
+  async enableTotp(userId: string, encryptedSecret: string, recoveryCodeHashes: string[], lastCounter: number, nowIso: string): Promise<boolean> {
+    if (!isUuid(userId) || recoveryCodeHashes.length !== 10 || !Number.isSafeInteger(lastCounter) || lastCounter < 0) return false
+    return this.withTransaction(async (client) => {
+      const { rowCount } = await client.query(
+        `UPDATE users SET totp_secret_encrypted = $2, totp_pending_secret_encrypted = NULL,
+           totp_enabled_at = $3::timestamptz, totp_last_counter = $4
+         WHERE id = $1 AND erased_at IS NULL AND totp_enabled_at IS NULL
+           AND totp_pending_secret_encrypted = $2`, [userId, encryptedSecret, nowIso, lastCounter],
+      )
+      if (!rowCount) return false
+      await client.query(`DELETE FROM totp_recovery_codes WHERE user_id = $1`, [userId])
+      for (const codeHash of recoveryCodeHashes) {
+        await client.query(
+          `INSERT INTO totp_recovery_codes (user_id, code_hash, created_at) VALUES ($1,$2,$3::timestamptz)`,
+          [userId, codeHash, nowIso],
+        )
+      }
+      return true
+    })
+  }
+
+  async consumeTotpCounter(userId: string, counter: number, _nowIso: string): Promise<boolean> {
+    if (!isUuid(userId) || !Number.isSafeInteger(counter) || counter < 0) return false
+    const { rowCount } = await this.pool.query(
+      `UPDATE users SET totp_last_counter = $2
+       WHERE id = $1 AND erased_at IS NULL AND totp_enabled_at IS NOT NULL
+         AND totp_last_counter < $2`, [userId, counter],
+    )
+    return (rowCount ?? 0) > 0
+  }
+
+  async consumeTotpRecoveryCode(userId: string, codeHash: string, nowIso: string): Promise<boolean> {
+    if (!isUuid(userId)) return false
+    const { rowCount } = await this.pool.query(
+      `UPDATE totp_recovery_codes SET used_at = $3::timestamptz
+       WHERE user_id = $1 AND code_hash = $2 AND used_at IS NULL`, [userId, codeHash, nowIso],
+    )
+    return (rowCount ?? 0) > 0
+  }
+
+  async replaceTotpRecoveryCodes(userId: string, recoveryCodeHashes: string[], nowIso: string): Promise<boolean> {
+    if (!isUuid(userId) || recoveryCodeHashes.length !== 10) return false
+    return this.withTransaction(async (client) => {
+      const user = await client.query(
+        `SELECT id FROM users WHERE id = $1 AND erased_at IS NULL AND totp_enabled_at IS NOT NULL FOR UPDATE`, [userId],
+      )
+      if (!user.rowCount) return false
+      await client.query(`DELETE FROM totp_recovery_codes WHERE user_id = $1`, [userId])
+      for (const codeHash of recoveryCodeHashes) {
+        await client.query(
+          `INSERT INTO totp_recovery_codes (user_id, code_hash, created_at) VALUES ($1,$2,$3::timestamptz)`,
+          [userId, codeHash, nowIso],
+        )
+      }
+      return true
+    })
   }
 
   async createApiToken(input: {
@@ -1244,7 +1351,8 @@ export class PostgresStore implements DriftHealStore {
 
   async purgeExpiredSessions(nowIso: string): Promise<number> {
     const res = await this.pool.query(
-      `DELETE FROM sessions WHERE expires_at <= $1::timestamptz`,
+      `DELETE FROM sessions WHERE expires_at <= $1::timestamptz
+       OR last_seen_at <= $1::timestamptz - interval '60 minutes'`,
       [nowIso],
     )
     return res.rowCount ?? 0
@@ -1255,13 +1363,16 @@ export class PostgresStore implements DriftHealStore {
     return this.withTransaction(async (client) => {
       const userRes = await client.query(
         `UPDATE users
-         SET email = NULL, name = NULL, password_hash = NULL, erased_at = $2::timestamptz
+         SET email = NULL, name = NULL, password_hash = NULL,
+             totp_secret_encrypted = NULL, totp_pending_secret_encrypted = NULL,
+             totp_enabled_at = NULL, erased_at = $2::timestamptz
          WHERE id = $1 AND erased_at IS NULL`,
         [userId, nowIso],
       )
       if (!userRes.rowCount) return false
       await client.query(`DELETE FROM sessions WHERE user_id = $1`, [userId])
       await client.query(`DELETE FROM api_tokens WHERE owner_id = $1`, [userId])
+      await client.query(`DELETE FROM totp_recovery_codes WHERE user_id = $1`, [userId])
       await client.query(`DELETE FROM password_reset_codes WHERE user_id = $1`, [userId])
       await client.query(
         `UPDATE endpoints

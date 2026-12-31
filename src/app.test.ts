@@ -8,6 +8,7 @@ import { encryptSecret, generateMasterKey, sha256Hex } from './crypto/secrets.ts
 import { normalizeDatabaseUrl } from './db/config.ts'
 import { MemoryStore } from './store/memory.ts'
 import { verifyShopifyHmac, verifyStripeSignature } from './webhook/auth.ts'
+import { totpCodeForTest } from './auth/totp.ts'
 
 function extractSessionCookie(res: Response): string {
   const raw = res.headers.get('set-cookie') ?? ''
@@ -17,6 +18,125 @@ function extractSessionCookie(res: Response): string {
 }
 
 describe('Hono app integration', () => {
+  it('requires TOTP enrollment, verifies TOTP and single-use recovery codes, and manages sessions', async () => {
+    const store = new MemoryStore()
+    let nowMs = 1_800_000_000_000
+    let sentResetCode = ''
+    const app = createApp({
+      store,
+      masterKey: generateMasterKey(),
+      nowMs: () => nowMs,
+      requireTotpMfa: true,
+      sendPasswordResetEmail: async ({ code }) => { sentResetCode = code; return true },
+    })
+    const registration = await app.request('/api/auth/register', {
+      method: 'POST', headers: { 'content-type': 'application/json', 'user-agent': 'Firefox/120 Android' },
+      body: JSON.stringify({ name: 'MFA User', email: 'mfa@example.com', password: 'Maple-Quartz!47', confirmPassword: 'Maple-Quartz!47' }),
+    })
+    assert.equal(registration.status, 201)
+    const cookie = extractSessionCookie(registration)
+    const blocked = await app.request('/api/endpoints', { headers: { cookie } })
+    assert.equal(blocked.status, 403)
+    assert.deepEqual(await blocked.json(), { error: 'mfa_setup_required' })
+
+    const setup = await app.request('/api/auth/mfa/totp/setup', { method: 'POST', headers: { cookie } })
+    assert.equal(setup.status, 200)
+    const { secret } = await setup.json() as { secret: string; otpauthUri: string }
+    const invalidEnable = await app.request('/api/auth/mfa/totp/enable', {
+      method: 'POST', headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ currentPassword: 'Maple-Quartz!47', code: '000000' }),
+    })
+    assert.equal(invalidEnable.status, 401)
+    assert.equal((await invalidEnable.json() as { error: string }).error, 'invalid_mfa_code')
+
+    const enable = await app.request('/api/auth/mfa/totp/enable', {
+      method: 'POST', headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ currentPassword: 'Maple-Quartz!47', code: totpCodeForTest(secret, nowMs) }),
+    })
+    assert.equal(enable.status, 200)
+    const recoveryCodes = (await enable.json() as { recoveryCodes: string[] }).recoveryCodes
+    assert.equal(recoveryCodes.length, 10)
+    assert.equal(new Set(recoveryCodes).size, 10)
+    assert.equal((await app.request('/api/endpoints', { headers: { cookie } })).status, 200)
+
+    const mfaRequired = await app.request('/api/auth/login', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'mfa@example.com', password: 'Maple-Quartz!47' }),
+    })
+    assert.equal(mfaRequired.status, 401)
+    assert.equal((await mfaRequired.json() as { error: string }).error, 'mfa_required')
+
+    const replayedTotpLogin = await app.request('/api/auth/login', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'mfa@example.com', password: 'Maple-Quartz!47', mfaCode: totpCodeForTest(secret, nowMs) }),
+    })
+    assert.equal(replayedTotpLogin.status, 401)
+    assert.equal((await replayedTotpLogin.json() as { error: string }).error, 'invalid_mfa_code')
+    nowMs += 30_000
+
+    const recoveryLogin = await app.request('/api/auth/login', {
+      method: 'POST', headers: { 'content-type': 'application/json', 'user-agent': 'Firefox/120 Android' },
+      body: JSON.stringify({ email: 'mfa@example.com', password: 'Maple-Quartz!47', mfaCode: recoveryCodes[0] }),
+    })
+    assert.equal(recoveryLogin.status, 200)
+    const recoveryCookie = extractSessionCookie(recoveryLogin)
+    const replayedRecoveryLogin = await app.request('/api/auth/login', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'mfa@example.com', password: 'Maple-Quartz!47', mfaCode: recoveryCodes[0] }),
+    })
+    assert.equal(replayedRecoveryLogin.status, 401)
+    assert.equal((await replayedRecoveryLogin.json() as { error: string }).error, 'invalid_mfa_code')
+
+    const sessionsRes = await app.request('/api/auth/sessions', { headers: { cookie: recoveryCookie } })
+    const sessions = (await sessionsRes.json() as { sessions: Array<{ id: string; current: boolean; deviceLabel: string }> }).sessions
+    assert.ok(sessions.length >= 2)
+    assert.equal(sessions.filter((session) => session.current).length, 1)
+    assert.ok(sessions.every((session) => session.deviceLabel === 'Firefox on Android'))
+    const current = sessions.find((session) => session.current)!
+    const revokeCurrent = await app.request(`/api/auth/sessions/${current.id}`, {
+      method: 'DELETE', headers: { cookie: recoveryCookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ currentPassword: 'Maple-Quartz!47', mfaCode: recoveryCodes[1] }),
+    })
+    assert.equal(revokeCurrent.status, 409)
+    const revokedOthers = await app.request('/api/auth/sessions/revoke-others', {
+      method: 'POST', headers: { cookie: recoveryCookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ currentPassword: 'Maple-Quartz!47', mfaCode: recoveryCodes[2] }),
+    })
+    assert.equal(revokedOthers.status, 200)
+    assert.ok(((await revokedOthers.json()) as { revokedCount: number }).revokedCount >= 1)
+    const onlyCurrent = await app.request('/api/auth/sessions', { headers: { cookie: recoveryCookie } })
+    assert.equal(((await onlyCurrent.json()) as { sessions: unknown[] }).sessions.length, 1)
+
+    const requestedReset = await app.request('/api/auth/forgot-password', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'mfa@example.com' }),
+    })
+    assert.equal(requestedReset.status, 200)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    assert.match(sentResetCode, /^\d{6}$/)
+    const reset = await app.request('/api/auth/reset-password', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        email: 'mfa@example.com', code: sentResetCode,
+        password: 'Cedar-Quartz!82', confirmPassword: 'Cedar-Quartz!82',
+      }),
+    })
+    assert.equal(reset.status, 200)
+    assert.equal((await store.findUserByEmail('mfa@example.com'))?.totpEnabledAtIso === null, false)
+    const mfaStillRequired = await app.request('/api/auth/login', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'mfa@example.com', password: 'Cedar-Quartz!82' }),
+    })
+    assert.equal((await mfaStillRequired.json() as { error: string }).error, 'mfa_required')
+    const loginWithRecovery = await app.request('/api/auth/login', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        email: 'mfa@example.com', password: 'Cedar-Quartz!82', mfaCode: recoveryCodes[3],
+      }),
+    })
+    assert.equal(loginWithRecovery.status, 200)
+  })
+
   it('issues one-time scoped API tokens, enforces scopes, and revokes tokens', async () => {
     const store = new MemoryStore()
     const app = createApp({ store, masterKey: generateMasterKey() })
@@ -153,17 +273,26 @@ describe('Hono app integration', () => {
     await store.createSession({
       tokenHash: sha256Hex('expired-session'),
       userId: user.id,
+      createdAtIso: '2026-12-28T00:00:00.000Z',
       expiresAtIso: '2026-12-29T00:00:00.000Z',
+    })
+    await store.createSession({
+      tokenHash: sha256Hex('idle-session'),
+      userId: user.id,
+      createdAtIso: '2026-12-30T00:00:00.000Z',
+      expiresAtIso: '2027-01-02T00:00:00.000Z',
     })
     await store.createSession({
       tokenHash: sha256Hex('live-session'),
       userId: user.id,
+      createdAtIso: '2026-12-30T00:30:00.000Z',
       expiresAtIso: '2027-01-02T00:00:00.000Z',
     })
 
-    assert.equal(await store.purgeExpiredSessions('2026-12-30T00:00:00.000Z'), 1)
-    assert.equal(await store.findSession(sha256Hex('expired-session'), '2026-12-30T00:00:00.000Z'), null)
-    assert.ok(await store.findSession(sha256Hex('live-session'), '2026-12-30T00:00:00.000Z'))
+    assert.equal(await store.purgeExpiredSessions('2026-12-30T01:01:00.000Z'), 2)
+    assert.equal(await store.findSession(sha256Hex('expired-session'), '2026-12-30T01:01:00.000Z'), null)
+    assert.equal(await store.findSession(sha256Hex('idle-session'), '2026-12-30T01:01:00.000Z'), null)
+    assert.ok(await store.findSession(sha256Hex('live-session'), '2026-12-30T01:01:00.000Z'))
   })
 
   it('supports auth, secret hiding, tenant isolation, drift healing, replay, and GDPR erasure', async () => {
