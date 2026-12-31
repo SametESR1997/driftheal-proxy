@@ -296,7 +296,16 @@ describe('Confirm password, Turnstile, and password reset flow', () => {
 
     // CSP permits Cloudflare Turnstile script/frame
     const health = await app.request('/health')
-    assert.ok(health.headers.get('content-security-policy')?.includes('https://challenges.cloudflare.com'))
+    const cspDirectives = (health.headers.get('content-security-policy') ?? '')
+      .split(';')
+      .map((directive) => directive.trim().split(/\s+/))
+    const allowsCloudflareChallenge = (name: string) =>
+      cspDirectives.some(
+        ([directive, ...sources]) =>
+          directive === name && sources.some((source) => source === 'https://challenges.cloudflare.com'),
+      )
+    assert.ok(allowsCloudflareChallenge('script-src'))
+    assert.ok(allowsCloudflareChallenge('frame-src'))
   })
 
   it('atomically enforces the 5-attempt cap on parallel password reset requests', async () => {

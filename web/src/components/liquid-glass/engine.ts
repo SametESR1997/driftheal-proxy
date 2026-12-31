@@ -2798,7 +2798,10 @@ function createEngine(): GlassEngine | null {
   const start = (parts: number) => {
     const known = programs.get(parts)
     if (known) return known
-    const shader = compile(gl.FRAGMENT_SHADER, FRAGMENT.replace('\n', `\n${DEFINES.map((name, i) => (parts & (1 << i) ? `#define ${name}\n` : '')).join('')}`))
+    const firstLineEnd = FRAGMENT.indexOf('\n') + 1
+    const defines = DEFINES.map((name, i) => (parts & (1 << i) ? `#define ${name}\n` : '')).join('')
+    const shaderSource = FRAGMENT.slice(0, firstLineEnd) + defines + FRAGMENT.slice(firstLineEnd)
+    const shader = compile(gl.FRAGMENT_SHADER, shaderSource)
     const started = gl.createProgram()
     if (!shader || !started) return undefined
     gl.attachShader(started, vs)

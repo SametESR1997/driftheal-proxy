@@ -62,7 +62,18 @@ const appPath = resolve(root, 'web/src/App.tsx')
 const appText = readFileSync(appPath, 'utf8')
 const source = ts.createSourceFile(appPath, appText, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
 const decodeEntities = (value: string) =>
-  value.replaceAll('&amp;', '&').replaceAll('&lt;', '<').replaceAll('&gt;', '>')
+  value.replace(/&(amp|lt|gt);/g, (_match, entity: string) => {
+    switch (entity) {
+      case 'amp':
+        return '&'
+      case 'lt':
+        return '<'
+      case 'gt':
+        return '>'
+      default:
+        return _match
+    }
+  })
 
 function normalizedJsxText(value: string): string {
   const lines = value.replace(/\r/g, '').split('\n')
