@@ -28,6 +28,8 @@ import type {
   SessionRecord,
   UserRecord,
   WebhookEventRecord,
+  ApiTokenRecord,
+  ApiTokenScope,
 } from './types.ts'
 import { isLocale, type Locale } from '../locale.ts'
 
@@ -53,6 +55,18 @@ const mapUser = (row: Record<string, unknown>): UserRecord => ({
   erasedAtIso: row.erased_at ? new Date(row.erased_at as string | Date).toISOString() : null,
   failOpenEnabled: row.fail_open_enabled === undefined ? true : Boolean(row.fail_open_enabled),
   locale: isLocale(row.locale) ? row.locale : null,
+})
+
+const mapApiToken = (row: Record<string, unknown>): ApiTokenRecord => ({
+  id: String(row.id),
+  ownerId: String(row.owner_id),
+  tokenHash: String(row.token_hash),
+  prefix: String(row.prefix),
+  scopes: Array.isArray(row.scopes) ? row.scopes as ApiTokenScope[] : [],
+  createdAtIso: new Date(row.created_at as string | Date).toISOString(),
+  expiresAtIso: new Date(row.expires_at as string | Date).toISOString(),
+  lastUsedAtIso: row.last_used_at ? new Date(row.last_used_at as string | Date).toISOString() : null,
+  revokedAtIso: row.revoked_at ? new Date(row.revoked_at as string | Date).toISOString() : null,
 })
 
 const mapEndpoint = (row: Record<string, unknown>): EndpointRecord => ({
@@ -297,6 +311,59 @@ export class PostgresStore implements DriftHealStore {
   async deleteSessionsByUser(userId: string): Promise<void> {
     if (!isUuid(userId)) return
     await this.pool.query(`DELETE FROM sessions WHERE user_id = $1`, [userId])
+    await this.pool.query(`DELETE FROM api_tokens WHERE owner_id = $1`, [userId])
+  }
+
+  async createApiToken(input: {
+    ownerId: string
+    tokenHash: string
+    prefix: string
+    scopes: ApiTokenScope[]
+    expiresAtIso: string
+  }): Promise<ApiTokenRecord> {
+    const { rows } = await this.pool.query(
+      `INSERT INTO api_tokens (owner_id, token_hash, prefix, scopes, expires_at)
+       VALUES ($1,$2,$3,$4,$5::timestamptz) RETURNING *`,
+      [input.ownerId, input.tokenHash, input.prefix, input.scopes, input.expiresAtIso],
+    )
+    return mapApiToken(rows[0])
+  }
+
+  async findApiToken(tokenHash: string, nowIso: string): Promise<ApiTokenRecord | null> {
+    const { rows } = await this.pool.query(
+      `UPDATE api_tokens SET last_used_at = $2::timestamptz
+       WHERE token_hash = $1 AND revoked_at IS NULL AND expires_at > $2::timestamptz
+       RETURNING *`,
+      [tokenHash, nowIso],
+    )
+    return rows[0] ? mapApiToken(rows[0]) : null
+  }
+
+  async listApiTokensByOwner(ownerId: string): Promise<Array<Omit<ApiTokenRecord, 'tokenHash'>>> {
+    if (!isUuid(ownerId)) return []
+    const { rows } = await this.pool.query(
+      `SELECT id, owner_id, prefix, scopes, created_at, expires_at, last_used_at, revoked_at
+       FROM api_tokens WHERE owner_id = $1 ORDER BY created_at DESC`,
+      [ownerId],
+    )
+    return rows.map((row) => {
+      const record = mapApiToken({ ...row, token_hash: '' })
+      return {
+        id: record.id, ownerId: record.ownerId, prefix: record.prefix, scopes: record.scopes,
+        createdAtIso: record.createdAtIso, expiresAtIso: record.expiresAtIso,
+        lastUsedAtIso: record.lastUsedAtIso, revokedAtIso: record.revokedAtIso,
+      }
+    })
+  }
+
+  async revokeApiToken(tokenId: string, ownerId: string, nowIso: string): Promise<boolean> {
+    if (!isUuid(tokenId) || !isUuid(ownerId)) return false
+    const { rowCount } = await this.pool.query(
+      `UPDATE api_tokens SET revoked_at = $3::timestamptz
+       WHERE id = $1 AND owner_id = $2 AND revoked_at IS NULL`,
+      [tokenId, ownerId, nowIso],
+    )
+    return (rowCount ?? 0) > 0
   }
 
   async createPasswordResetCode(input: {
@@ -1194,6 +1261,7 @@ export class PostgresStore implements DriftHealStore {
       )
       if (!userRes.rowCount) return false
       await client.query(`DELETE FROM sessions WHERE user_id = $1`, [userId])
+      await client.query(`DELETE FROM api_tokens WHERE owner_id = $1`, [userId])
       await client.query(`DELETE FROM password_reset_codes WHERE user_id = $1`, [userId])
       await client.query(
         `UPDATE endpoints

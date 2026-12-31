@@ -6,6 +6,17 @@ export interface User {
   locale: 'en' | 'de' | 'pt-BR' | 'ja' | 'fr' | 'es' | null
 }
 
+export type ApiTokenScope = 'endpoints:read' | 'endpoints:write' | 'events:read' | 'events:replay' | 'rules:read' | 'rules:write' | 'tunnels:open'
+export interface ApiTokenSummary {
+  id: string
+  prefix: string
+  scopes: ApiTokenScope[]
+  createdAtIso: string
+  expiresAtIso: string
+  lastUsedAtIso: string | null
+  revokedAtIso: string | null
+}
+
 export interface Endpoint {
   id: string
   name: string
@@ -131,6 +142,10 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  listApiTokens: () => request<{ apiTokens: ApiTokenSummary[] }>('/api/auth/tokens'),
+  createApiToken: (payload: { scopes: ApiTokenScope[]; expiresInDays: number }) =>
+    request<{ token: string; apiToken: Omit<ApiTokenSummary, 'lastUsedAtIso' | 'revokedAtIso'> }>('/api/auth/tokens', { method: 'POST', body: JSON.stringify(payload) }),
+  revokeApiToken: (id: string) => request<{ status: string }>(`/api/auth/tokens/${id}`, { method: 'DELETE' }),
   logout: () => request<{ status: string }>('/api/auth/logout', { method: 'POST' }),
 
   listEndpoints: () => request<{ endpoints: Endpoint[] }>('/api/endpoints'),

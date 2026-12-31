@@ -17,6 +17,45 @@ function extractSessionCookie(res: Response): string {
 }
 
 describe('Hono app integration', () => {
+  it('issues one-time scoped API tokens, enforces scopes, and revokes tokens', async () => {
+    const store = new MemoryStore()
+    const app = createApp({ store, masterKey: generateMasterKey() })
+    const registration = await app.request('/api/auth/register', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'CLI user', email: 'cli@example.com', password: 'Maple-Quartz!47', confirmPassword: 'Maple-Quartz!47' }),
+    })
+    const cookie = extractSessionCookie(registration)
+    const created = await app.request('/api/auth/tokens', {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ scopes: ['endpoints:read', 'events:read'], expiresInDays: 90 }),
+    })
+    assert.equal(created.status, 201)
+    const createdBody = await created.json() as { token: string; apiToken: { id: string; prefix: string } }
+    assert.match(createdBody.token, /^dhp_[A-Za-z0-9_-]{40,60}$/)
+    assert.equal(createdBody.apiToken.prefix, createdBody.token.slice(0, 12))
+    assert.equal(JSON.stringify(await store.listApiTokensByOwner((await store.findUserByEmail('cli@example.com'))!.id)).includes(createdBody.token), false)
+
+    const endpointRead = await app.request('/api/endpoints', { headers: { authorization: `Bearer ${createdBody.token}` } })
+    assert.equal(endpointRead.status, 200)
+    const endpointWrite = await app.request('/api/endpoints', {
+      method: 'POST', headers: { authorization: `Bearer ${createdBody.token}`, 'content-type': 'application/json' }, body: '{}',
+    })
+    assert.equal(endpointWrite.status, 403)
+    assert.deepEqual(await endpointWrite.json(), { error: 'insufficient_scope', requiredScope: 'endpoints:write' })
+    const tokenManagement = await app.request('/api/auth/tokens', { headers: { authorization: `Bearer ${createdBody.token}` } })
+    assert.equal(tokenManagement.status, 403)
+
+    const listed = await app.request('/api/auth/tokens', { headers: { cookie } })
+    assert.equal(listed.status, 200)
+    assert.equal(JSON.stringify(await listed.json()).includes('tokenHash'), false)
+    const revoked = await app.request(`/api/auth/tokens/${createdBody.apiToken.id}`, { method: 'DELETE', headers: { cookie } })
+    assert.equal(revoked.status, 200)
+    const afterRevoke = await app.request('/api/endpoints', { headers: { authorization: `Bearer ${createdBody.token}` } })
+    assert.equal(afterRevoke.status, 401)
+  })
+
   it('stores account locale preferences and returns them from auth routes', async () => {
     const store = new MemoryStore()
     const app = createApp({ store, masterKey: generateMasterKey() })

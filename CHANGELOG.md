@@ -4,6 +4,14 @@ All notable changes to DriftHeal Proxy are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] — v0.7.0 development
+
+### Added
+
+- Added scoped `dhp_` API tokens with SHA-256-only storage, one-time token display, expiry, listing, revocation, route scope checks, and audit records.
+- Added the separate `driftheal-cli` package with six-language terminal messages, protected local credential storage, stable JSON output, remote endpoint/event/rule commands, and JSON Schema inference/validation.
+- Added API token management to the web Settings screen.
+
 ## [0.6.1] - 2027-01-01
 
 ### Added

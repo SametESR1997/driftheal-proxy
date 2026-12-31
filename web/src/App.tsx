@@ -5,6 +5,7 @@ import { Switch as LiquidGlassSwitch } from '@/components/liquid-glass/controls/
 import {
   api,
   type AppPublicConfig,
+  type ApiTokenScope,
   type DeliveryAttempt,
   type Endpoint,
   type HealingRule,
@@ -1472,6 +1473,91 @@ function PasswordChangeForm() {
   )
 }
 
+const API_TOKEN_SCOPES: ApiTokenScope[] = [
+  'endpoints:read', 'endpoints:write', 'events:read', 'events:replay',
+  'rules:read', 'rules:write', 'tunnels:open',
+]
+
+function ApiTokensPanel() {
+  const [tokens, setTokens] = useState<Awaited<ReturnType<typeof api.listApiTokens>>['apiTokens']>([])
+  const [scopes, setScopes] = useState<ApiTokenScope[]>(['endpoints:read', 'events:read', 'rules:read'])
+  const [expiresInDays, setExpiresInDays] = useState(90)
+  const [newToken, setNewToken] = useState('')
+  const [notice, setNotice] = useState<{ key: string; error?: boolean } | null>(null)
+  const [pending, setPending] = useState(false)
+
+  const refresh = async () => setTokens((await api.listApiTokens()).apiTokens)
+  useEffect(() => { void refresh().catch(() => setNotice({ key: 'ui.api_token_failed', error: true })) }, [])
+
+  const create = async () => {
+    setPending(true)
+    setNotice(null)
+    try {
+      const result = await api.createApiToken({ scopes, expiresInDays })
+      setNewToken(result.token)
+      setNotice({ key: 'ui.api_token_created' })
+      await refresh()
+    } catch {
+      setNotice({ key: 'ui.api_token_failed', error: true })
+    } finally {
+      setPending(false)
+    }
+  }
+
+  const revoke = async (id: string) => {
+    setPending(true)
+    try {
+      await api.revokeApiToken(id)
+      setNotice({ key: 'ui.api_token_revoked' })
+      await refresh()
+    } catch {
+      setNotice({ key: 'ui.api_token_failed', error: true })
+    } finally {
+      setPending(false)
+    }
+  }
+
+  return (
+    <div className="settings-password-row">
+      <h3>{translate('ui.api_tokens')}</h3>
+      <p className="muted">{translate('ui.api_tokens_description')}</p>
+      {notice ? <div className={notice.error ? 'notice error' : 'notice'} role={notice.error ? 'alert' : 'status'}>{translate(notice.key)}</div> : null}
+      {newToken ? (
+        <div className="api-token-created">
+          <p>{translate('ui.api_token_created_once')}</p>
+          <code>{newToken}</code>
+          <button type="button" className="secondary" onClick={() => void navigator.clipboard.writeText(newToken)}>{translate('ui.copy')}</button>
+        </div>
+      ) : null}
+      <div className="api-token-scopes">
+        {API_TOKEN_SCOPES.map((scope) => (
+          <label key={scope}>
+            <input type="checkbox" checked={scopes.includes(scope)} onChange={(event) => {
+              setScopes((current) => event.target.checked ? [...current, scope] : current.filter((item) => item !== scope))
+            }} />
+            {translate(`api_scope.${scope}`)}
+          </label>
+        ))}
+      </div>
+      <div className="field">
+        <label htmlFor="api-token-expiry">{translate('ui.expires_in_days')}</label>
+        <input id="api-token-expiry" type="number" min="1" max="365" value={expiresInDays} onChange={(event) => setExpiresInDays(Number(event.target.value))} />
+      </div>
+      <button type="button" className="primary-action" disabled={pending || scopes.length === 0 || expiresInDays < 1 || expiresInDays > 365} onClick={() => void create()}>{translate('ui.create_api_token')}</button>
+      {tokens.length ? (
+        <div className="api-token-list">
+          {tokens.map((token) => (
+            <div className="api-token-item" key={token.id}>
+              <div><code>{token.prefix}</code><small>{translate('ui.expires')} {formatDateTime(token.expiresAtIso)}</small><small>{token.scopes.map((scope) => translate(`api_scope.${scope}`)).join(', ')}</small></div>
+              {token.revokedAtIso ? <span>{translate('ui.revoked')}</span> : <button type="button" className="danger" disabled={pending} onClick={() => void revoke(token.id)}>{translate('ui.revoke')}</button>}
+            </div>
+          ))}
+        </div>
+      ) : <p className="muted">{translate('ui.no_api_tokens')}</p>}
+    </div>
+  )
+}
+
 function SettingsTab({
   locale,
   onLocaleChange,
@@ -1502,6 +1588,7 @@ function SettingsTab({
         <LanguagePicker locale={locale} onChange={onLocaleChange} />
       </div>
       <PasswordChangeForm />
+      <ApiTokensPanel />
       <div className="settings-support-row">
         <div>
           <h3>{translate("ui.need_help")}</h3>

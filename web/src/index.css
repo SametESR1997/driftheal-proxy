@@ -571,6 +571,51 @@ button.danger:not([data-glass-host]) {
   width: min(100%, 420px);
 }
 
+.api-token-scopes {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 0.55rem 1rem;
+  margin: 1rem 0;
+}
+
+.api-token-scopes label {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+}
+
+.api-token-created,
+.api-token-item {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 0.85rem;
+  margin: 0.75rem 0;
+}
+
+.api-token-created code {
+  display: block;
+  overflow-wrap: anywhere;
+  margin: 0.5rem 0;
+}
+
+.api-token-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.8rem;
+}
+
+.api-token-item > div {
+  display: grid;
+  gap: 0.25rem;
+  min-width: 0;
+}
+
+.api-token-item small {
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
 .settings-password-form .muted {
   margin: 0;
 }

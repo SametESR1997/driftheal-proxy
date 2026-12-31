@@ -47,6 +47,24 @@ export interface SessionRecord {
   expiresAtIso: string
 }
 
+export const API_TOKEN_SCOPES = [
+  'endpoints:read', 'endpoints:write', 'events:read', 'events:replay',
+  'rules:read', 'rules:write', 'tunnels:open',
+] as const
+export type ApiTokenScope = (typeof API_TOKEN_SCOPES)[number]
+
+export interface ApiTokenRecord {
+  id: string
+  ownerId: string
+  tokenHash: string
+  prefix: string
+  scopes: ApiTokenScope[]
+  createdAtIso: string
+  expiresAtIso: string
+  lastUsedAtIso: string | null
+  revokedAtIso: string | null
+}
+
 export interface PasswordResetCodeRecord {
   id: string
   userId: string
@@ -202,6 +220,17 @@ export interface DriftHealStore extends WebhookStore {
   findSession(tokenHash: string, nowIso: string): Promise<SessionRecord | null>
   deleteSession(tokenHash: string): Promise<void>
   deleteSessionsByUser(userId: string): Promise<void>
+
+  createApiToken(input: {
+    ownerId: string
+    tokenHash: string
+    prefix: string
+    scopes: ApiTokenScope[]
+    expiresAtIso: string
+  }): Promise<ApiTokenRecord>
+  findApiToken(tokenHash: string, nowIso: string): Promise<ApiTokenRecord | null>
+  listApiTokensByOwner(ownerId: string): Promise<Array<Omit<ApiTokenRecord, 'tokenHash'>>>
+  revokeApiToken(tokenId: string, ownerId: string, nowIso: string): Promise<boolean>
 
   createPasswordResetCode(input: { userId: string; codeHash: string; expiresAtIso: string }): Promise<void>
   findActivePasswordResetCode(userId: string, nowIso: string): Promise<PasswordResetCodeRecord | null>

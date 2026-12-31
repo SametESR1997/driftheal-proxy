@@ -8,6 +8,7 @@
     "dev:api": "node --env-file-if-exists=.env.local --watch src/server.ts",
     "start": "node --env-file-if-exists=.env.local src/server.ts",
     "build:web": "vite build",
+    "build:cli": "pnpm exec tsc -p packages/cli/tsconfig.json",
     "db:migrate": "node --env-file-if-exists=.env.local src/db/migrate.ts",
     "db:encrypt-payloads": "node --env-file-if-exists=.env.local src/db/encrypt-payloads.ts",
     "test:load": "node scripts/load-test.ts --smoke",

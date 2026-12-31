@@ -16,12 +16,15 @@ import type {
   SessionRecord,
   UserRecord,
   WebhookEventRecord,
+  ApiTokenRecord,
+  ApiTokenScope,
 } from './types.ts'
 import type { Locale } from '../locale.ts'
 
 export class MemoryStore implements DriftHealStore {
   private readonly users = new Map<string, UserRecord>()
   private readonly sessions = new Map<string, SessionRecord>()
+  private readonly apiTokens = new Map<string, ApiTokenRecord>()
   private readonly resetCodes = new Map<string, PasswordResetCodeRecord>()
   private readonly endpoints = new Map<string, EndpointRecord>()
   private readonly events = new Map<string, WebhookEventRecord>()
@@ -114,6 +117,47 @@ export class MemoryStore implements DriftHealStore {
         this.sessions.delete(tokenHash)
       }
     }
+
+    for (const [id, token] of this.apiTokens.entries()) {
+      if (token.ownerId === userId) this.apiTokens.delete(id)
+    }
+  }
+
+  async createApiToken(input: {
+    ownerId: string
+    tokenHash: string
+    prefix: string
+    scopes: ApiTokenScope[]
+    expiresAtIso: string
+  }): Promise<ApiTokenRecord> {
+    const record: ApiTokenRecord = {
+      id: randomUUID(), ...input, scopes: [...input.scopes],
+      createdAtIso: new Date().toISOString(), lastUsedAtIso: null, revokedAtIso: null,
+    }
+    this.apiTokens.set(record.id, record)
+    return record
+  }
+
+  async findApiToken(tokenHash: string, nowIso: string): Promise<ApiTokenRecord | null> {
+    const record = [...this.apiTokens.values()].find((candidate) => candidate.tokenHash === tokenHash)
+    if (!record || record.revokedAtIso || record.expiresAtIso <= nowIso) return null
+    const updated = { ...record, lastUsedAtIso: nowIso }
+    this.apiTokens.set(record.id, updated)
+    return updated
+  }
+
+  async listApiTokensByOwner(ownerId: string): Promise<Array<Omit<ApiTokenRecord, 'tokenHash'>>> {
+    return [...this.apiTokens.values()]
+      .filter((token) => token.ownerId === ownerId)
+      .map(({ tokenHash: _tokenHash, ...token }) => token)
+      .sort((a, b) => b.createdAtIso.localeCompare(a.createdAtIso))
+  }
+
+  async revokeApiToken(tokenId: string, ownerId: string, nowIso: string): Promise<boolean> {
+    const record = this.apiTokens.get(tokenId)
+    if (!record || record.ownerId !== ownerId || record.revokedAtIso) return false
+    this.apiTokens.set(tokenId, { ...record, revokedAtIso: nowIso })
+    return true
   }
 
   async createPasswordResetCode(input: {

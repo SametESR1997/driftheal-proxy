@@ -118,5 +118,21 @@
     "ja": "SSRF",
     "fr": "SSRF",
     "es": "SSRF"
+  },
+  "API token": {
+    "en": "API token",
+    "de": "API-Token",
+    "pt-BR": "token de API",
+    "ja": "API トークン",
+    "fr": "jeton API",
+    "es": "token de API"
+  },
+  "scope": {
+    "en": "scope",
+    "de": "Berechtigung",
+    "pt-BR": "permissão",
+    "ja": "スコープ",
+    "fr": "permission",
+    "es": "permiso"
   }
 }

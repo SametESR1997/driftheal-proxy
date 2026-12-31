@@ -1,4 +1,4 @@
-import { createHmac, randomInt } from 'node:crypto'
+import { createHmac, randomBytes, randomInt } from 'node:crypto'
 import { Hono, type Context } from 'hono'
 import type { HttpBindings } from '@hono/node-server'
 import { bodyLimit } from 'hono/body-limit'
@@ -40,8 +40,8 @@ import {
 } from './maintenance.ts'
 import { defaultLogger, sanitizeErrorCode, type Logger } from './observability/logger.ts'
 import { defaultMetrics, type MetricsRegistry } from './observability/metrics.ts'
-import type { DriftHealStore, EndpointMode, EndpointRecord, EventStatus, WebhookEventRecord } from './store/types.ts'
-import { MAX_ENDPOINTS_PER_OWNER } from './store/types.ts'
+import type { ApiTokenScope, DriftHealStore, EndpointMode, EndpointRecord, EventStatus, WebhookEventRecord } from './store/types.ts'
+import { API_TOKEN_SCOPES, MAX_ENDPOINTS_PER_OWNER } from './store/types.ts'
 import { runSafeJsonataTransform } from './transform/jsonata.ts'
 import {
   isValidHttpHeaderName,
@@ -131,6 +131,8 @@ type AppEnv = {
   Variables: {
     userId: string
     sessionTokenHash: string
+    authKind: 'session' | 'api_token'
+    apiTokenScopes: ApiTokenScope[]
   }
 }
 
@@ -942,6 +944,40 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
 
   // Authenticated tenant-scoped routes
   api.use('*', async (c, next) => {
+    const authorization = c.req.header('authorization') ?? ''
+    const bearer = /^Bearer (dhp_[A-Za-z0-9_-]{40,60})$/.exec(authorization)?.[1]
+    if (authorization.startsWith('Bearer dhp_')) {
+      if (!bearer) return c.json({ error: 'unauthorized' }, 401)
+      const apiToken = await store.findApiToken(sha256Hex(bearer), new Date(nowMs()).toISOString())
+      if (!apiToken) return c.json({ error: 'unauthorized' }, 401)
+      const user = await store.findUserById(apiToken.ownerId)
+      if (!user || user.erasedAtIso) return c.json({ error: 'unauthorized' }, 401)
+      c.set('userId', user.id)
+      c.set('sessionTokenHash', '')
+      c.set('authKind', 'api_token')
+      c.set('apiTokenScopes', apiToken.scopes)
+      const path = c.req.path.replace(/^\/api/, '')
+      const method = c.req.method.toUpperCase()
+      let requiredScope: ApiTokenScope | null = null
+      if (path === '/endpoints' || /^\/endpoints\//.test(path)) {
+        requiredScope = method === 'GET' ? 'endpoints:read' : 'endpoints:write'
+      } else if (path === '/events' || /^\/events\/[^/]+(?:\/attempts)?$/.test(path)) {
+        requiredScope = method === 'GET' ? 'events:read' : 'events:replay'
+      } else if (path === '/events/replay-batch' || /^\/events\/[^/]+\/replay$/.test(path)) {
+        requiredScope = 'events:replay'
+      } else if (path === '/rules' || /^\/rules\//.test(path)) {
+        requiredScope = method === 'GET' ? 'rules:read' : 'rules:write'
+      } else if (path === '/auth/me') {
+        requiredScope = null
+      } else {
+        return c.json({ error: 'insufficient_scope' }, 403)
+      }
+      if (requiredScope && !apiToken.scopes.includes(requiredScope)) {
+        return c.json({ error: 'insufficient_scope', requiredScope }, 403)
+      }
+      await next()
+      return
+    }
     const token = getCookie(c, sessionCookieName)
     if (!token) return c.json({ error: 'unauthorized' }, 401)
     const tokenHash = sha256Hex(token)
@@ -951,8 +987,68 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
     if (!user || user.erasedAtIso) return c.json({ error: 'unauthorized' }, 401)
     c.set('userId', user.id)
     c.set('sessionTokenHash', tokenHash)
+    c.set('authKind', 'session')
+    c.set('apiTokenScopes', [...API_TOKEN_SCOPES])
     await next()
     return
+  })
+
+  api.post('/auth/tokens', async (c) => {
+    if (c.var.authKind !== 'session') return c.json({ error: 'session_auth_required' }, 403)
+    const body = await readJsonBody(c)
+    const rawScopes = body?.scopes
+    if (!Array.isArray(rawScopes) || rawScopes.length < 1 || rawScopes.length > API_TOKEN_SCOPES.length ||
+      rawScopes.some((scope: unknown) => typeof scope !== 'string' || !API_TOKEN_SCOPES.includes(scope as ApiTokenScope)) ||
+      new Set(rawScopes).size !== rawScopes.length) {
+      return c.json({ error: 'invalid_scopes' }, 400)
+    }
+    const requestedDays = body?.expiresInDays === undefined ? 90 : body.expiresInDays
+    if (typeof requestedDays !== 'number' || !Number.isInteger(requestedDays) || requestedDays < 1 || requestedDays > 365) {
+      return c.json({ error: 'invalid_expiry' }, 400)
+    }
+    const secret = `dhp_${randomBytes(32).toString('base64url')}`
+    const record = await store.createApiToken({
+      ownerId: c.var.userId,
+      tokenHash: sha256Hex(secret),
+      prefix: secret.slice(0, 12),
+      scopes: rawScopes as ApiTokenScope[],
+      expiresAtIso: new Date(nowMs() + requestedDays * 86_400_000).toISOString(),
+    })
+    await store.recordAudit({
+      userRef: sha256Hex(c.var.userId), action: 'api_token.created',
+      resourceType: 'api_token', resourceId: record.id,
+      metadata: { prefix: record.prefix, scopes: record.scopes, expiresAtIso: record.expiresAtIso },
+    })
+    c.header('Cache-Control', 'no-store')
+    return c.json({
+      token: secret,
+      apiToken: {
+        id: record.id, prefix: record.prefix, scopes: record.scopes,
+        createdAtIso: record.createdAtIso, expiresAtIso: record.expiresAtIso,
+      },
+    }, 201)
+  })
+
+  api.get('/auth/tokens', async (c) => {
+    if (c.var.authKind !== 'session') return c.json({ error: 'session_auth_required' }, 403)
+    const apiTokens = await store.listApiTokensByOwner(c.var.userId)
+    return c.json({ apiTokens: apiTokens.map((token) => ({
+      id: token.id, prefix: token.prefix, scopes: token.scopes,
+      createdAtIso: token.createdAtIso, expiresAtIso: token.expiresAtIso,
+      lastUsedAtIso: token.lastUsedAtIso, revokedAtIso: token.revokedAtIso,
+    })) })
+  })
+
+  api.delete('/auth/tokens/:id', async (c) => {
+    if (c.var.authKind !== 'session') return c.json({ error: 'session_auth_required' }, 403)
+    const tokenId = c.req.param('id')
+    const revoked = await store.revokeApiToken(tokenId, c.var.userId, new Date(nowMs()).toISOString())
+    if (!revoked) return c.json({ error: 'not_found' }, 404)
+    await store.recordAudit({
+      userRef: sha256Hex(c.var.userId), action: 'api_token.revoked',
+      resourceType: 'api_token', resourceId: tokenId,
+    })
+    return c.json({ status: 'revoked' })
   })
 
   api.post('/auth/change-password', async (c) => {
@@ -1057,6 +1153,13 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
   api.get('/endpoints', async (c) => {
     const endpoints = await store.listEndpointsByOwner(c.var.userId)
     return c.json({ endpoints: endpoints.map((ep) => sanitizeEndpoint(ep, masterKey, previousMasterKeys)) })
+  })
+
+  api.get('/endpoints/:id', async (c) => {
+    const endpoint = await store.findEndpointForOwner(c.req.param('id'), c.var.userId)
+    return endpoint
+      ? c.json({ endpoint: sanitizeEndpoint(endpoint, masterKey, previousMasterKeys) })
+      : c.json({ error: 'not_found' }, 404)
   })
 
   api.post('/endpoints', async (c) => {
