@@ -8,6 +8,9 @@ dist
 .github
 *.log
 *.md
+!TERMS.md
+!PRIVACY.md
+!DISCLAIMER.md
 docs
 scripts
 render.yaml
