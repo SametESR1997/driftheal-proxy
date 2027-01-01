@@ -1,6 +1,5 @@
 import { existsSync } from 'node:fs'
 import { serve } from '@hono/node-server'
-import { serveStatic } from '@hono/node-server/serve-static'
 import pg from 'pg'
 import { loadAiRuleSuggesterFromEnv } from './ai/suggest.ts'
 import { createApp } from './app.ts'
@@ -18,6 +17,8 @@ import { PostgresStore } from './store/postgres.ts'
 import type { DriftHealStore } from './store/types.ts'
 import { closeJsonataWorkerPool } from './transform/jsonata.ts'
 import { TunnelHub } from './tunnel/hub.ts'
+import { registerStaticRoutes } from './web/static.ts'
+import { MAX_HTTP_HEADER_BYTES } from './web/http.ts'
 
 const port = Number(process.env.PORT ?? 3000)
 const isProd = process.env.NODE_ENV === 'production'
@@ -36,7 +37,12 @@ if (maintenanceMode) {
     logger,
     maintenanceMode: true,
   })
-  const server = serve({ fetch: app.fetch, port, hostname: '0.0.0.0' }, (info) => {
+  const server = serve({
+    fetch: app.fetch,
+    port,
+    hostname: '0.0.0.0',
+    serverOptions: { maxHeaderSize: MAX_HTTP_HEADER_BYTES },
+  }, (info) => {
     logger.info({
       component: 'server',
       operation: 'startup',
@@ -66,7 +72,12 @@ if (maintenanceMode) {
   let store: DriftHealStore
   let pgPool: pg.Pool | null = null
   if (process.env.DATABASE_URL) {
-    pgPool = new pg.Pool({ connectionString: normalizeDatabaseUrl(process.env.DATABASE_URL) })
+    pgPool = new pg.Pool({
+      connectionString: normalizeDatabaseUrl(process.env.DATABASE_URL),
+      max: 10,
+      connectionTimeoutMillis: 5_000,
+      idleTimeoutMillis: 30_000,
+    })
     pgPool.on('error', (err) => {
       logger.error({
         component: 'db',
@@ -243,10 +254,7 @@ if (maintenanceMode) {
     },
   })
 
-  if (existsSync('dist/public/index.html')) {
-    app.use('/*', serveStatic({ root: './dist/public' }))
-    app.get('*', serveStatic({ path: './dist/public/index.html' }))
-  }
+  if (existsSync('dist/public/index.html')) registerStaticRoutes(app, './dist/public')
 
   // Recover abandoned leases on startup and drain any due/retrying events.
   const recoveredAtStartup = await store.recoverExpiredLeases(new Date().toISOString())
@@ -270,7 +278,12 @@ if (maintenanceMode) {
   }, 6 * 60 * 60 * 1000)
   retentionTimer.unref()
 
-  const server = serve({ fetch: app.fetch, port, hostname: '0.0.0.0' }, (info) => {
+  const server = serve({
+    fetch: app.fetch,
+    port,
+    hostname: '0.0.0.0',
+    serverOptions: { maxHeaderSize: MAX_HTTP_HEADER_BYTES },
+  }, (info) => {
     console.log(`DriftHeal Proxy listening on http://0.0.0.0:${info.port}`)
   })
   server.on('upgrade', (request, socket, head) => {

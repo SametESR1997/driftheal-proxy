@@ -342,5 +342,6 @@
   "ui.cli_tunnel": "Tunnel CLI",
   "ui.cli_tunnel_local_target": "La CLI fournit une cible locale lors de l’ouverture du tunnel.",
   "ui.cli_tunnel_command_help": "Exécutez cette commande sur l’appareil qui peut accéder à votre service local :",
-  "ui.start_mfa_setup": "Commencer la configuration MFA"
+  "ui.start_mfa_setup": "Commencer la configuration MFA",
+  "ui.registration_accepted_sign_in_to_continue": "Votre demande a été reçue. Connectez-vous avec cette adresse e-mail pour continuer. Si elle correspond déjà à un compte, utilisez votre mot de passe actuel ou réinitialisez-le."
 }

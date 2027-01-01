@@ -1,107 +1,110 @@
-# DriftHeal Proxy — Architecture & Security Boundaries
+# Architecture and Security Boundaries
 
-This document describes the current architecture, data model, and security invariants implemented in DriftHeal Proxy.
+This document describes the code in v0.7.0. It does not describe roadmap items as implemented features. Future workspace, role, backup/restore, and config-as-code work remains outside this release.
 
-## 1. Hono Webhook Ingestion and Verification Flow
+## System overview
 
-A global JSON parser middleware is **not** applied to webhook routes (`POST /w/:endpointId`). Exact raw HTTP bytes are always read and verified before parsing.
-
-```text
-1. requestId()                   → Trace ID (contains no PII)
-2. secureHeaders()               → CSP, X-Frame-Options: DENY, Referrer-Policy, nosniff
-3. timeout(15_000)               → Slow-request protection
-4. bodyLimit({ maxSize: 1 MB })  → Reject oversized payloads with 413 before buffering
-5. Rate limiter (120/min)        → Endpoint-scoped hashed bucket key (429 + Retry-After)
-6. Fetch endpoint record         → Return 404 if missing or inactive
-7. Decrypt auth config           → AES-256-GCM (fail-closed 500 if missing/corrupt)
-8. Read raw body as bytes        → new Uint8Array(await c.req.arrayBuffer())
-9. Verify provider authenticity  → BEFORE JSON parsing (500 unconfigured / 401 invalid)
-10. Strict UTF-8 + JSON parse    → Return 400 if invalid
-11. Extract idempotency key      → Header (x-shopify-webhook-id / webhook-id / x-idempotency-key); payload.id only for Stripe
-12. Durable write (encrypted)    → Return 503 on failure; never return 202
-    ├─ Duplicate key             → 200 { status: "duplicate", eventId }
-    └─ New record                → 202 { status: "accepted", eventId }
-13. Event-driven background worker → Drains queued events, schedules exact retry wake-up, sleeps when empty
+```mermaid
+flowchart LR
+  Provider[Webhook provider] -->|HTTPS + signature| API[Hono API]
+  User[Browser / CLI] -->|HTTPS + cookie or scoped API token| API
+  CLI[CLI on user machine] <-->|WSS, tunnels:open| API
+  API --> Store[(PostgreSQL)]
+  API --> Worker[Lease-based delivery worker]
+  Worker -->|validated HTTPS| Destination[Public webhook target]
+  Worker <-->|WSS event/response| CLI
+  CLI -->|loopback only| Local[User's local handler]
+  Worker --> Transform[Bounded JSONata worker pool]
 ```
 
-### Provider Verification Methods
+The browser dashboard is a React 19 PWA built by Vite. The API and delivery worker run in one Node.js 26 process with Hono and `@hono/node-server`. PostgreSQL is the durable store. The optional CLI connects to the public DriftHeal instance selected by its operator; the instance itself is the WSS relay for that owner's local service.
 
-| Provider | Method | Raw body required? | Critical rule |
-| --- | --- | --- | --- |
-| `custom` | Shared secret header (e.g., `X-Webhook-Secret`) | No (stored anyway) | SHA-256 + `timingSafeEqual`; empty secret = fail-closed (`500`) |
-| `n8n` | Header Auth, Bearer Auth, or Basic Auth | No | Header names are read case-insensitively |
-| `make` | Shared header (exact value match) | No | Full value is matched including any `Bearer ` prefix |
-| `zapier` | Header Auth or Basic Auth | No | Compares full `user:pass` since passwords may contain `:` |
-| `shopify` | `X-Shopify-Hmac-SHA256` (HMAC-SHA256, base64) | Yes | **base64**, not hex; responds `202` before async processing |
-| `stripe` | `Stripe-Signature` (`t=...,v1=...`) | Yes | HMAC-SHA256 (hex) over `t.rawBody`; ignores `v0`; 300 s tolerance and multiple `v1` rotation |
-| `standard_webhooks` | `webhook-signature` (`v1` HMAC or `v2a` Ed25519) | Yes | One selected algorithm per endpoint; exact raw bytes, timestamp tolerance, same-algorithm key rotation, endpoint-scoped `webhook-id` idempotency |
+## Request and event flow
 
-- Source provider signature headers and secret headers are stripped from `safe_headers` and **never forwarded** to the destination. Non-sensitive allowlisted metadata headers (`x-shopify-topic`, `x-shopify-shop-domain`, `x-shopify-webhook-id`, `x-shopify-api-version`, `stripe-webhook-attempt`, `x-request-id`, `x-idempotency-key`) are forwarded with CR/LF sanitization. An optional separate `targetSecret` can be encrypted per endpoint and sent as `x-driftheal-target-secret`.
+1. A provider sends a webhook to `/w/:endpointId` over HTTPS. Endpoint-specific provider authentication is checked against the exact raw request bytes before parsing. Bodies are capped at 1 MiB.
+2. The service validates JSON, applies the endpoint's approved Draft 2020-12 Golden Schema, masks configured fields for views, and stores the encrypted raw payload and event metadata before returning `202 Accepted`.
+3. A PostgreSQL worker claims due events using a lease, `FOR UPDATE SKIP LOCKED`, and a fencing generation. It validates or transforms the payload, records an attempt, and either completes delivery, schedules a retry, or moves the event to the dead-letter queue.
+4. Standard HTTP targets use the SSRF-safe HTTP client. A CLI tunnel target sends the event through the authenticated WSS connection to the CLI process that opened that endpoint's tunnel. The CLI posts it to the operator-selected loopback target and returns the local status to the worker.
+5. Delivery is at-least-once. A crash after the downstream service accepts an event but before DriftHeal commits success can cause a retry. Consumers should deduplicate using `x-driftheal-event-id` and the provider idempotency key.
 
-## 2. Data Model (PostgreSQL — `db/001_init.sql` … `db/009_user_locale.sql`)
+Schema drift is held by default. Safe Mode allows an operator to review and approve a sandbox-tested rule. Auto Heal is limited to deterministic, unambiguous field renames that preserve data and pass the Golden Schema. AI suggestions are optional, receive masked samples only, and remain proposals until approved.
 
-`src/db/migrate.ts` applies every `*.sql` file in `db/` in sorted filename order, with a transaction per migration. The Docker entrypoint applies them before starting the API; all migrations are idempotent and CI runs them twice:
+## API and authentication
 
-- `001_init.sql`: core tables (`users`, `sessions`, `endpoints`, `healing_rules`, `webhook_events`, `delivery_attempts`, `audit_logs`).
-- `002_password_reset.sql`: `password_reset_codes` (`code_hash = sha256(user_id:code)`).
-- `003_worker_lease.sql`: dedicated `lease_expires_at` and `lease_owner` columns plus partial queue indexes on `webhook_events`.
-- `004_payload_encryption.sql`: `raw_body_encrypted` and `transformed_body_encrypted` columns while preserving legacy plaintext columns during phased migration.
-- `005_auto_heal.sql`: `healing_rules.source` (`manual` | `deterministic` | `ai`) and `webhook_events.heal_decision` (`jsonb`).
-- `006_mask_rules.sql`: `endpoints.mask_paths` (`jsonb`) for custom JSON Pointer masking rules (with `*` wildcard support).
-- `007_v040.sql`: owner fail-open setting, endpoint drift policy, Standard Webhooks provider/auth-type constraints, per-event lease generation, audit metadata, and cursor/queue indexes. Provider and auth-type checks are added as `NOT VALID` so old rows are not scanned during the main migration.
-- `008_validate_v040_provider.sql`: validates both provider and auth-type constraints in a separate migration transaction.
-- `009_user_locale.sql`: stores the account locale (`en`, `de`, `pt-BR`, `ja`, `fr`, or `es`).
+The same-origin API is under `/api`. Main route families are:
 
-- `users`: `id`, `email` (`NULL` on erasure), `name` (`NULL` on erasure), `password_hash` (`NULL` on erasure), `fail_open_enabled`, `locale`, `created_at`, `erased_at`.
-- `sessions`: `token_hash` (`sha256` of opaque cookie token), `user_id`, `created_at`, `expires_at`.
-- `password_reset_codes` (`db/002_password_reset.sql`): `id`, `user_id` (`REFERENCES users(id)`), `code_hash` (`sha256` of `user_id:code`), `expires_at`, `attempts`, `used_at`, `created_at`, with a partial index on `(user_id, created_at DESC) WHERE used_at IS NULL`.
-- `endpoints`: `id`, `owner_id`, `name`, `provider`, `target_url`, `auth_type`, `auth_config_encrypted`, `target_secret_encrypted`, `mode` (`safe` | `auto_heal`), `drift_policy` (`hold` | `deliver_original`), `golden_schema` (`jsonb`), `active`, `retention_days`, `max_body_bytes`, `created_at`, `updated_at`.
-- `healing_rules`: `id`, `endpoint_id`, `owner_id`, `schema_fingerprint`, `jsonata_expression`, `explanation`, `sample_diff_masked` (`jsonb`), `status` (`proposed` | `approved` | `rejected` | `superseded`), `version`, `usage_count`, `approved_by`, `created_at`, `updated_at`.
-- `webhook_events`: `id`, `endpoint_id`, `owner_id`, `provider`, `idempotency_key` (`UNIQUE (endpoint_id, idempotency_key) WHERE idempotency_key IS NOT NULL`), `content_type`, `safe_headers` (`jsonb`), `raw_body` (`bytea`), `raw_body_sha256`, `transformed_body` (`jsonb`), `schema_fingerprint`, `drift_summary` (`jsonb`), `rule_id`, `auth_method`, `status` (`accepted` | `valid` | `healed` | `drift_detected` | `delivered` | `retrying` | `dlq` | `erased`), `attempt_count`, `lease_generation`, `next_attempt_at`, `last_error`, `received_at`, `expires_at`, `erased_at`.
-- `delivery_attempts`: `id`, `event_id`, `attempt_number`, `status_code`, `error_code`, `duration_ms`, `attempted_at` (stores no raw PII).
-- `audit_logs`: `id`, `user_ref` (`sha256(user_id)` — no FK so logs survive erasure), `action`, `resource_type`, `resource_id`, `metadata` (`jsonb`), `created_at`.
+| Area | Routes and behavior |
+| --- | --- |
+| Account | Registration, password login, TOTP verification, logout, current user, password reset/change, locale setting |
+| MFA/session | TOTP setup/enable, recovery-code rotation, session listing/revocation |
+| API tokens | Create, list, revoke scoped `dhp_` tokens |
+| Endpoints | List/read/create/update/delete; infer Golden Schema |
+| Events | Filter/search/list/detail/attempts; single and batch replay |
+| Rules | List, test, approve, reject |
+| Webhooks | `/w/:endpointId` provider ingress and `/webhooks/telegram` callbacks |
+| Health/ops | `/health`, `/ready`, optional authenticated `/metrics` |
 
-## 3. Worker Delivery, At-Least-Once Semantics & Concurrency
+Production accounts require TOTP enrollment before accessing protected application routes. Password reset does not remove an enrolled factor. The reset email is English. Session cookies are opaque, `HttpOnly`, and stored server-side as SHA-256 digests. Session max age is 7 days absolute with 60 minutes of inactivity; at most ten sessions are kept per user. API tokens are opaque, scope-checked on each request, expire within 365 days, and are revocable.
 
-- Delivery is **at-least-once** (never claimed as exactly-once): downstream targets may accept a webhook just before DriftHeal crashes before recording completion. Every retry and manual replay sends the exact same `x-driftheal-event-id` header so targets can deduplicate safely.
-- `next_attempt_at` represents retry scheduling only; temporary worker ownership uses dedicated `lease_expires_at` and `lease_owner` columns (`db/003_worker_lease.sql`).
-- `listDueEvents` claims rows atomically with `FOR UPDATE SKIP LOCKED`, and `claimEventForReplay` uses a conditional `UPDATE ... RETURNING` scoped by `(id, owner_id)` so concurrent replays and workers cannot double-claim an event (losers receive `409 busy`).
-- Every claim increments `lease_generation`. State changes and attempt records require the same generation, lease owner, and an unexpired lease; lease renewal keeps the generation stable. A final ownership check runs immediately before outbound HTTP. An HTTP request already in flight cannot be canceled, so delivery remains at-least-once and destinations should honor the preserved event and idempotency headers.
-- Long-running event processing renews the lease for every still-pending event in the claimed batch via `renewEventLeases`; each event runs inside its own `try/catch` so a poison event cannot stall other events or tenants. Startup calls `recoverExpiredLeases`, retrying/leased events schedule a single timer aligned with the earliest due timestamp (`findNextDueEventAt`), and when the queue is empty the worker stays completely idle so serverless PostgreSQL can scale to zero. Multi-instance always-on PostgreSQL deployments can opt into periodic idle sweeps via `WORKER_IDLE_RECOVERY_INTERVAL_MS`.
-- Approving a healing rule (via dashboard or Telegram) atomically re-queues matching `drift_detected` events via `requeueDriftedEventsForRule` and wakes the worker immediately.
-- Failed network requests and `429`/`5xx` responses retry with jittered exponential backoff up to `maxAttempts`; `Retry-After` supports delta-seconds and HTTP dates, capped at 300 seconds. Other `4xx` responses are terminal and go to `dlq`.
-- `deliver_original` applies only to Golden Schema missing-required, type-mismatch, or additional-property drift, and only when both the endpoint policy and owner switch are enabled. It sends the original bytes with `X-DriftHeal-Mode`, severity, and drift ID headers, and writes an audit record and metric. Parse, auth, SSRF, transform, decryption, and delivery failures remain fail-closed.
-- Event list pages use a signed opaque cursor bound to the current owner and ordered by `(received_at DESC, id DESC)`, with a 50-event default and 100-event maximum. Search matches event IDs and idempotency keys. Batch replay accepts up to 25 `dlq`/`drift_detected` IDs, offers a dry-run preview, applies owner-scoped request limits, atomically skips leased or concurrently claimed events, and records the replayed IDs in `audit_logs`.
-- **Safe Mode vs Auto Heal**: Safe Mode holds drifted events until manual approval. Auto Heal only auto-applies unambiguous, collision-free, type-compatible deterministic field renames that drop zero incoming fields and pass Golden Schema validation inside the `worker_threads` runner. AI-suggested rules are never auto-approved. Every decision is recorded in `webhook_events.heal_decision` and `audit_logs` (`rule.auto_healed`). When a schema is fixed and an event validates directly on replay, stale `heal_decision` metadata is cleared.
-- `GET /health` remains a lightweight liveness probe (no DB query), `GET /ready` verifies PostgreSQL connectivity, and `GET /metrics` exposes bounded-cardinality Prometheus metrics only when `METRICS_TOKEN` matches.
+The product UI and Telegram drift messages support `en`, `de`, `pt-BR`, `ja`, `fr`, and `es`. Documentation, logs, JSON keys, API error codes, and password-reset emails remain English/stable.
 
-## 4. React 19 Dashboard (Mobile-First & Desktop-Responsive PWA)
+## CLI and tunnel boundaries
 
-Single-column bottom-nav layout on mobile (`< 900px`) and sticky left sidebar with multi-column grids on desktop (`>= 900px`), including English, German, Brazilian Portuguese, Japanese, French, and Spanish UI text, an account-persisted language preference, auth screens (Sign In, Sign Up with confirm password, Forgot/Reset Password with optional Cloudflare Turnstile widget configured via `GET /api/config`) and four core views:
+The repository contains a private server/web app and a separately buildable `packages/cli` package named `driftheal-cli`. The CLI supports account token login/logout/whoami, endpoints, events, rules, schema inference/validation, and tunnel open.
 
-1. **Endpoints**: Create, edit target URL and custom JSON Pointer `maskPaths` (including `*` wildcards), pause/activate, delete, copy proxy URL, infer and approve Golden Schema.
-2. **Events**: Status filter, event ID/idempotency-key search, signed cursor pagination, drift diff badges, masked original/transformed payload preview, delivery attempts, and single or previewed batch replay.
-3. **Rules**: Proposed/approved JSONata rules, editable sandbox test runner, and Approve/Reject actions.
-4. **Privacy**: Manual expired-event purge and GDPR account erasure.
+A tunnel requires a token with `tunnels:open` and a WSS connection to the user's own public DriftHeal service. The public API never opens a direct connection to a private network destination. The CLI only accepts an explicitly supplied loopback host (`localhost`, `127.0.0.1`, or `::1`) and does not accept a target URL from an event payload. Tunnel messages are bounded, authenticated, tied to the endpoint owner, and use the normal durable queue, lease, retry, and attempt log.
 
-The service worker (`driftheal-shell-v13`) caches shell assets only and never caches `/api/`, `/w/`, or `/webhooks/`.
+## Data model and migrations
 
-## 5. Privacy and Security Controls
+Migrations are ordered and idempotent. Docker runs them before starting the API; CI applies them twice against PostgreSQL 18.
 
-- **Encrypted payloads and secrets at rest (`src/crypto/payload.ts`, `src/crypto/secrets.ts`)**: `webhook_events.raw_body` and `transformed_body` are encrypted with AES-256-GCM using a fresh 96-bit random nonce per write, a versioned envelope (`v2:<keyFp>:<iv>:<tag>:<ciphertext>`), and AAD bound to `(eventId, ownerId, kind)`. Endpoint secrets (`auth_config_encrypted`, `target_secret_encrypted`) and payloads both decrypt using `DRIFTHEAL_PREVIOUS_MASTER_KEYS` during rotation via `decryptSecretWithKeyRing` and `pnpm run db:encrypt-payloads -- --rotate`. Legacy plaintext columns remain readable during phased migration and are verified before being cleared to `NULL`.
-- **Production fail-closed defaults**: When `NODE_ENV=production` and maintenance mode is off, missing `DATABASE_URL` or `DRIFTHEAL_MASTER_KEY` aborts startup rather than falling back to in-memory storage or ephemeral keys. Telegram alerts/callbacks stay disabled unless `TELEGRAM_OWNER_ID` is explicitly set to scope them to a single tenant.
-- **Rate limiting & auth hardening**: IP extraction reads from the rightmost side of `X-Forwarded-For` according to `TRUSTED_PROXY_HOPS` (default `1`) so spoofed leftmost entries cannot bypass rate limits. Webhook auth failures are limited by trusted source IP + endpoint (60 failed attempts/minute by default, when behind a configured trusted proxy); valid calls do not spend that failure budget. The endpoint's 120/minute quota is applied only after signature or secret verification succeeds, so invalid requests cannot consume it. Password reset attempts use a transactional `SELECT ... FOR UPDATE` counter (`consumePasswordResetAttempt`) so parallel guesses cannot exceed 5 attempts.
-- **Session and password policy**: Production uses `__Host-dh_session` (`Path=/`, `Secure`, `HttpOnly`, `SameSite=Lax`, no `Domain`) and sends one-year HSTS without preload; local HTTP development uses `dh_session_dev` and emits no HSTS. Login replaces the same browser's existing session. Password registration, reset, and change share a versioned local common-password denylist and 8–256 character bounds. A password change requires the current password, rotates the current browser session, and revokes other sessions. API responses use `Cache-Control: no-store`; login results are logged with request IDs and pseudonymous user references only.
-- **Bounded Ajv schema cache**: Golden Schemas are cached in a bounded LRU map (200 entries) keyed by SHA-256 of canonical JSON and compiled with a fresh `Ajv2020` instance per miss, preventing both memory growth and duplicate `$id` errors.
-- **Response stream integrity & SSRF protection**: HTTPS-only by default (`ALLOW_HTTP_TARGETS=1` only in non-production dev); blocks `localhost`, `.internal`, trailing-dot variants, private/loopback/link-local/metadata IPv4 and IPv6 ranges (including IPv4-mapped hex `::ffff:7f00:1`, IPv4-compatible `::7f00:1`, and NAT64 `64:ff9b::`), pins validated DNS addresses (with `opts?.all` support), disables IP-literal TLS `servername`, and blocks `3xx` redirects. Note that HTTPS alone does not prevent SSRF. A delivery counts as successful only when a `2xx` response stream ends cleanly within the 16 KB cap without abort, error, premature close, or timeout.
-- **JSONata safety and throughput**: Expressions run in a persistent pool of `1`–`4` Node.js `worker_threads` (`JSONATA_WORKER_POOL_SIZE`, default `2`), each with a `32 MB` old-generation cap. A worker handles one transform at a time; the FIFO queue holds at most `32` waiting jobs, and excess work returns `pool_saturated` so delivery retries instead of changing event state. Each job keeps the `150 ms` default evaluation timeout, output/input limits, forbidden-function filtering (`$eval`, `$function`, `$map`, `$sift`, `$reduce`, `$each`, `$single`, `$assert`, `$error`), and post-transform Golden Schema validation. Timed-out or crashed workers are replaced. Node.js `worker_threads` provide resource isolation, not an OS-level security sandbox.
-- **Log and AI protection (`src/webhook/mask.ts`)**: Normalizes camelCase, PascalCase, snake_case, and kebab-case keys, masks nested objects/arrays and custom endpoint JSON Pointer rules (`maskPaths`, with `*` wildcards), redacts free-text PII/secrets (emails, phone numbers, bearer tokens, card numbers, DB URLs, private keys), preserves generic technical IDs (`id`, `order_id`, `product_name`), and verifies before calling any AI API that collected sensitive values do not appear in the outgoing payload.
-- **Database TLS**: `normalizeDatabaseUrl` upgrades `sslmode=require` to `sslmode=verify-full` for strict certificate verification on managed PostgreSQL providers while leaving local non-TLS URLs unchanged.
-- **Tenant isolation**: All management, test, approve/reject, attempt lookup, and replay queries are scoped by `owner_id`.
+| Migration | Current responsibility |
+| --- | --- |
+| `001_init.sql` | Users, sessions, endpoints, healing rules, webhook events, delivery attempts, audit logs, initial constraints/indexes |
+| `002_password_reset.sql` | Single-use password-reset records and attempt bounds |
+| `003_worker_lease.sql` | Delivery lease owner/expiry and queue indexes |
+| `004_payload_encryption.sql` | Encrypted raw/transformed payload columns and phased legacy compatibility |
+| `005_auto_heal.sql` | Rule source and per-event healing decision metadata |
+| `006_mask_rules.sql` | Endpoint JSON Pointer mask paths |
+| `007_v040.sql` | Fail-open/drift policy, Standard Webhooks constraints, fencing generation, audit metadata/cursors |
+| `008_validate_v040_provider.sql` | Validates provider/auth-type constraints after the expand migration |
+| `009_user_locale.sql` | User locale preference |
+| `010_api_tokens.sql` | Scoped token digests, expiry, last use, and revocation |
+| `011_totp_sessions.sql` | Encrypted TOTP state, single-use recovery codes, session IDs/device labels/last-seen |
+| `012_cli_tunnels.sql` | HTTP vs CLI tunnel target kind and tunnel index |
 
-## 6. Reference Deployment
+The application data model is currently single-owner per account. The workspace, membership, role, environment, and config-as-code model is a v1.0 roadmap item and is not part of v0.7.0.
 
-- **API & PWA**: Docker container (`node:26-slim`, non-root `USER node`) deployed on Render (`render.yaml`, Frankfurt, `healthCheckPath: /health`, `TRUST_PROXY=1`).
-- **Database**: Neon Serverless PostgreSQL (pooled URL for runtime, direct URL for `pnpm run db:migrate`).
-- **Optional Integrations**: OpenAI-compatible AI rule suggester (`src/ai/suggest.ts`), Telegram Bot alerts/callbacks (`src/notify/telegram.ts`, `POST /webhooks/telegram`), Cloudflare Turnstile bot verification (`src/auth/turnstile.ts`), and Brevo transactional email for password resets (`src/notify/email.ts`).
-- **CI**: GitHub Actions (`.github/workflows/ci.yml`) runs migrations twice against PostgreSQL 18, requires the live database integration suite, then runs `typecheck`, `lint`, `test`, `test:load`, and `build:web` on Node 26 with `pnpm` v12.
+## Resource and failure model
+
+- PostgreSQL owns durable queue state; transient worker ownership uses expiring leases and fencing generations.
+- Worker event failures are isolated per event. Expired leases are recovered at startup and on an optional idle interval.
+- Database pool limits, worker counts, body limits, timeouts, queue depth, and response caps constrain normal resource use. See [Security Controls](security/security-controls.md) for current numeric defaults and limits.
+- A request error is handled by Hono's request-level error handler and logged with a request ID and sanitized code. Process-level crash recovery depends on Node.js and the deployment supervisor; a complete last-resort process handler is not claimed in the ASVS matrix.
+- Rate limits are local to a process. If multiple app instances are deployed, rate-limit state is not shared.
+
+## Security and privacy boundaries
+
+- Provider signatures are checked before JSON parsing. Incoming provider credentials are never forwarded.
+- SSRF filtering and DNS pinning apply to outbound webhook delivery. Redirects are disabled.
+- Payload and endpoint-secret encryption uses AES-256-GCM; key rotation uses the current and previous master-key variables.
+- Event views, logs, Telegram messages, and optional AI prompts use masked data. Raw payloads and credentials are not intentionally logged.
+- Static serving is limited to files beneath the built public root and to an extension allowlist. Missing asset paths, hidden paths, and API/webhook/tunnel paths never return the PWA index.
+- Production browser security headers, CSP reporting, same-origin response policy, and no-store API responses are covered by `src/app.test.ts` and `src/web/static.test.ts`.
+- The PWA service worker caches only the application shell; it excludes API, webhook, and tunnel traffic.
+
+## Build and test commands
+
+```bash
+pnpm run check:i18n
+pnpm run check:crypto
+pnpm run check:asvs
+pnpm run typecheck
+pnpm run lint
+pnpm test
+pnpm run test:load
+pnpm run build:web
+pnpm run build:cli
+```
+
+See [README](../README.md) for setup and configuration, [Provider Guide](providers-guide.md) for provider walkthroughs, and the [ASVS matrix](security/asvs-5.0.0-matrix.md) for requirement-level evidence and limitations.

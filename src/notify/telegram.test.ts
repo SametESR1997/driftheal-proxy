@@ -6,6 +6,47 @@ import { MemoryStore } from '../store/memory.ts'
 import { createTelegramNotifier } from './telegram.ts'
 
 describe('Telegram alerts & secure callback authorization', () => {
+  it('aborts a stalled Telegram API request at the configured timeout', async () => {
+    let aborted = false
+    const config = {
+      botToken: '12345:test-token',
+      chatId: '987654321',
+      webhookSecret: 'tg-secret',
+      timeoutMs: 5,
+      fetchImpl: async (_url: string | URL | Request, init?: RequestInit) => new Promise<Response>((_resolve, reject) => {
+        const signal = init?.signal
+        if (signal?.aborted) {
+          aborted = true
+          reject(new Error('aborted'))
+          return
+        }
+        signal?.addEventListener('abort', () => {
+          aborted = true
+          reject(new Error('aborted'))
+        }, { once: true })
+      }),
+    }
+    const store = new MemoryStore()
+    const owner = await store.createUser({ email: 'timeout@example.com', name: 'Timeout', passwordHash: 'a:b' })
+    const rule = await store.createHealingRule({
+      endpointId: '00000000-0000-4000-8000-000000000001',
+      ownerId: owner.id,
+      schemaFingerprint: 'fp_timeout',
+      jsonataExpression: '{}',
+      explanation: 'timeout test',
+      sampleDiffMasked: [],
+      status: 'proposed',
+    })
+    await createTelegramNotifier(config)({
+      ownerId: owner.id,
+      endpointName: 'Timeout endpoint',
+      provider: 'custom',
+      rule,
+      driftErrors: [],
+    })
+    assert.equal(aborted, true)
+  })
+
   it('sends masked inline alert, rejects bad secret/chat, and approves proposed rule idempotently', async () => {
     const store = new MemoryStore()
     const masterKey = generateMasterKey()

@@ -16,7 +16,12 @@ const migrationFiles = (await readdir(migrationsDir))
   .filter((name) => name.endsWith('.sql'))
   .sort((a, b) => a.localeCompare(b))
 
-const pool = new pg.Pool({ connectionString: databaseUrl })
+const pool = new pg.Pool({
+  connectionString: databaseUrl,
+  max: 1,
+  connectionTimeoutMillis: 5_000,
+  idleTimeoutMillis: 30_000,
+})
 const client = await pool.connect()
 
 try {

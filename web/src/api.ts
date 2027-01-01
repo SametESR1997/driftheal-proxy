@@ -133,7 +133,7 @@ export const api = {
     locale?: User['locale']
     turnstileToken?: string
   }) =>
-    request<{ user: User }>('/api/auth/register', { method: 'POST', body: JSON.stringify(payload) }),
+    request<{ status: 'accepted' }>('/api/auth/register', { method: 'POST', body: JSON.stringify(payload) }),
   login: (payload: { email: string; password: string; mfaCode?: string; turnstileToken?: string }) =>
     request<{ user: User }>('/api/auth/login', { method: 'POST', body: JSON.stringify(payload) }),
   forgotPassword: (payload: { email: string; turnstileToken?: string }) =>

@@ -1,0 +1,1 @@
+export const MAX_HTTP_HEADER_BYTES = 16 * 1024

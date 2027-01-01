@@ -1,16 +1,14 @@
-# Provider Verification Guide (Live Render HTTPS)
+# Provider Setup and Verification Guide
 
-Use your live Render URL (`https://driftheal-proxy.onrender.com`, or your own host URL when self-hosting) to connect and verify each webhook provider. Never paste API keys, signing secrets, or database URLs into chat or Git.
+Use the public HTTPS URL of your DriftHeal Proxy instance, or your own self-hosted instance. Never paste API keys, signing secrets, or database URLs into chat or commit them to Git.
 
 ## 1. Custom JSON
 
-1. Open the DriftHeal dashboard and go to **Endpoints**.
-2. Create a **Custom JSON** endpoint:
-   - **Target URL**: `https://httpbin.org/post` (or your real destination URL)
-   - **Verification secret**: a strong random string
-3. Copy the generated proxy URL (`/w/<endpoint-id>`).
-4. Under **Suggest Golden Schema**, paste `{"id":"ord_1","totalAmount":42}`, click **Suggest schema**, then **Approve schema**.
-5. Send a drifted payload:
+1. In **Endpoints**, create a Custom JSON endpoint.
+2. Set a destination URL and a strong verification secret.
+3. Copy the endpoint's `/w/<endpoint-id>` proxy URL.
+4. Infer and approve a Golden Schema from a representative payload.
+5. Send a signed request:
 
 ```bash
 curl -X POST "https://driftheal-proxy.onrender.com/w/<endpoint-id>" \
@@ -19,56 +17,63 @@ curl -X POST "https://driftheal-proxy.onrender.com/w/<endpoint-id>" \
   -d '{"id":"ord_2","total_amount":99}'
 ```
 
-6. Open **Events** (`drift_detected`), go to **Rules** to test and approve the rule, then click **Replay** on the event and verify it becomes `delivered`.
+6. Review `drift_detected` events, test and approve an appropriate rule, then replay the event.
 
-## 2. Stripe (Test Mode)
+## 2. Stripe (test mode)
 
-1. In DriftHeal, create a **Stripe** endpoint with your Stripe webhook signing secret (`whsec_...`).
-2. In Stripe Dashboard → **Developers → Webhooks** (Test mode), add your DriftHeal proxy URL.
-3. Subscribe to `payment_intent.succeeded` and send a test event.
-4. DriftHeal verifies `Stripe-Signature` (`v1` HMAC-SHA256 over `timestamp.rawBody`, ignores `v0`, enforces 300 s tolerance) before parsing JSON.
+1. Create a Stripe endpoint using its webhook signing secret (`whsec_...`).
+2. Add the DriftHeal proxy URL in Stripe's **Developers → Webhooks** settings.
+3. Subscribe to the event types you need and send a test event.
+4. DriftHeal verifies Stripe's `v1` HMAC-SHA256 over `timestamp.rawBody` with a 300-second tolerance before parsing the body. Previous signing keys can be used during key rotation.
 
 ## 3. Shopify
 
-1. In DriftHeal, create a **Shopify** endpoint with your Shopify app client secret.
-2. Point your Shopify webhook topic (e.g., `orders/create`) to the DriftHeal proxy URL.
-3. Trigger a test notification in Shopify Admin.
-4. DriftHeal verifies `X-Shopify-Hmac-SHA256` (base64 HMAC-SHA256 over exact raw bytes) and returns `202` quickly before delivering asynchronously.
+1. Create a Shopify endpoint using the app client secret.
+2. Set the webhook topic destination to the DriftHeal proxy URL.
+3. Trigger a test notification from Shopify Admin.
+4. DriftHeal checks `X-Shopify-Hmac-SHA256` (base64 HMAC-SHA256 over the exact request bytes) and returns `202` after the event is durable.
 
 ## 4. Standard Webhooks
 
-Choose exactly one algorithm for each endpoint: HMAC-SHA256 `v1` using `whsec_...`, or Ed25519 `v2a` using `whpk_...` and the sender-assigned endpoint ID. During rotation, set the current and previous key from the same algorithm; a `v2a` endpoint rejects `v1` signatures and vice versa. Keep the sender's signing key and endpoint ID in its provider configuration, not in the payload.
+Choose exactly one verification algorithm for each endpoint: HMAC-SHA256 `v1` (`whsec_...`) or Ed25519 `v2a` (`whpk_...`) with the sender's endpoint ID. A `v2a` endpoint rejects `v1` signatures and vice versa. During key rotation, the current and previous keys must use the same algorithm.
 
-DriftHeal verifies `webhook-id`, the Unix-seconds `webhook-timestamp`, and `webhook-signature` over the exact body bytes before parsing. `webhook-id` becomes the endpoint-scoped idempotency key. Reusing it with a different body returns `409 idempotency_conflict`.
+DriftHeal verifies `webhook-id`, Unix-seconds `webhook-timestamp`, and `webhook-signature` over exact body bytes. `webhook-id` is the endpoint-scoped idempotency key. Reusing it with different raw bytes returns `409 idempotency_conflict`.
 
-## 4. n8n
+## 5. n8n
 
-1. Create an **n8n** endpoint in DriftHeal with a shared secret.
-2. In your n8n **HTTP Request** node, set **Method** to `POST`, **URL** to the DriftHeal proxy URL, and configure **Header Auth** (`X-Webhook-Secret`) or **Bearer Auth**.
-3. Send JSON body with a stable `id` field so retries deduplicate cleanly.
+1. Create an n8n endpoint with a shared secret.
+2. Configure an HTTP Request node with `POST`, the DriftHeal proxy URL, JSON body, and either `X-Webhook-Secret` or Bearer Auth.
+3. Include a stable event ID when the sender supports it so retries can deduplicate.
 
 ## 6. Make
 
-1. Create a **Make** endpoint in DriftHeal.
-2. In Make's HTTP module, store the **exact** header value (including any `Bearer ` prefix) in an **API key** keychain entry placed **In the header**.
-3. Remember: Make static credentials authenticate the sender, not the payload body — always include an `id` field for idempotency.
+1. Create a Make endpoint.
+2. In the HTTP module, store the exact secret/header value (including `Bearer ` when used) in a keychain entry configured **In the header**.
+3. Keep a stable event identifier in the payload for idempotency.
 
-## 7. Zapier (Webhooks by Zapier)
+## 7. Zapier
 
-1. Create a **Zapier** endpoint in DriftHeal (shared secret header or Basic Auth).
-2. In the Zap action, set **Headers → `X-Webhook-Secret`** to match your secret, or use **Basic Auth** formatted as `username|password` (pipe separator).
-3. Include a unique `id` field in the Zap payload for deduplication.
+1. Create a Zapier endpoint with a shared secret header or Basic Auth.
+2. Set `X-Webhook-Secret`, or configure Basic Auth using the username and password values.
+3. Include a unique event identifier when possible.
 
-## Optional: Telegram Drift Alerts & Safe Approval
+## 8. CLI tunnel to a local service
 
-Set these environment variables in Render to receive masked alerts with inline **Approve** / **Reject** buttons:
+1. Create an endpoint with delivery target kind **CLI tunnel**.
+2. Create a scoped API token that includes `tunnels:open`.
+3. Install/build the CLI as described in [packages/cli/README.md](../packages/cli/README.md).
+4. Run the CLI on a machine that can reach the local service:
 
-- `TELEGRAM_BOT_TOKEN`
-- `TELEGRAM_CHAT_ID`
-- `TELEGRAM_WEBHOOK_SECRET` (random string verified via `X-Telegram-Bot-Api-Secret-Token`)
-- `PUBLIC_BASE_URL` (your Render URL)
+```bash
+driftheal auth login --api-url https://driftheal-proxy.onrender.com
+driftheal tunnel open <endpoint-id> --target http://127.0.0.1:8080/hooks
+```
 
-Register your webhook with Telegram:
+The CLI uses WSS to connect outward to that public DriftHeal instance. It forwards events only to the exact loopback URL supplied on the command line. The webhook sender cannot supply the local target. If the connection drops, the durable worker lease and retry policy handle recovery.
+
+## Optional Telegram drift alerts and approvals
+
+Set `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `TELEGRAM_WEBHOOK_SECRET`, `TELEGRAM_OWNER_ID`, and `PUBLIC_BASE_URL`. `TELEGRAM_OWNER_ID` scopes alerts and approval callbacks to one account. Register the callback URL with Telegram:
 
 ```bash
 curl -X POST "https://api.telegram.org/bot<BOT_TOKEN>/setWebhook" \
@@ -76,10 +81,13 @@ curl -X POST "https://api.telegram.org/bot<BOT_TOKEN>/setWebhook" \
   -d '{"url":"https://driftheal-proxy.onrender.com/webhooks/telegram","secret_token":"<TELEGRAM_WEBHOOK_SECRET>"}'
 ```
 
-## Optional: AI Drift Suggestions (Safe Mode)
+Telegram messages contain masked drift information. They are not translated outside the six supported product locales.
 
-Set these environment variables in Render to enable AI-proposed JSONata rules (masked payloads only, always sandbox-tested and saved as `proposed`):
+## Optional AI drift suggestions
 
-- `AI_API_URL` (OpenAI-compatible `/v1/chat/completions` endpoint)
-- `AI_API_KEY`
-- `AI_MODEL`
+Set `AI_API_URL`, `AI_API_KEY`, and `AI_MODEL` for an OpenAI-compatible endpoint. DriftHeal sends masked data, checks the generated rule in the bounded JSONata worker pool, and saves successful suggestions as proposals for human review. AI rules are not auto-approved.
+
+## Optional Turnstile and password reset email
+
+- `TURNSTILE_SITE_KEY` and `TURNSTILE_SECRET_KEY` enable Cloudflare verification on registration, login, and forgot-password requests. Verification fails closed on missing or unverifiable tokens.
+- `BREVO_API_KEY`, `BREVO_TEMPLATE_ID`, `MAIL_FROM_EMAIL`, and `MAIL_FROM_NAME` enable password-reset delivery. Email content remains English. If using a configured Brevo template, update it separately using [`brevo-password-reset-template.html`](brevo-password-reset-template.html).
