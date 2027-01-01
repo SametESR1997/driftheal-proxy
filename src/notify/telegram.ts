@@ -12,6 +12,7 @@ export interface TelegramConfig {
   ownerId?: string
   publicBaseUrl?: string
   fetchImpl?: typeof fetch
+  timeoutMs?: number
 }
 
 export interface DriftAlertInput {
@@ -24,6 +25,22 @@ export interface DriftAlertInput {
 }
 
 export type DriftNotifier = (input: DriftAlertInput) => Promise<void>
+const DEFAULT_TELEGRAM_TIMEOUT_MS = 5_000
+
+async function fetchWithTimeout(
+  fetchFn: typeof fetch,
+  input: string,
+  init: RequestInit,
+  timeoutMs: number,
+): Promise<Response> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    return await fetchFn(input, { ...init, signal: controller.signal })
+  } finally {
+    clearTimeout(timer)
+  }
+}
 
 export function loadTelegramConfigFromEnv(): TelegramConfig | undefined {
   const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim()
@@ -85,6 +102,7 @@ export function parseTelegramCallback(
 
 export function createTelegramNotifier(config: TelegramConfig): DriftNotifier {
   const fetchFn = config.fetchImpl ?? fetch
+  const timeoutMs = config.timeoutMs ?? DEFAULT_TELEGRAM_TIMEOUT_MS
 
   return async (input: DriftAlertInput): Promise<void> => {
     if (config.ownerId && input.ownerId && input.ownerId !== config.ownerId) {
@@ -114,7 +132,7 @@ export function createTelegramNotifier(config: TelegramConfig): DriftNotifier {
       .join('\n\n')
 
     try {
-      await fetchFn(`https://api.telegram.org/bot${config.botToken}/sendMessage`, {
+      await fetchWithTimeout(fetchFn, `https://api.telegram.org/bot${config.botToken}/sendMessage`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
@@ -129,7 +147,7 @@ export function createTelegramNotifier(config: TelegramConfig): DriftNotifier {
             ],
           },
         }),
-      })
+      }, timeoutMs)
     } catch {
       // Never fail webhook processing if an outbound alert cannot be sent.
     }
@@ -143,11 +161,11 @@ export async function answerTelegramCallback(
 ): Promise<void> {
   const fetchFn = config.fetchImpl ?? fetch
   try {
-    await fetchFn(`https://api.telegram.org/bot${config.botToken}/answerCallbackQuery`, {
+    await fetchWithTimeout(fetchFn, `https://api.telegram.org/bot${config.botToken}/answerCallbackQuery`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ callback_query_id: callbackQueryId, text }),
-    })
+    }, config.timeoutMs ?? DEFAULT_TELEGRAM_TIMEOUT_MS)
   } catch {
     // Best-effort acknowledgement to Telegram UI.
   }

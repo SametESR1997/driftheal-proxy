@@ -273,6 +273,7 @@ function AuthView({
   const [turnstileToken, setTurnstileToken] = useState('')
   const [turnstileResetKey, setTurnstileResetKey] = useState(0)
   const [resetEmail, setResetEmail] = useState('')
+  const [loginEmail, setLoginEmail] = useState('')
   const [info, setInfo] = useState<string | null>(null)
   const [resendCount, setResendCount] = useState(0)
   const [resendVerificationRequired, setResendVerificationRequired] = useState(false)
@@ -333,7 +334,10 @@ function AuthView({
             locale,
             turnstileToken: turnstileToken || undefined,
           })
-          onAuthenticated(res.user)
+          if (res.status !== 'accepted') return 'ui.request_failed'
+          setLoginEmail(email)
+          setInfo('ui.registration_accepted_sign_in_to_continue')
+          switchMode('login', true)
           return null
         }
         if (mode === 'login') {
@@ -455,8 +459,8 @@ function AuthView({
             type="email"
             required
             autoComplete="email"
-            defaultValue={mode === 'reset' ? resetEmail : undefined}
-            key={mode === 'reset' ? `reset-${resetEmail}` : mode}
+            defaultValue={mode === 'reset' ? resetEmail : mode === 'login' ? loginEmail : undefined}
+            key={mode === 'reset' ? `reset-${resetEmail}` : mode === 'login' ? `login-${loginEmail}` : mode}
           />
         </div>
 

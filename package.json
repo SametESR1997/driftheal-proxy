@@ -1,6 +1,16 @@
 {
   "name": "driftheal-proxy",
   "version": "0.7.0",
+  "description": "Webhook proxy and reliability dashboard with schema drift detection, durable delivery, scoped CLI access, and owner-operated WSS tunnels.",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/SametESR1997/driftheal-proxy.git"
+  },
+  "homepage": "https://driftheal-proxy.onrender.com",
+  "bugs": {
+    "url": "https://github.com/SametESR1997/driftheal-proxy/issues"
+  },
+  "keywords": ["webhooks", "webhook-proxy", "json-schema", "schema-drift", "typescript", "postgresql"],
   "private": true,
   "license": "Apache-2.0",
   "type": "module",
@@ -16,7 +26,8 @@
     "lint": "eslint src web",
     "check:i18n": "node --experimental-strip-types scripts/check-i18n.ts",
     "check:crypto": "node scripts/check-crypto-inventory.mjs",
-    "test": "pnpm run build:cli && node --test src/webhook/ingest.test.ts src/webhook/providers.test.ts src/webhook/standard-webhooks.test.ts src/webhook/mask.test.ts src/webhook/mask-path-input.test.ts src/crypto/secrets.test.ts src/crypto/payload.test.ts src/auth/security.test.ts src/auth/totp.test.ts src/schema/transform.test.ts src/transform/jsonata-pool.test.ts src/ai/suggest.test.ts src/notify/telegram.test.ts src/delivery/ssrf.test.ts src/delivery/worker.test.ts src/delivery/auto-heal.test.ts src/observability/observability.test.ts src/maintenance.test.ts src/store/postgres.test.ts src/store/postgres.live.test.ts src/tunnel/hub.test.ts packages/cli/src/tunnel.test.ts src/app.test.ts"
+    "check:asvs": "node scripts/check-asvs.mjs",
+    "test": "pnpm run build:cli && node --test src/web/http-transport.test.ts src/web/static.test.ts src/webhook/ingest.test.ts src/webhook/providers.test.ts src/webhook/standard-webhooks.test.ts src/webhook/mask.test.ts src/webhook/mask-path-input.test.ts src/crypto/secrets.test.ts src/crypto/payload.test.ts src/auth/security.test.ts src/auth/totp.test.ts src/schema/transform.test.ts src/transform/jsonata-pool.test.ts src/ai/suggest.test.ts src/notify/telegram.test.ts src/delivery/ssrf.test.ts src/delivery/worker.test.ts src/delivery/auto-heal.test.ts src/observability/observability.test.ts src/maintenance.test.ts src/store/postgres.test.ts src/store/postgres.live.test.ts src/tunnel/hub.test.ts packages/cli/src/tunnel.test.ts src/app.test.ts"
   },
   "dependencies": {
     "@hono/node-server": "^2.2.0",

@@ -342,5 +342,6 @@
   "ui.cli_tunnel": "CLI トンネル",
   "ui.cli_tunnel_local_target": "トンネルを開くときに CLI でループバック先を指定します。",
   "ui.cli_tunnel_command_help": "ローカルサービスに接続できる端末で次のコマンドを実行してください:",
-  "ui.start_mfa_setup": "MFA の設定を開始"
+  "ui.start_mfa_setup": "MFA の設定を開始",
+  "ui.registration_accepted_sign_in_to_continue": "リクエストを受け付けました。このメールアドレスでサインインして続行してください。すでにアカウントに登録されている場合は、現在のパスワードを使うか、パスワードをリセットしてください。"
 }

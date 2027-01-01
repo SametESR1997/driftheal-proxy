@@ -321,6 +321,7 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
       : 1
   const metrics = config.metrics ?? defaultMetrics
   const logger = config.logger ?? defaultLogger
+  const dummyPasswordHash = hashPassword(randomBytes(32).toString('hex'))
   const sessionCookieName = secureCookies ? '__Host-dh_session' : DEVELOPMENT_SESSION_COOKIE
   const clearLegacySessionCookie = (c: Context<AppEnv>) =>
     deleteCookie(c, LEGACY_SESSION_COOKIE, { path: '/', secure: secureCookies, sameSite: 'Lax' })
@@ -411,6 +412,11 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
     maxRequests: 60,
     nowMs,
   })
+  const cspReportRateLimit = createRateLimiter({
+    windowMs: 60_000,
+    maxRequests: 30,
+    nowMs,
+  })
   // Read from the right side of X-Forwarded-For using trustedProxyHops so spoofed
   // client-supplied leftmost entries cannot bypass IP rate limits.
   const clientKeyOf = (headers: Headers, remoteAddress?: string): string => {
@@ -430,6 +436,15 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
   const app = new Hono<AppEnv>()
 
   app.use('*', requestId())
+  app.use('*', async (c, next) => {
+    const supportedMethods = new Set(['GET', 'HEAD', 'POST', 'PATCH', 'DELETE', 'OPTIONS'])
+    if (!supportedMethods.has(c.req.method.toUpperCase())) {
+      c.header('Allow', 'GET, HEAD, POST, PATCH, DELETE, OPTIONS')
+      return c.body(null, 405)
+    }
+    await next()
+    return
+  })
   app.use(
     '*',
     secureHeaders({
@@ -449,10 +464,12 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
         frameAncestors: ["'none'"],
         workerSrc: ["'self'"],
         manifestSrc: ["'self'"],
+        reportUri: '/csp-report',
       },
       xFrameOptions: 'DENY',
       referrerPolicy: 'no-referrer',
       xContentTypeOptions: 'nosniff',
+      crossOriginOpenerPolicy: 'same-origin',
     }),
   )
   app.use('*', async (c, next) => {
@@ -515,6 +532,50 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
       return c.json({ status: 'not_ready' }, 503)
     }
   })
+
+  // CSP reports are untrusted telemetry. Keep the body bounded, rate-limit by
+  // client, and log only a normalized directive (never URLs or raw report data).
+  app.post(
+    '/csp-report',
+    bodyLimit({
+      maxSize: 8 * 1024,
+      onError: (c) => c.body(null, 413),
+    }),
+    async (c) => {
+      const limit = cspReportRateLimit(
+        'csp_report',
+        clientKeyOf(c.req.raw.headers, c.env?.incoming?.socket?.remoteAddress),
+      )
+      if (!limit.allowed) return c.body(null, 429)
+      try {
+        const body = await c.req.json<unknown>()
+        const candidate = Array.isArray(body)
+          ? (body[0] as { body?: unknown } | undefined)?.body
+          : body && typeof body === 'object' && 'csp-report' in body
+            ? (body as { 'csp-report'?: unknown })['csp-report']
+            : body
+        if (candidate && typeof candidate === 'object') {
+          const record = candidate as Record<string, unknown>
+          const rawDirective = record['effective-directive'] ?? record['violated-directive']
+          const directive = typeof rawDirective === 'string' && /^[a-z-]{1,64}$/i.test(rawDirective)
+            ? rawDirective.toLowerCase()
+            : 'unknown'
+          logger.warn({
+            component: 'csp',
+            operation: 'violation_report',
+            requestId: c.get('requestId'),
+            outcome: 'observed',
+            errorCode: 'csp_violation',
+            meta: { directive },
+          })
+        }
+      } catch {
+        // Browsers may send malformed or unsupported report formats. Do not
+        // reflect the body or turn a telemetry endpoint into an error oracle.
+      }
+      return c.body(null, 204)
+    },
+  )
 
   app.get('/metrics', (c) => {
     if (!config.metricsToken) {
@@ -856,27 +917,27 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
     if (isCommonPassword(password)) {
       return c.json({ error: 'common_password' }, 400)
     }
+    // Hash before checking email so existing and new valid registration requests
+    // both pay the password-hash cost and receive the same public response.
+    const passwordHash = await hashPassword(password)
     const existing = await store.findUserByEmail(email)
     if (existing) {
-      return c.json({ error: 'email_in_use' }, 409)
+      return c.json({ status: 'accepted' }, 202)
     }
-    const passwordHash = await hashPassword(password)
     let user
     try {
       user = await store.createUser({ email, name, passwordHash, locale })
     } catch (err) {
       if (err instanceof Error && err.message === 'email_already_exists') {
-        return c.json({ error: 'email_in_use' }, 409)
+        return c.json({ status: 'accepted' }, 202)
       }
       throw err
     }
-    await deleteBrowserSessions(c)
-    await issueSession(c, user.id)
     logger.info({
       component: 'auth', operation: 'register', requestId: c.get('requestId'),
-      outcome: 'success', meta: { userRef: sha256Hex(user.id) },
+      outcome: 'accepted', meta: { userRef: sha256Hex(user.id) },
     })
-    return c.json({ user: { id: user.id, name: user.name, email: user.email, failOpenEnabled: user.failOpenEnabled, locale: user.locale, mfaEnabled: Boolean(user.totpEnabledAtIso) } }, 201)
+    return c.json({ status: 'accepted' }, 202)
   })
 
   api.post('/auth/login', async (c) => {
@@ -892,7 +953,9 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
       return c.json({ error: 'invalid_credentials' }, 401)
     }
     const user = await store.findUserByEmail(email)
-    if (!user || !user.passwordHash || !(await verifyPassword(password, user.passwordHash))) {
+    const storedPasswordHash = user?.passwordHash ?? await dummyPasswordHash
+    const passwordMatches = await verifyPassword(password, storedPasswordHash)
+    if (!user || !user.passwordHash || !passwordMatches) {
       logLogin(c, 'failure', user ? sha256Hex(user.id) : loginUserRef(email))
       return c.json({ error: 'invalid_credentials' }, 401)
     }

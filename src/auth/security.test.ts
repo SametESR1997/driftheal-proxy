@@ -216,7 +216,7 @@ describe('Confirm password, Turnstile, and password reset flow', () => {
     assert.equal(mismatch.status, 400)
     assert.equal(((await mismatch.json()) as { error: string }).error, 'passwords_do_not_match')
 
-    // Valid registration creates session
+    // Valid registration is accepted, and login creates the session.
     const reg = await app.request('/api/auth/register', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -228,10 +228,15 @@ describe('Confirm password, Turnstile, and password reset flow', () => {
         turnstileToken: 'ok-token',
       }),
     })
-    assert.equal(reg.status, 201)
-    const cookieMatch = (reg.headers.get('set-cookie') ?? '').match(/(__Host-dh_session|dh_session_dev|dh_session)=([^;]+)/)
-    assert.ok(cookieMatch)
-    const oldCookie = `${cookieMatch[1]}=${cookieMatch[2]}`
+    assert.equal(reg.status, 202)
+    assert.deepEqual(await reg.json(), { status: 'accepted' })
+    const initialLogin = await app.request('/api/auth/login', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'alice@example.com', password: 'Maple-Quartz!47', turnstileToken: 'ok-token' }),
+    })
+    assert.equal(initialLogin.status, 200)
+    const oldCookie = extractSessionCookie(initialLogin)
 
     // Unknown email returns 200 ok without sending email (anti-enumeration)
     const unknownReset = await app.request('/api/auth/forgot-password', {
@@ -410,7 +415,14 @@ describe('Confirm password, Turnstile, and password reset flow', () => {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ name: 'Session User', email: 'session@example.com', password: 'Maple-Quartz!47', confirmPassword: 'Maple-Quartz!47' }),
     })
-    const firstCookie = extractSessionCookie(registration)
+    assert.equal(registration.status, 202)
+    const initialLogin = await app.request('/api/auth/login', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'session@example.com', password: 'Maple-Quartz!47' }),
+    })
+    assert.equal(initialLogin.status, 200)
+    const firstCookie = extractSessionCookie(initialLogin)
     const login = await app.request('/api/auth/login', {
       method: 'POST',
       headers: { cookie: firstCookie, 'content-type': 'application/json' },
@@ -435,14 +447,20 @@ describe('Confirm password, Turnstile, and password reset flow', () => {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ name: 'Secure User', email: 'secure@example.com', password: 'Maple-Quartz!47', confirmPassword: 'Maple-Quartz!47' }),
     })
-    assert.equal(response.status, 201)
-    const headers = response.headers.get('set-cookie') ?? ''
-    assert.match(headers, /__Host-dh_session=[^;,]+/)
-    assert.match(headers, /HttpOnly/i)
-    assert.match(headers, /Secure/i)
-    assert.match(headers, /SameSite=Lax/i)
-    assert.match(headers, /Path=\//i)
-    assert.doesNotMatch(headers, /Domain=/i)
+    assert.equal(response.status, 202)
+    const login = await app.request('https://driftheal.example/api/auth/login', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'secure@example.com', password: 'Maple-Quartz!47' }),
+    })
+    assert.equal(login.status, 200)
+    const sessionHeaders = login.headers.get('set-cookie') ?? ''
+    assert.match(sessionHeaders, /__Host-dh_session=[^;,]+/)
+    assert.match(sessionHeaders, /HttpOnly/i)
+    assert.match(sessionHeaders, /Secure/i)
+    assert.match(sessionHeaders, /SameSite=Lax/i)
+    assert.match(sessionHeaders, /Path=\//i)
+    assert.doesNotMatch(sessionHeaders, /Domain=/i)
     assert.match(response.headers.get('strict-transport-security') ?? '', /max-age=31536000/i)
     assert.doesNotMatch(response.headers.get('strict-transport-security') ?? '', /preload/i)
     assert.equal(response.headers.get('cache-control'), 'no-store')
@@ -453,7 +471,13 @@ describe('Confirm password, Turnstile, and password reset flow', () => {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ name: 'Dev User', email: 'dev@example.com', password: 'Maple-Quartz!47', confirmPassword: 'Maple-Quartz!47' }),
     })
-    assert.match(local.headers.get('set-cookie') ?? '', /dh_session_dev=/)
+    assert.equal(local.status, 202)
+    const localLogin = await localApp.request('/api/auth/login', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'dev@example.com', password: 'Maple-Quartz!47' }),
+    })
+    assert.match(localLogin.headers.get('set-cookie') ?? '', /dh_session_dev=/)
     assert.equal(local.headers.get('strict-transport-security'), null)
   })
 
@@ -479,7 +503,7 @@ describe('Confirm password, Turnstile, and password reset flow', () => {
         confirmPassword: password,
       }),
     })
-    assert.equal(registration.status, 201)
+    assert.equal(registration.status, 202)
     const user = await store.findUserByEmail('long-password@example.com')
     assert.ok(user?.passwordHash)
     const login = await app.request('/api/auth/login', {

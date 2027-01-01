@@ -342,5 +342,6 @@
   "ui.cli_tunnel": "CLI tunnel",
   "ui.cli_tunnel_local_target": "The CLI supplies a loopback target when the tunnel is opened.",
   "ui.cli_tunnel_command_help": "Start this command on the machine that can reach your local service:",
-  "ui.start_mfa_setup": "Start MFA setup"
+  "ui.start_mfa_setup": "Start MFA setup",
+  "ui.registration_accepted_sign_in_to_continue": "Your request was received. Sign in with this email to continue. If it already belongs to an account, use your current password or reset it."
 }

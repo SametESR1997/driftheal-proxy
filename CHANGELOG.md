@@ -17,13 +17,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Added active-session listing and revocation with device labels, last-seen time, 60-minute idle expiry, seven-day absolute expiry, and re-authentication for sensitive actions.
 - Added scoped WSS CLI tunnels that deliver queued webhooks only to an explicitly configured loopback service.
 - Added an offline, version-pinned password blocklist and reset-code HMAC storage, ten-session cap, password re-authentication for MFA changes, and session revocation on MFA changes.
-- Added the ASVS 5.0.0 L1/L2 verification matrix and V11/V15 L3 assessment, plus a reviewed crypto inventory enforced in CI.
+- Added a complete ASVS 5.0.0 matrix for all 345 official requirements and an item-by-item self-assessment for all 92 L3 requirements. Partial controls and N/A rationales are explicit; the official OWASP CSV and attribution notice are checked in.
 - Added WebSocket Origin validation, browser session clearing after authentication failure, and security event logging without request contents.
 
 ### Changed
 
 - Set the app, API, delivery user-agent, CLI package, and PWA shell cache to v0.7.0/v14.
 - Reduced TOTP acceptance to the current 30-second counter and increased recovery codes to 130 bits of entropy.
+- Added CSP violation reporting with bounded, rate-limited, redacted reports; explicit HTTP method and 16 KiB header bounds; and tests for HTTP framing/header rejection.
+- Restricted static serving to built public files and allowlisted extensions. Missing assets and server-owned paths return 404 instead of the PWA shell.
+- Registration now returns a generic accepted response without opening a session, including when an account already exists or is created concurrently; sign-in uses the same credential failure for unknown accounts and incorrect passwords.
+- Documented current architecture, setup, browser security requirements, and operational limits against the v0.7.0 code. Added the ASVS completeness/evidence check to CI without changing the application or CLI version.
 
 ## [0.6.1] - 2027-01-01
 

@@ -1,71 +1,83 @@
 # Security Controls and Operational Boundaries
 
-This document records the product's security behavior and the evidence scope used by the ASVS 5.0.0 matrix. It describes the current implementation on the v0.7.0 pull request branch. Deployment-provider settings that cannot be established from this repository are called out explicitly.
+This document describes DriftHeal Proxy v0.7.0 as implemented in this repository and identifies controls that depend on the hosting provider or operator. It is evidence for the project ASVS self-assessment, not a product certification.
 
-## Authentication and Passwords
+## Authentication and account security
 
-- Accounts use an email address and a password. The server accepts 8 to 256 characters without trimming, case folding, or character-composition rules. Password fields use `type=password`; browser paste and password managers remain enabled.
-- Passwords are checked locally against the pinned SecLists xato-net top-100,000 breach-derived corpus. The application embeds the first 5,000 unique entries from that source which meet the 8 to 256 character password policy, plus a local common-password and DriftHeal context-word set. The submitted password is never sent to a password-check service. This corpus originates from the public Mark Burnett dataset collected through 2015 and will not contain every newer breach. Source revision and digest are in `src/auth/breached-passwords.ts`; the upstream MIT notice is in `licenses/SECLists-MIT.txt`.
-- Passwords are stored as salted scrypt hashes. No periodic password rotation is required. Users can change a password after entering the current password; reset codes do not remove an enrolled MFA factor.
-- Authentication pathways are password login, password plus TOTP/recovery code after MFA enrollment, email password reset, and scoped opaque `dhp_` API tokens for the CLI. Websocket tunnels require a token with `tunnels:open` scope. There is no OAuth, OIDC, SAML, SMS, or passwordless login pathway.
-- TOTP seeds are 160-bit CSPRNG values encrypted at rest. Codes use the RFC 6238 SHA-1 six-digit format and are accepted only in the current 30-second counter. A counter is consumed atomically, so the same TOTP cannot authenticate twice.
-- MFA enrollment produces ten single-use recovery codes, each containing 130 bits from a CSPRNG. Only SHA-256 digests are stored. Enabling MFA and rotating recovery codes require the current password; rotation also requires a current TOTP code. Enabling MFA and recovery-code rotation revoke all other sessions.
-- Password reset codes are six-digit, bound to one user and one active reset request, valid for 10 minutes, consumed once, and capped at five verification attempts. Their stored digest is HMAC-SHA-256 under `DRIFTHEAL_MASTER_KEY`, which prevents a database-only offline search of the six-digit space. Email delivery remains English.
-- The server requires TOTP enrollment before an account can use the application. Losing both the authenticator and all recovery codes has no support-driven MFA bypass or factor-reset path; the account remains protected rather than silently downgrading to password-only access.
+- Accounts use an email address and an 8–256 character password. Passwords are not trimmed or case-folded and have no character-composition rule. A versioned local blocklist checks common and breach-derived passwords; submitted passwords are never sent to a password-checking service. Passwords are stored as salted Node.js scrypt hashes.
+- Registration returns the same generic accepted response for new, existing, and concurrently-created email addresses and does not start a session. Users sign in after registration; login uses the same generic credential failure for an unknown account and a bad password.
+- Login uses password plus TOTP after enrollment. TOTP seeds are 160-bit random values encrypted at rest. Codes use the RFC 6238 six-digit, 30-second format and the server's clock; the client does not supply a time value. A counter is consumed atomically to reject reuse. Ten single-use recovery codes contain 130 bits of random material and are stored as SHA-256 lookup digests.
+- Password reset is an account recovery path, not an interactive login factor. Six-digit reset codes are bound to one user, valid for ten minutes, limited to five guesses, consumed once, and stored as HMAC-SHA-256 under `DRIFTHEAL_MASTER_KEY`. A successful reset does not disable MFA and revokes active sessions. Reset email content is English.
+- Production session cookies use `__Host-dh_session`, `Secure`, `HttpOnly`, `SameSite=Lax`, `Path=/`, and no `Domain`. Local HTTP uses the separate `dh_session_dev` name. Session tokens are opaque 256-bit random values; the database stores SHA-256 digests.
+- Sessions expire after 60 minutes idle or seven days absolute. The service allows at most ten active sessions per user. Users can inspect and revoke sessions; sensitive session and MFA changes require password and MFA reauthentication. Login replaces the current browser's earlier session.
+- API tokens start with `dhp_`, contain 32 random bytes, are stored only as SHA-256 digests, and are shown once at issuance. Default lifetime is 90 days and maximum is 365 days. Scopes include endpoint read/write, event read/replay, rule read/write, and tunnel open. Revoked and expired tokens are checked against server-side state.
+- Authentication, MFA, password-reset, webhook, replay, and Telegram limits are process-local. They are bounded in memory and do not permanently lock accounts. Multi-instance deployments need shared rate-limit storage before claiming cluster-wide enforcement.
+- The application has no OAuth/OIDC/SAML, SMS, biometric, push, WebAuthn, or administrator login path. It is currently a single-owner account model; workspace roles are a future v1.0 plan.
 
-## Session Policy
+## Request validation, authorization, and availability
 
-- Session cookies are opaque 256-bit CSPRNG tokens. The database stores SHA-256 token digests, not raw cookie values. Production uses `__Host-dh_session` with `Secure`, `HttpOnly`, `SameSite=Lax`, `Path=/`, and no `Domain` attribute.
-- Sessions expire after 60 minutes of inactivity or 7 days after creation, whichever comes first. At most 10 active sessions exist per account. Creating an eleventh session atomically removes the oldest active session. The user can view sessions and revoke one or all other sessions after entering the current password and MFA factor.
-- Login and logout replace or invalidate server-side session records. Password changes, password resets, MFA enrollment, recovery-code rotation, and account erasure invalidate affected sessions. There is no administrator role or administrator session-management console.
-- Authentication, MFA, password-reset, webhook, replay, and Telegram limits are currently process-local. Keys are hashed in memory and bounded; a multi-instance deployment must use a shared limiter before claiming cluster-wide enforcement. The current Render configuration describes one web service, but repository configuration cannot prove the active instance count or runtime settings.
+- The API applies a 1 MiB JSON body limit. User IDs scope management, events, rules, tokens, and tunnel sessions. PostgreSQL statements use bound parameters; user-controlled provider, URL, header, schema, mask, and retention fields receive server-side validation.
+- The app accepts only `GET`, `HEAD`, `POST`, `PATCH`, `DELETE`, and `OPTIONS`; other methods receive `405` with an `Allow` header. Unknown API, webhook, tunnel, and missing asset paths do not fall back to the PWA shell.
+- Webhook destination URLs are stored in an owner-controlled endpoint record. Delivery validates schemes, resolves and pins public addresses, rejects private/loopback/link-local/metadata IPs and redirects, applies a five-second total deadline, bounds response bodies to 16 KiB, and strips source authorization headers.
+- The CLI tunnel accepts a loopback URL explicitly supplied by the CLI operator. Webhook payloads cannot choose the target. The public server authenticates the tunnel with an API token that has `tunnels:open`; the connection is WSS and uses the existing event queue, lease, retry, and delivery-attempt flow.
+- User-authored JSONata transforms have input/expression/output limits, forbidden-function checks, a worker-thread pool of one to four workers, a queue of at most 32 jobs, and per-job timeouts. Worker threads limit process-level resource use; they are not an OS sandbox.
+- Webhook delivery is durable and asynchronous with at-least-once semantics. PostgreSQL row locks, `SKIP LOCKED`, conditional state updates, lease ownership, and fencing generations prevent stale workers from committing state.
 
-## Input, Authorization, and Availability Controls
+## Browser and API response protections
 
-- API JSON bodies are limited to 1 MiB. Authenticated management data is owner-scoped in the service/store layer; SQL statements use parameters. Endpoint provider, auth mode, header names, URL scheme, body size, retention, and schema rules are checked server-side.
-- Outbound webhook delivery validates URL schemes, resolves and pins public addresses, rejects private/loopback/link-local destinations, rejects redirects, applies timeouts, bounds response bodies, and does not forward provider authentication headers. The CLI tunnel does not accept a destination URL from a webhook payload. The CLI's local target resolution is explicit and limited to loopback addresses.
-- A public outbound webhook destination is allowlisted by an authenticated owner when it is saved to that owner's endpoint record. Delivery reads the persisted endpoint target and never takes a destination from the webhook event body. Protocol and resolved-address restrictions still apply at delivery time.
-- User-authored JSONata transforms have expression and payload size limits, forbidden function checks, a worker-thread pool capped at four workers, a queue capped at 32 jobs, output limits, and per-job timeouts. Worker threads provide process-level resource isolation within the Node process, not an operating-system security boundary.
-- Webhook ingestion is durable and asynchronous. Worker claims use PostgreSQL row locks, `SKIP LOCKED`, conditional updates, lease ownership, and generation checks. Delivery is documented as at-least-once.
-- Rate limits do not permanently lock an account. The default auth limit is 20 requests per minute per process-derived client IP; MFA verification and setup each allow 10 per 15 minutes per user; reset requests allow three per 15 minutes per client IP and each code allows five attempts. `Retry-After` is returned when a limit is exceeded.
+- The CSP denies framing, objects, and unapproved script origins; reports go to the bounded `/csp-report` endpoint. CSP reports are untrusted and only a normalized directive is logged. The app sends COOP `same-origin`, CORP `same-origin` except `/logo.png`, `nosniff`, `DENY` framing, and a no-referrer policy.
+- Production HSTS is one year with `includeSubDomains`, without `preload`. The live demo hostname is under the hosting provider's domain and cannot be independently submitted to the preload list. See [browser requirements](browser-requirements.md).
+- API responses use `Cache-Control: no-store`. Static files come only from the built public directory, only allowlisted extensions are served, and absent files return 404 instead of the SPA index.
+- API responses do not include password hashes, raw session/API tokens, TOTP seeds after enrollment, recovery-code digests, webhook signing secrets, or decrypted target secrets. Sensitive values in event views, logs, notifications, and optional AI prompts are masked or omitted.
 
-## Cryptographic Inventory and Key Lifecycle
+## Data handling and retention
 
-The source inventory is checked in CI by `pnpm run check:crypto`. It detects direct Node crypto imports and Web Crypto usage in product and test source files, then requires every discovered file to have a reviewed inventory entry.
+The service processes account email/name, password hashes, session and API-token digests, MFA ciphertext/digests, endpoint configuration, webhook headers and payloads, delivery outcomes, and audit metadata. Raw webhook request bodies are AES-256-GCM encrypted at rest with a fresh 96-bit nonce and event/owner/type-bound AAD. Endpoint secrets and TOTP seeds use authenticated encryption. Event views are masked.
 
-| Use | Primitive | Data and boundary |
+Endpoint retention is configurable and expired event payloads are automatically purged at startup and on a six-hour cleanup interval. Session rows are also purged after expiry. Account erasure scrubs endpoint configuration, schemas, rules, and event content while retaining pseudonymous audit entries. No user file-upload or document-processing feature exists.
+
+## Cryptographic inventory and key lifecycle
+
+The source inventory check (`pnpm run check:crypto`) enumerates direct Node crypto and Web Crypto use in product/test source, and CI requires a reviewed inventory entry for each discovered file.
+
+| Use | Primitive | Stored or transmitted material |
 | --- | --- | --- |
-| Stored endpoint secrets, TOTP seeds, and webhook payloads | AES-256-GCM, 256-bit key, random 96-bit IV, 128-bit tag | Master key from `DRIFTHEAL_MASTER_KEY`; payload AAD binds event, owner, and payload type |
-| Account passwords | Node.js scrypt with a random 128-bit salt | Password hash only; raw passwords are not persisted |
-| Session and API token lookup | SHA-256 digest | Opaque CSPRNG token; raw token is returned only at issuance |
-| MFA recovery-code lookup | SHA-256 digest | Each code has 130 bits of entropy before hashing |
-| Password reset-code lookup | HMAC-SHA-256 | Keyed by the master key; six-digit code is not logged or persisted in plaintext |
-| Login log pseudonyms and event schema/payload digests | HMAC-SHA-256 or SHA-256 | No plaintext credential is written to the log record |
-| Provider signature checks | HMAC-SHA-256 and Ed25519 where required by the provider protocol | Exact webhook bytes are verified before parsing |
-| TOTP | HMAC-SHA-1, RFC 6238 | Used only for authenticator compatibility, with a 30-second step |
-| Random tokens, salts, secrets, IVs, and identifiers | Node.js `randomBytes` / `randomInt` | Operating-system-backed CSPRNG |
+| Payload, endpoint secret, TOTP seed | AES-256-GCM, 256-bit key, random 96-bit nonce, 128-bit tag | Master key from `DRIFTHEAL_MASTER_KEY`; versioned envelope and authenticated associated data |
+| Password | Node.js scrypt with random 128-bit salt | Salted password hash only |
+| Session/API-token lookup | SHA-256 digest | Raw random value shown/sent only as a credential |
+| Recovery-code lookup | SHA-256 digest | Each code has 130 random bits before hashing |
+| Password-reset lookup | HMAC-SHA-256 | Keyed by the application master key |
+| Login pseudonym and event digests | HMAC-SHA-256 or SHA-256 | No plaintext credential in the log |
+| Provider signatures | HMAC-SHA-256 or Ed25519 by provider protocol | Verification against raw webhook bytes |
+| TOTP | HMAC-SHA-1, RFC 6238 | Compatibility use only, 30-second time step |
+| Random secrets, salts, IDs, and nonces | Node.js `randomBytes` / `randomInt` | Operating-system-backed CSPRNG |
 
-`DRIFTHEAL_MASTER_KEY` is a 32-byte deployment secret, never a source or build artifact. `DRIFTHEAL_PREVIOUS_MASTER_KEYS` supports read access during secret-key rotation. New ciphertext uses the active AES-GCM key and a versioned envelope. Rotation procedure: provision a new 32-byte key, place the former key in the previous-key list, deploy, run the payload re-encryption job, verify remaining old-key fingerprints are zero, then remove the previous key. The application does not implement custom public-key exchange; transport key exchange belongs to Node.js and the managed TLS edge. A post-quantum transport migration is a provider/runtime change and must be reevaluated when supported standards are approved.
+The current master key must be 32 bytes. New ciphertext uses the active key; previous keys are read during rotation. Rotate a master key by provisioning the new key, keeping the old key in `DRIFTHEAL_PREVIOUS_MASTER_KEYS`, deploying, re-encrypting records with `pnpm run db:encrypt-payloads -- --rotate`, verifying no old-key records remain, and then removing the previous key. Store provider API keys and database credentials in the deployment secret store. The application does not use an HSM or isolated key-management service today.
 
-## Communications, Data Protection, and Logging
+Suggested operational rotation schedule: rotate the application master key annually and immediately after suspected exposure; rotate provider API keys and database credentials annually and after suspected exposure; rotate endpoint signing secrets when the sender supports an overlap window; expire API tokens at their configured deadline and revoke them when their owner/device is lost. This schedule is operator guidance. Automatic provider-secret expiry and forced rotation are not implemented.
 
-| Direction | Connection and purpose |
-| --- | --- |
-| Browser and CLI to DriftHeal | Public HTTPS for the PWA/API; WSS for CLI tunnel sessions. Management API is same-origin. |
-| DriftHeal to PostgreSQL | PostgreSQL TLS with certificate verification (`sslmode=verify-full` normalization). Runtime and migration credentials are supplied through deployment environment variables. |
-| DriftHeal to a webhook destination | HTTPS by default, with validated public destinations and redirect rejection. A local tunnel uses WSS to the user's public DriftHeal server; the CLI forwards work only to an explicitly configured loopback destination. |
-| Optional integrations | Cloudflare Turnstile, Brevo password-reset email, Telegram, and an OpenAI-compatible rule suggestion endpoint. Each is disabled unless configured. Calls use HTTPS. Email copy remains English. |
-| Logs | Structured JSON to process stdout, collected by the hosting provider. Application code does not write an independent log archive or configure an external log drain. |
+## External services and resource bounds
 
-The application handles account email/name, password hashes, sessions, API-token digests and prefixes, MFA seeds and recovery-code digests, endpoint URLs/auth secrets, webhook payloads/headers, and audit metadata. Credentials, raw webhook payloads, TOTP seeds, and recovery codes are never written to application logs. Persisted webhook payloads use AES-256-GCM; event views are masked; sensitive API responses set `Cache-Control: no-store`. Browser local storage contains display preferences only; the session token is held in an HttpOnly cookie.
+| Resource | Bound or behavior | On failure |
+| --- | --- | --- |
+| Runtime PostgreSQL pool | Maximum 10 connections per app process; 5-second connection timeout; idle clients are closed after 30 seconds | Requests fail and readiness reports unavailable; queued work remains durable |
+| Migration PostgreSQL pool | One checked-out migration client; migrations run in sorted, idempotent transactions | Container startup stops on a failed migration |
+| Webhook destination | Five-second total request/DNS deadline; response body capped at 16 KiB; no redirect follow | Delivery attempt is recorded and retry/DLQ rules apply |
+| JSONata | One to four workers; max 32 queued jobs; job deadline and worker memory cap | Saturated or timed-out work is rejected/retried; failed worker is replaced |
+| Turnstile | Five-second request timeout | Authentication fails closed |
+| Brevo password reset | Eight-second request timeout | Reset request remains enumeration-resistant; email failure does not change account state |
+| AI suggestion endpoint | Bounded request timeout; only masked payloads are sent | Suggestion is discarded; webhook processing remains governed by normal delivery policy |
+| Telegram Bot API | Five-second HTTPS timeout for notifications/callback acknowledgements; webhook callback body capped at 64 KiB and callback rate limited | Notification/callback failure does not alter event authorization |
+| WSS tunnel | Per-delivery timeout; session expires after one hour; one active connection per tunnel session | Delivery enters the queue retry path |
 
-Render's logging page documents provider-side service logs and plan-dependent retention. The repository config selects the Free plan; its dashboard logs are not an application-managed immutable archive. No external log-stream destination or alerting sink is configured here, so centralized separation, retention beyond provider defaults, tamper resistance, and incident alert delivery require deployment-level evidence. See [Render logging](https://render.com/docs/logging) and [Render log streams](https://render.com/docs/log-streams).
+Rate limiting and tunnel connection distribution are process-local. Pool limits multiply by app instance count. Verify the hosting plan's connection limits before adding instances.
 
-## Dependencies and Remediation
+## Known ASVS limitations
 
-- Direct and transitive package versions and integrity metadata are pinned in `pnpm-lock.yaml`. `.npmrc` pins package resolution to `https://registry.npmjs.org/`, and CI installs with `pnpm install --frozen-lockfile`. Dependabot and CodeQL are enabled by repository configuration.
-- Dependency vulnerability remediation targets are: actively exploited issues within 24 hours; Critical within 7 days; High within 30 days; Medium within 90 days; and Low within 180 days. Review the alerts weekly, apply security updates as soon as compatible releases are available, record an owner and due date for exceptions, and do not release past a due date without a documented risk acceptance.
-- Resource-demanding components are JSONata evaluation, webhook delivery, event replay, and the WSS tunnel. They are bounded by the limits above and the queue/lease model documented in `architecture.md`.
-- Risky components are the JSONata parser/evaluator (`jsonata`), WebSocket protocol implementation (`ws`), HTTP server/framework (`@hono/node-server`, `hono`), PostgreSQL driver (`pg`), and provider SDKs/integration clients (`stripe`, optional HTTP clients). Their input boundaries are expression limits and worker encapsulation, protocol authentication/origin checks, validated parameters, TLS, and provider-specific signature verification.
-- Dangerous functionality is user-authored JSONata evaluation, outbound HTTP delivery to user-configured targets, API-token issuance, password/MFA recovery, and CLI loopback forwarding. No component evaluates JavaScript `eval` or shells out to an operating-system command at runtime. JSONata workers are not an OS sandbox; the container remains the process security boundary.
-- Changes to these components require a lockfile diff, CI, and review of the associated limits/tests. Dependabot runs weekly. The lockfile is the maintained dependency inventory; a separate production SBOM publication workflow is not configured in this repository.
+The full project matrix and all 92 Level 3 items are in `asvs-5.0.0-matrix.md` and `asvs-5.0.0-l3-self-assessment.csv`. The matrix uses `Partial` wherever code or provider evidence is incomplete and gives a reason for every `N/A`. Current external/operational gaps include HSTS preload ownership, HTTP framing/TLS-edge behavior, host trusted clock and memory encryption, adaptive risk decisions, security email notifications, factor revocation, automatic secret expiry, HSM-backed cryptography, and process-level last-resort recovery. These are not represented as passes.
+
+## Dependencies and remediation
+
+`pnpm-lock.yaml` pins direct/transitive dependency resolution and integrity. `.npmrc` selects the public npm registry, and CI installs with `pnpm install --frozen-lockfile`. Dependabot and CodeQL are enabled in the repository. The lockfile is the dependency inventory; a signed production SBOM is not currently published.
+
+Risky components include `jsonata`, `ws`, `@hono/node-server`, `hono`, and `pg`; dangerous functionality includes JSONata evaluation, outbound HTTP, API-token issuance, account recovery, and CLI loopback forwarding. See the input/resource limits above and the corresponding tests in `src/transform`, `src/delivery`, `src/tunnel`, `src/store`, and `packages/cli/src`.

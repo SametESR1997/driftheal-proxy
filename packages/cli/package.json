@@ -1,7 +1,17 @@
 {
   "name": "driftheal-cli",
   "version": "0.7.0",
-  "description": "Command line interface for managing a DriftHeal Proxy instance and forwarding webhooks to localhost.",
+  "description": "Manage DriftHeal Proxy endpoints, events, rules, schemas, and WSS tunnels to loopback webhook handlers.",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/SametESR1997/driftheal-proxy.git",
+    "directory": "packages/cli"
+  },
+  "homepage": "https://github.com/SametESR1997/driftheal-proxy/tree/main/packages/cli#readme",
+  "bugs": {
+    "url": "https://github.com/SametESR1997/driftheal-proxy/issues"
+  },
+  "keywords": ["driftheal", "webhooks", "cli", "tunnel"],
   "license": "Apache-2.0",
   "type": "module",
   "bin": {

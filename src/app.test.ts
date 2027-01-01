@@ -17,7 +17,78 @@ function extractSessionCookie(res: Response): string {
   return `${match[1]}=${match[2]}`
 }
 
+async function registerAndLogin(
+  app: ReturnType<typeof createApp>,
+  input: { name: string; email: string; password: string; confirmPassword: string; locale?: string },
+): Promise<{ registration: Response; login: Response; cookie: string }> {
+  const registration = await app.request('/api/auth/register', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(input),
+  })
+  assert.equal(registration.status, 202)
+  const login = await app.request('/api/auth/login', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ email: input.email, password: input.password }),
+  })
+  assert.equal(login.status, 200)
+  return { registration, login, cookie: extractSessionCookie(login) }
+}
+
 describe('Hono app integration', () => {
+  it('keeps production session cookie name and value below the browser size limit', async () => {
+    const app = createApp({
+      store: new MemoryStore(),
+      masterKey: generateMasterKey(),
+      secureCookies: true,
+    })
+    const { registration, login } = await registerAndLogin(app, {
+        name: 'Cookie User',
+        email: 'cookie@example.com',
+        password: 'Maple-Quartz!47',
+        confirmPassword: 'Maple-Quartz!47',
+    })
+    assert.deepEqual(await registration.json(), { status: 'accepted' })
+    const cookieHeader = login.headers.get('set-cookie') ?? ''
+    const pair = cookieHeader.split(';', 1)[0] ?? ''
+    assert.ok(pair.startsWith('__Host-dh_session='))
+    assert.ok(Buffer.byteLength(pair) <= 4096)
+    assert.match(cookieHeader, /; Secure(?:;|$)/)
+    assert.match(cookieHeader, /; HttpOnly(?:;|$)/)
+    assert.match(cookieHeader, /; SameSite=Lax(?:;|$)/)
+    assert.match(cookieHeader, /; Path=\/(?:;|$)/)
+    assert.doesNotMatch(cookieHeader, /; Domain=/i)
+  })
+
+  it('returns an identical registration response for new, existing, and raced email addresses', async () => {
+    const store = new MemoryStore()
+    const originalCreateUser = store.createUser.bind(store)
+    store.createUser = async (input) => {
+      if (input.email === 'raced@example.com') throw new Error('email_already_exists')
+      return originalCreateUser(input)
+    }
+    const app = createApp({ store, masterKey: generateMasterKey() })
+    await store.createUser({ email: 'existing@example.com', name: 'Existing', passwordHash: 'test-salt:test-hash' })
+    const register = (email: string) => app.request('/api/auth/register', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'Candidate', email, password: 'Maple-Quartz!47', confirmPassword: 'Maple-Quartz!47' }),
+    })
+    const fresh = await register('fresh@example.com')
+    const existing = await register('existing@example.com')
+    const raced = await register('raced@example.com')
+    assert.equal(fresh.status, 202)
+    assert.equal(existing.status, 202)
+    assert.equal(raced.status, 202)
+    assert.deepEqual(await fresh.json(), { status: 'accepted' })
+    assert.deepEqual(await existing.json(), { status: 'accepted' })
+    assert.deepEqual(await raced.json(), { status: 'accepted' })
+    assert.equal(fresh.headers.has('set-cookie'), false)
+    assert.equal(existing.headers.has('set-cookie'), false)
+    assert.equal(raced.headers.has('set-cookie'), false)
+  })
+
   it('records rejected authentication and validation requests without logging request content', async () => {
     const lines: string[] = []
     const app = createApp({
@@ -57,14 +128,19 @@ describe('Hono app integration', () => {
       method: 'POST', headers: { 'content-type': 'application/json', 'user-agent': 'Firefox/120 Android' },
       body: JSON.stringify({ name: 'MFA User', email: 'mfa@example.com', password: 'Maple-Quartz!47', confirmPassword: 'Maple-Quartz!47' }),
     })
-    assert.equal(registration.status, 201)
-    const cookie = extractSessionCookie(registration)
+    assert.equal(registration.status, 202)
     const preEnrollmentLogin = await app.request('/api/auth/login', {
-      method: 'POST', headers: { 'content-type': 'application/json' },
+      method: 'POST', headers: { 'content-type': 'application/json', 'user-agent': 'Firefox/120 Android' },
       body: JSON.stringify({ email: 'mfa@example.com', password: 'Maple-Quartz!47' }),
     })
     assert.equal(preEnrollmentLogin.status, 200)
     const preEnrollmentCookie = extractSessionCookie(preEnrollmentLogin)
+    const enrollmentLogin = await app.request('/api/auth/login', {
+      method: 'POST', headers: { 'content-type': 'application/json', 'user-agent': 'Firefox/120 Android' },
+      body: JSON.stringify({ email: 'mfa@example.com', password: 'Maple-Quartz!47' }),
+    })
+    assert.equal(enrollmentLogin.status, 200)
+    const cookie = extractSessionCookie(enrollmentLogin)
     const blocked = await app.request('/api/endpoints', { headers: { cookie } })
     assert.equal(blocked.status, 403)
     assert.deepEqual(await blocked.json(), { error: 'mfa_setup_required' })
@@ -201,12 +277,9 @@ describe('Hono app integration', () => {
   it('issues one-time scoped API tokens, enforces scopes, and revokes tokens', async () => {
     const store = new MemoryStore()
     const app = createApp({ store, masterKey: generateMasterKey() })
-    const registration = await app.request('/api/auth/register', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ name: 'CLI user', email: 'cli@example.com', password: 'Maple-Quartz!47', confirmPassword: 'Maple-Quartz!47' }),
+    const { cookie } = await registerAndLogin(app, {
+      name: 'CLI user', email: 'cli@example.com', password: 'Maple-Quartz!47', confirmPassword: 'Maple-Quartz!47',
     })
-    const cookie = extractSessionCookie(registration)
     const tunnel = await app.request('/api/endpoints', {
       method: 'POST',
       headers: { cookie, 'content-type': 'application/json' },
@@ -252,20 +325,14 @@ describe('Hono app integration', () => {
   it('stores account locale preferences and returns them from auth routes', async () => {
     const store = new MemoryStore()
     const app = createApp({ store, masterKey: generateMasterKey() })
-    const registration = await app.request('/api/auth/register', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        name: 'Locale User',
-        email: 'locale@example.com',
-        password: 'Maple-Quartz!47',
-        confirmPassword: 'Maple-Quartz!47',
-        locale: 'de',
-      }),
+    const { cookie } = await registerAndLogin(app, {
+      name: 'Locale User',
+      email: 'locale@example.com',
+      password: 'Maple-Quartz!47',
+      confirmPassword: 'Maple-Quartz!47',
+      locale: 'de',
     })
-    assert.equal(registration.status, 201)
-    const cookie = extractSessionCookie(registration)
-    assert.equal(((await registration.json()) as { user: { locale: string } }).user.locale, 'de')
+    assert.equal((await store.findUserByEmail('locale@example.com'))?.locale, 'de')
 
     const changed = await app.request('/api/settings/locale', {
       method: 'PATCH',
@@ -405,18 +472,9 @@ describe('Hono app integration', () => {
       },
     })
 
-    const regA = await app.request('/api/auth/register', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        name: 'Alice',
-        email: 'alice@example.com',
-        password: 'Maple-Quartz!47',
-        confirmPassword: 'Maple-Quartz!47',
-      }),
+    const { cookie: cookieA } = await registerAndLogin(app, {
+      name: 'Alice', email: 'alice@example.com', password: 'Maple-Quartz!47', confirmPassword: 'Maple-Quartz!47',
     })
-    assert.equal(regA.status, 201)
-    const cookieA = extractSessionCookie(regA)
     assert.ok(!cookieA.includes('alice'))
 
     const csrfBlocked = await app.request('/api/endpoints', {
@@ -493,17 +551,9 @@ describe('Hono app integration', () => {
     assert.equal(mismatchedLegacyAuth.status, 400)
 
     // Tenant isolation: User B cannot read User A's endpoints or events.
-    const regB = await app.request('/api/auth/register', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        name: 'Bob',
-        email: 'bob@example.com',
-        password: 'Maple-Quartz!47',
-        confirmPassword: 'Maple-Quartz!47',
-      }),
+    const { cookie: cookieB } = await registerAndLogin(app, {
+      name: 'Bob', email: 'bob@example.com', password: 'Maple-Quartz!47', confirmPassword: 'Maple-Quartz!47',
     })
-    const cookieB = extractSessionCookie(regB)
     const listB = (await (await app.request('/api/endpoints', { headers: { cookie: cookieB } })).json()) as {
       endpoints: unknown[]
     }
@@ -595,17 +645,9 @@ describe('Hono app integration', () => {
   it('rejects invalid custom header names and enforces the per-account endpoint limit', async () => {
     const store = new MemoryStore()
     const app = createApp({ store, masterKey: generateMasterKey() })
-    const registration = await app.request('/api/auth/register', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        name: 'Quota User',
-        email: 'quota@example.com',
-        password: 'Maple-Quartz!47',
-        confirmPassword: 'Maple-Quartz!47',
-      }),
+    const { cookie } = await registerAndLogin(app, {
+      name: 'Quota User', email: 'quota@example.com', password: 'Maple-Quartz!47', confirmPassword: 'Maple-Quartz!47',
     })
-    const cookie = extractSessionCookie(registration)
     const invalidHeader = await app.request('/api/endpoints', {
       method: 'POST',
       headers: { cookie, 'content-type': 'application/json' },
@@ -666,17 +708,9 @@ describe('Hono app integration', () => {
   it('does not allow a rejected healing rule to be approved later through the API', async () => {
     const store = new MemoryStore()
     const app = createApp({ store, masterKey: generateMasterKey() })
-    const registration = await app.request('/api/auth/register', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        name: 'Rule User',
-        email: 'rule-state@example.com',
-        password: 'Maple-Quartz!47',
-        confirmPassword: 'Maple-Quartz!47',
-      }),
+    const { cookie } = await registerAndLogin(app, {
+      name: 'Rule User', email: 'rule-state@example.com', password: 'Maple-Quartz!47', confirmPassword: 'Maple-Quartz!47',
     })
-    const cookie = extractSessionCookie(registration)
     const user = await store.findUserByEmail('rule-state@example.com')
     assert.ok(user)
     const endpoint = await store.createEndpoint({
@@ -724,17 +758,12 @@ describe('Hono app integration', () => {
       deliver: async () => ({ ok: false, statusCode: 503, errorCode: 'http_503', durationMs: 1 }),
       onEventAccepted: () => { kicks += 1 },
     })
-    const registration = await app.request('/api/auth/register', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        name: 'Replay User',
-        email: 'replay-wake@example.com',
-        password: 'Maple-Quartz!47',
-        confirmPassword: 'Maple-Quartz!47',
-      }),
+    const { cookie } = await registerAndLogin(app, {
+      name: 'Replay User',
+      email: 'replay-wake@example.com',
+      password: 'Maple-Quartz!47',
+      confirmPassword: 'Maple-Quartz!47',
     })
-    const cookie = extractSessionCookie(registration)
     const created = await app.request('/api/endpoints', {
       method: 'POST',
       headers: { cookie, 'content-type': 'application/json' },
@@ -786,17 +815,9 @@ describe('Hono app integration', () => {
       body: JSON.stringify({ enabled: false }),
     })
     assert.equal(unauthenticatedToggle.status, 401)
-    const registration = await app.request('/api/auth/register', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        name: 'Policy User',
-        email: 'policy@example.com',
-        password: 'Maple-Quartz!47',
-        confirmPassword: 'Maple-Quartz!47',
-      }),
+    const { cookie } = await registerAndLogin(app, {
+      name: 'Policy User', email: 'policy@example.com', password: 'Maple-Quartz!47', confirmPassword: 'Maple-Quartz!47',
     })
-    const cookie = extractSessionCookie(registration)
     const registeredUser = await store.findUserByEmail('policy@example.com')
     assert.ok(registeredUser)
     const me = await app.request('/api/auth/me', { headers: { cookie } })
@@ -856,15 +877,10 @@ describe('Hono app integration', () => {
     const secondPageJson = await secondPage.json() as { events: Array<{ id: string }>; nextCursor: string | null }
     assert.equal(secondPageJson.events.length, 1)
     assert.notEqual(firstPageJson.events[0].id, secondPageJson.events[0].id)
-    const otherUser = await app.request('/api/auth/register', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        name: 'Other User', email: 'other-policy@example.com',
-        password: 'Maple-Quartz!47', confirmPassword: 'Maple-Quartz!47',
-      }),
+    const { cookie: otherCookie } = await registerAndLogin(app, {
+      name: 'Other User', email: 'other-policy@example.com',
+      password: 'Maple-Quartz!47', confirmPassword: 'Maple-Quartz!47',
     })
-    const otherCookie = extractSessionCookie(otherUser)
     const crossTenantCursor = await app.request(
       `/api/events?limit=1&cursor=${encodeURIComponent(firstPageJson.nextCursor!)}`,
       { headers: { cookie: otherCookie } },
@@ -931,7 +947,7 @@ describe('Hono app integration', () => {
     )
   })
 
-  it('enforces authentication request limits and returns 409 on duplicate email race', async () => {
+  it('enforces authentication request limits and hides duplicate email races', async () => {
     const store = new MemoryStore()
     const origCreateUser = store.createUser.bind(store)
     store.createUser = async (input) => {
@@ -957,7 +973,9 @@ describe('Hono app integration', () => {
         confirmPassword: 'Maple-Quartz!47',
       }),
     })
-    assert.equal(raceRes.status, 409)
+    assert.equal(raceRes.status, 202)
+    assert.deepEqual(await raceRes.json(), { status: 'accepted' })
+    assert.equal(raceRes.headers.has('set-cookie'), false)
 
     const secondAuth = await app.request('/api/auth/login', {
       method: 'POST',
@@ -1054,12 +1072,25 @@ describe('Hono app integration', () => {
     assert.equal(health.status, 200)
     assert.ok(health.headers.get('content-security-policy')?.includes("frame-ancestors 'none'"))
     assert.ok(health.headers.get('content-security-policy')?.includes("base-uri 'none'"))
+    assert.ok(health.headers.get('content-security-policy')?.includes('report-uri /csp-report'))
+    assert.equal(health.headers.get('cross-origin-opener-policy'), 'same-origin')
     assert.equal(health.headers.get('x-frame-options'), 'DENY')
     assert.equal(health.headers.get('referrer-policy'), 'no-referrer')
     assert.equal(health.headers.get('x-content-type-options'), 'nosniff')
     assert.equal(health.headers.get('cross-origin-resource-policy'), 'same-origin')
-    const apiConfig = await app.request('/api/config')
+    const apiConfig = await app.request('/api/config?callback=alert')
     assert.equal(apiConfig.headers.get('cache-control'), 'no-store')
+    assert.match(apiConfig.headers.get('content-type') ?? '', /^application\/json/)
+    assert.doesNotMatch(await apiConfig.text(), /callback\(/)
+    const unsupportedMethod = await app.request('/health', { method: 'PROPFIND' })
+    assert.equal(unsupportedMethod.status, 405)
+    assert.equal(unsupportedMethod.headers.get('allow'), 'GET, HEAD, POST, PATCH, DELETE, OPTIONS')
+    const report = await app.request('/csp-report', {
+      method: 'POST',
+      headers: { 'content-type': 'application/csp-report' },
+      body: JSON.stringify({ 'csp-report': { 'violated-directive': 'script-src', 'document-uri': 'https://example.test/?secret=never-log-this' } }),
+    })
+    assert.equal(report.status, 204)
     const notFound = await app.request('/unregistered-route')
     assert.equal(notFound.status, 404)
     const emailLogo = await app.request('/logo.png?email=1')

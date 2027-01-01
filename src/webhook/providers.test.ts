@@ -41,7 +41,14 @@ describe('Provider end-to-end flows & endpoint deletion', () => {
         confirmPassword: 'Maple-Quartz!47',
       }),
     })
-    const cookieA = extractCookie(regA)
+    assert.equal(regA.status, 202)
+    const loginA = await app.request('/api/auth/login', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'prov-a@example.com', password: 'Maple-Quartz!47' }),
+    })
+    assert.equal(loginA.status, 200)
+    const cookieA = extractCookie(loginA)
 
     const regB = await app.request('/api/auth/register', {
       method: 'POST',
@@ -53,7 +60,14 @@ describe('Provider end-to-end flows & endpoint deletion', () => {
         confirmPassword: 'Maple-Quartz!47',
       }),
     })
-    const cookieB = extractCookie(regB)
+    assert.equal(regB.status, 202)
+    const loginB = await app.request('/api/auth/login', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'prov-b@example.com', password: 'Maple-Quartz!47' }),
+    })
+    assert.equal(loginB.status, 200)
+    const cookieB = extractCookie(loginB)
 
     const createEp = async (body: Record<string, unknown>) => {
       const res = await app.request('/api/endpoints', {
