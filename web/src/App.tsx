@@ -5,6 +5,7 @@ import { Switch as LiquidGlassSwitch } from '@/components/liquid-glass/controls/
 import {
   api,
   type AppPublicConfig,
+  type ApiTokenScope,
   type DeliveryAttempt,
   type Endpoint,
   type HealingRule,
@@ -265,7 +266,7 @@ function AuthView({
 }) {
   const [mode, setMode] = useState<AuthMode>('login')
   const [publicConfig, setPublicConfig] = useState<AppPublicConfig>({
-    appVersion: '0.6.1',
+    appVersion: '0.7.0',
     turnstileSiteKey: null,
     passwordResetEnabled: false,
   })
@@ -283,6 +284,7 @@ function AuthView({
   const passwordId = useId()
   const confirmPasswordId = useId()
   const codeId = useId()
+  const mfaCodeId = useId()
 
   useEffect(() => {
     void api
@@ -313,6 +315,7 @@ function AuthView({
       const confirmPassword = String(formData.get('confirmPassword') ?? '')
       const name = String(formData.get('name') ?? '').trim()
       const code = String(formData.get('code') ?? '').trim()
+      const mfaCode = String(formData.get('mfaCode') ?? '').trim()
 
       try {
         if (needsTurnstile && !turnstileToken) {
@@ -337,6 +340,7 @@ function AuthView({
           const res = await api.login({
             email,
             password,
+            mfaCode: mfaCode || undefined,
             turnstileToken: turnstileToken || undefined,
           })
           onAuthenticated(res.user)
@@ -370,6 +374,8 @@ function AuthView({
         if (msg === 'passwords_do_not_match') return "ui.passwords_do_not_match"
         if (msg === 'invalid_or_expired_code') return "ui.invalid_or_expired_reset_code"
         if (msg === 'invalid_credentials') return "ui.the_email_or_password_is_incorrect_check_your_details_or_reset_your_password"
+        if (msg === 'mfa_required') return 'ui.enter_authenticator_or_recovery_code'
+        if (msg === 'invalid_mfa_code') return 'ui.authenticator_or_recovery_code_is_invalid'
         if (msg === 'common_password') return "ui.new_password_is_too_common"
         if (msg === 'email_in_use') return "ui.an_account_with_this_email_address_already_exists_try_signing_in_or_reset_your_password"
         if (msg === 'invalid_registration') return "ui.please_check_your_name_email_and_password_requirements"
@@ -485,6 +491,13 @@ function AuthView({
               autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
             />
             {mode !== 'login' ? <p className="muted">{translate("ui.password_requirements_hint")}</p> : null}
+          </div>
+        ) : null}
+
+        {mode === 'login' ? (
+          <div className="field">
+            <label htmlFor={mfaCodeId}>{translate('ui.authenticator_or_recovery_code')}</label>
+            <input id={mfaCodeId} name="mfaCode" autoComplete="one-time-code" maxLength={28} />
           </div>
         ) : null}
 
@@ -688,7 +701,7 @@ function EndpointCard({
 
       {editing ? (
         <div className="endpoint-settings-editor">
-          <div className="field">
+          {ep.targetKind === 'http' ? <div className="field">
             <label htmlFor={editUrlId}>{translate("ui.target_url_https")}</label>
             <input
               id={editUrlId}
@@ -696,7 +709,7 @@ function EndpointCard({
               value={targetUrlDraft}
               onChange={(e) => setTargetUrlDraft(e.target.value)}
             />
-          </div>
+          </div> : null}
           <MaskPathsEditor value={maskPathsDraft} onChange={setMaskPathsDraft} />
           <div className="field">
             <label htmlFor={`drift-${ep.id}`}>{translate("ui.golden_schema_drift_policy")}</label>
@@ -733,8 +746,9 @@ function EndpointCard({
       ) : null}
 
       <p className="muted">
-        {translate("ui.target")}{" "}{ep.targetUrl} {" "}{translate("ui.auth")}{" "}{translateEnum('auth_type', ep.authConfigured ? ep.authType : 'none')} {" "}{translate("ui.retention")}{' '}
+        {translate("ui.target")}{" "}{ep.targetKind === 'cli_tunnel' ? translate('ui.cli_tunnel') : ep.targetUrl} {" "}{translate("ui.auth")}{" "}{translateEnum('auth_type', ep.authConfigured ? ep.authType : 'none')} {" "}{translate("ui.retention")}{' '}
         {formatNumber(ep.retentionDays)}{translate("ui.day_abbreviation")}</p>
+      {ep.targetKind === 'cli_tunnel' ? <p className="muted">{translate('ui.cli_tunnel_command_help')} <code>{'driftheal tunnel open '}{ep.id}{' --target http://127.0.0.1:8080/path'}</code></p> : null}
       <p className="muted">
         {translate("ui.custom_mask_paths_2")}{" "}{ep.maskPaths?.length ? ep.maskPaths.join(', ') : translateEnum('auth_type', 'none')}
       </p>
@@ -816,9 +830,11 @@ function EndpointsTab({
   const providerId = useId()
   const modeId = useId()
   const targetId = useId()
+  const targetKindId = useId()
   const secretId = useId()
   const [newMaskPaths, setNewMaskPaths] = useState<string[]>([])
   const [providerDraft, setProviderDraft] = useState<Endpoint['provider']>('custom')
+  const [targetKindDraft, setTargetKindDraft] = useState<Endpoint['targetKind']>('http')
   const [standardAlgorithm, setStandardAlgorithm] = useState<'v1' | 'v2a'>('v1')
   const [sampleText, setSampleText] = useState('{"id":"ord_1","totalAmount":42}')
   const [selectedEndpointId, setSelectedEndpointId] = useState<string>('')
@@ -861,7 +877,8 @@ function EndpointsTab({
         await api.createEndpoint({
           name: String(formData.get('name') ?? ''),
           provider,
-          targetUrl: String(formData.get('targetUrl') ?? ''),
+          targetKind: String(formData.get('targetKind') ?? 'http') as Endpoint['targetKind'],
+          targetUrl: String(formData.get('targetKind') ?? 'http') === 'cli_tunnel' ? '' : String(formData.get('targetUrl') ?? ''),
           mode,
           auth,
           maskPaths: newMaskPaths,
@@ -967,14 +984,21 @@ function EndpointsTab({
               </select>
             </div>
             <div className="field">
+              <label htmlFor={targetKindId}>{translate('ui.delivery_mode')}</label>
+              <select id={targetKindId} name="targetKind" value={targetKindDraft} onChange={(e) => setTargetKindDraft(e.target.value as Endpoint['targetKind'])}>
+                <option value="http">{translate('ui.http_delivery')}</option>
+                <option value="cli_tunnel">{translate('ui.cli_tunnel')}</option>
+              </select>
+            </div>
+            <div className="field">
               <label htmlFor={targetId}>{translate("ui.target_url_https")}</label>
-              <input
+              {targetKindDraft === 'http' ? <input
                 id={targetId}
                 name="targetUrl"
                 type="url"
                 placeholder={translate("ui.sample_target_url")}
                 required
-              />
+              /> : <p className="muted">{translate('ui.cli_tunnel_local_target')}</p>}
             </div>
             <div className="field">
               <label htmlFor={secretId}>{translate(providerDraft === 'standard_webhooks'
@@ -1472,6 +1496,270 @@ function PasswordChangeForm() {
   )
 }
 
+const API_TOKEN_SCOPES: ApiTokenScope[] = [
+  'endpoints:read', 'endpoints:write', 'events:read', 'events:replay',
+  'rules:read', 'rules:write', 'tunnels:open',
+]
+
+function ApiTokensPanel() {
+  const [tokens, setTokens] = useState<Awaited<ReturnType<typeof api.listApiTokens>>['apiTokens']>([])
+  const [scopes, setScopes] = useState<ApiTokenScope[]>(['endpoints:read', 'events:read', 'rules:read'])
+  const [expiresInDays, setExpiresInDays] = useState(90)
+  const [newToken, setNewToken] = useState('')
+  const [notice, setNotice] = useState<{ key: string; error?: boolean } | null>(null)
+  const [pending, setPending] = useState(false)
+
+  const refresh = async () => setTokens((await api.listApiTokens()).apiTokens)
+  useEffect(() => { void refresh().catch(() => setNotice({ key: 'ui.api_token_failed', error: true })) }, [])
+
+  const create = async () => {
+    setPending(true)
+    setNotice(null)
+    try {
+      const result = await api.createApiToken({ scopes, expiresInDays })
+      setNewToken(result.token)
+      setNotice({ key: 'ui.api_token_created' })
+      await refresh()
+    } catch {
+      setNotice({ key: 'ui.api_token_failed', error: true })
+    } finally {
+      setPending(false)
+    }
+  }
+
+  const revoke = async (id: string) => {
+    setPending(true)
+    try {
+      await api.revokeApiToken(id)
+      setNotice({ key: 'ui.api_token_revoked' })
+      await refresh()
+    } catch {
+      setNotice({ key: 'ui.api_token_failed', error: true })
+    } finally {
+      setPending(false)
+    }
+  }
+
+  return (
+    <div className="settings-password-row">
+      <h3>{translate('ui.api_tokens')}</h3>
+      <p className="muted">{translate('ui.api_tokens_description')}</p>
+      {notice ? <div className={notice.error ? 'notice error' : 'notice'} role={notice.error ? 'alert' : 'status'}>{translate(notice.key)}</div> : null}
+      {newToken ? (
+        <div className="api-token-created">
+          <p>{translate('ui.api_token_created_once')}</p>
+          <code>{newToken}</code>
+          <button type="button" className="secondary" onClick={() => void navigator.clipboard.writeText(newToken)}>{translate('ui.copy')}</button>
+        </div>
+      ) : null}
+      <div className="api-token-scopes">
+        {API_TOKEN_SCOPES.map((scope) => (
+          <label key={scope}>
+            <input type="checkbox" checked={scopes.includes(scope)} onChange={(event) => {
+              setScopes((current) => event.target.checked ? [...current, scope] : current.filter((item) => item !== scope))
+            }} />
+            {translate(`api_scope.${scope}`)}
+          </label>
+        ))}
+      </div>
+      <div className="field">
+        <label htmlFor="api-token-expiry">{translate('ui.expires_in_days')}</label>
+        <input id="api-token-expiry" type="number" min="1" max="365" value={expiresInDays} onChange={(event) => setExpiresInDays(Number(event.target.value))} />
+      </div>
+      <button type="button" className="primary-action" disabled={pending || scopes.length === 0 || expiresInDays < 1 || expiresInDays > 365} onClick={() => void create()}>{translate('ui.create_api_token')}</button>
+      {tokens.length ? (
+        <div className="api-token-list">
+          {tokens.map((token) => (
+            <div className="api-token-item" key={token.id}>
+              <div><code>{token.prefix}</code><small>{translate('ui.expires')} {formatDateTime(token.expiresAtIso)}</small><small>{token.scopes.map((scope) => translate(`api_scope.${scope}`)).join(', ')}</small></div>
+              {token.revokedAtIso ? <span>{translate('ui.revoked')}</span> : <button type="button" className="danger" disabled={pending} onClick={() => void revoke(token.id)}>{translate('ui.revoke')}</button>}
+            </div>
+          ))}
+        </div>
+      ) : <p className="muted">{translate('ui.no_api_tokens')}</p>}
+    </div>
+  )
+}
+
+function RecoveryCodes({ codes }: { codes: string[] }) {
+  return (
+    <div className="api-token-created" role="status">
+      <p>{translate('ui.store_recovery_codes_securely')}</p>
+      <ul className="recovery-code-list">{codes.map((code) => <li key={code}><code>{code}</code></li>)}</ul>
+    </div>
+  )
+}
+
+function TotpEnrollmentGate({ onComplete }: { onComplete: () => Promise<void> }) {
+  const [setup, setSetup] = useState<{ secret: string; otpauthUri: string } | null>(null)
+  const [code, setCode] = useState('')
+  const [password, setPassword] = useState('')
+  const [recoveryCodes, setRecoveryCodes] = useState<string[] | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [pending, setPending] = useState(false)
+  const start = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    setError(null)
+    setPending(true)
+    try {
+      setSetup(await api.startTotpSetup(password))
+      setPassword('')
+    } catch (reason) {
+      const message = reason instanceof Error ? reason.message : ''
+      setError(message === 'invalid_current_password' ? 'ui.current_password_incorrect' : 'ui.mfa_setup_failed')
+    } finally {
+      setPending(false)
+    }
+  }
+
+  const enable = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    setError(null)
+    setPending(true)
+    try {
+      const result = await api.enableTotp({ currentPassword: password, code })
+      setPassword('')
+      setCode('')
+      setRecoveryCodes(result.recoveryCodes)
+    } catch (reason) {
+      const message = reason instanceof Error ? reason.message : ''
+      setError(message === 'invalid_current_password'
+        ? 'ui.current_password_incorrect'
+        : message === 'invalid_mfa_code'
+          ? 'ui.authenticator_code_invalid'
+          : 'ui.mfa_setup_failed')
+    } finally {
+      setPending(false)
+    }
+  }
+
+  return (
+    <main className="auth-shell" data-glass-effects="off">
+      <section className="card auth-card mfa-setup-card">
+        <h1>{translate('ui.set_up_authenticator_mfa')}</h1>
+        <p className="muted">{translate('ui.mfa_required_before_using_driftheal')}</p>
+        {error ? <div className="notice error" role="alert">{translate(error)}</div> : null}
+        {!recoveryCodes ? (
+          <>
+            {!setup ? (
+              <form onSubmit={(event) => void start(event)}>
+                <div className="field">
+                  <label htmlFor="totp-start-password">{translate('ui.current_password')}</label>
+                  <input id="totp-start-password" type="password" autoComplete="current-password" maxLength={256} required value={password} onChange={(event) => setPassword(event.target.value)} />
+                </div>
+                <button type="submit" className="primary-action" disabled={pending}>{translate(pending ? 'ui.please_wait' : 'ui.start_mfa_setup')}</button>
+              </form>
+            ) : (
+              <>
+              <div className="mfa-secret-panel">
+                <p>{translate('ui.add_this_account_to_your_authenticator_app')}</p>
+                <a href={setup.otpauthUri}>{translate('ui.open_authenticator_app')}</a>
+                <label>{translate('ui.manual_setup_key')}</label>
+                <code>{setup.secret}</code>
+              </div>
+              <form onSubmit={(event) => void enable(event)}>
+              <div className="field">
+                <label htmlFor="totp-enroll-code">{translate('ui.authenticator_code')}</label>
+                <input id="totp-enroll-code" inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{6}" maxLength={6} required value={code} onChange={(event) => setCode(event.target.value)} />
+              </div>
+              <div className="field">
+                <label htmlFor="totp-enroll-password">{translate('ui.current_password')}</label>
+                <input id="totp-enroll-password" type="password" autoComplete="current-password" maxLength={256} required value={password} onChange={(event) => setPassword(event.target.value)} />
+              </div>
+              <button type="submit" className="primary-action" disabled={pending || !setup}>{translate(pending ? 'ui.please_wait' : 'ui.enable_mfa')}</button>
+              </form>
+              </>
+            )}
+          </>
+        ) : (
+          <>
+            <h2>{translate('ui.recovery_codes')}</h2>
+            <RecoveryCodes codes={recoveryCodes} />
+            <button type="button" className="primary-action" onClick={() => void onComplete()}>{translate('ui.i_saved_recovery_codes')}</button>
+          </>
+        )}
+      </section>
+    </main>
+  )
+}
+
+function SessionSecurityPanel() {
+  const [sessions, setSessions] = useState<Awaited<ReturnType<typeof api.listSessions>>['sessions']>([])
+  const [password, setPassword] = useState('')
+  const [mfaCode, setMfaCode] = useState('')
+  const [recoveryCodes, setRecoveryCodes] = useState<string[] | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
+  const [pending, setPending] = useState(false)
+  const refresh = async () => setSessions((await api.listSessions()).sessions)
+  useEffect(() => { void refresh().catch(() => setNotice('ui.session_list_failed')) }, [])
+
+  const runSensitive = async (operation: () => Promise<void>) => {
+    setPending(true)
+    setNotice(null)
+    try {
+      await operation()
+      setPassword('')
+      setMfaCode('')
+    } catch (reason) {
+      const message = reason instanceof Error ? reason.message : ''
+      setNotice(message === 'invalid_current_password' ? 'ui.current_password_incorrect'
+        : message === 'invalid_mfa_code' || message === 'mfa_required' ? 'ui.authenticator_or_recovery_code_is_invalid'
+          : 'ui.session_action_failed')
+    } finally {
+      setPending(false)
+    }
+  }
+
+  const rotateCodes = () => void runSensitive(async () => {
+    const result = await api.rotateTotpRecoveryCodes({ currentPassword: password, totpCode: mfaCode })
+    setRecoveryCodes(result.recoveryCodes)
+    setNotice('ui.recovery_codes_rotated')
+  })
+  const revokeOthers = () => void runSensitive(async () => {
+    const result = await api.revokeOtherSessions({ currentPassword: password, mfaCode })
+    setNotice(translate('ui.other_sessions_revoked_count', { count: result.revokedCount }))
+    await refresh()
+  })
+
+  return (
+    <div className="settings-password-row">
+      <h3>{translate('ui.account_security')}</h3>
+      <p className="muted">{translate('ui.totp_mfa_enabled')}</p>
+      {notice ? <div className="notice" role="status">{notice.startsWith('ui.') ? translate(notice) : notice}</div> : null}
+      {recoveryCodes ? <RecoveryCodes codes={recoveryCodes} /> : null}
+      <button type="button" className="secondary" disabled={pending} onClick={rotateCodes}>{translate('ui.rotate_recovery_codes')}</button>
+      <h4>{translate('ui.active_sessions')}</h4>
+      <p className="muted">{translate('ui.session_limit_note', { count: 10 })}</p>
+      <div className="session-list">
+        {sessions.map((session) => (
+          <article className="session-item" key={session.id}>
+            <div>
+              <strong>{session.deviceLabel}{session.current ? ` · ${translate('ui.current_session')}` : ''}</strong>
+              <small>{translate('ui.session_created')} {formatDateTime(session.createdAtIso)}</small>
+              <small>{translate('ui.session_last_seen')} {formatDateTime(session.lastSeenAtIso)}</small>
+              <small>{translate('ui.session_expires')} {formatDateTime(session.absoluteExpiryIso)}</small>
+            </div>
+            {!session.current ? <button type="button" className="danger" disabled={pending} onClick={() => void runSensitive(async () => {
+              await api.revokeSession(session.id, { currentPassword: password, mfaCode })
+              await refresh()
+              setNotice('ui.session_revoked')
+            })}>{translate('ui.revoke_session')}</button> : null}
+          </article>
+        ))}
+      </div>
+      <div className="field">
+        <label htmlFor="session-reauth-password">{translate('ui.current_password_to_confirm')}</label>
+        <input id="session-reauth-password" type="password" autoComplete="current-password" maxLength={256} value={password} onChange={(event) => setPassword(event.target.value)} />
+      </div>
+      <div className="field">
+        <label htmlFor="session-reauth-code">{translate('ui.authenticator_or_recovery_code')}</label>
+        <input id="session-reauth-code" autoComplete="one-time-code" maxLength={28} value={mfaCode} onChange={(event) => setMfaCode(event.target.value)} />
+      </div>
+      <button type="button" className="danger" disabled={pending || !password || !mfaCode} onClick={revokeOthers}>{translate('ui.revoke_other_sessions')}</button>
+    </div>
+  )
+}
+
 function SettingsTab({
   locale,
   onLocaleChange,
@@ -1502,6 +1790,8 @@ function SettingsTab({
         <LanguagePicker locale={locale} onChange={onLocaleChange} />
       </div>
       <PasswordChangeForm />
+      <SessionSecurityPanel />
+      <ApiTokensPanel />
       <div className="settings-support-row">
         <div>
           <h3>{translate("ui.need_help")}</h3>
@@ -1591,6 +1881,43 @@ export function App() {
     }
   }, [locale])
 
+  useEffect(() => {
+    const clearAuthenticatedData = () => {
+      setUser(null)
+      setEndpoints([])
+      setEvents([])
+      setEventsNextCursor(null)
+      setRules([])
+      setNotice(null)
+    }
+    window.addEventListener('driftheal:session-expired', clearAuthenticatedData)
+    return () => window.removeEventListener('driftheal:session-expired', clearAuthenticatedData)
+  }, [])
+
+  useEffect(() => {
+    if (!user) return
+    let timer = 0
+    const clearAfterIdle = () => {
+      setUser(null)
+      setEndpoints([])
+      setEvents([])
+      setEventsNextCursor(null)
+      setRules([])
+      setNotice(null)
+    }
+    const resetTimer = () => {
+      window.clearTimeout(timer)
+      timer = window.setTimeout(clearAfterIdle, 60 * 60_000)
+    }
+    const activityEvents = ['pointerdown', 'keydown', 'touchstart', 'wheel']
+    for (const eventName of activityEvents) window.addEventListener(eventName, resetTimer, { passive: true })
+    resetTimer()
+    return () => {
+      window.clearTimeout(timer)
+      for (const eventName of activityEvents) window.removeEventListener(eventName, resetTimer)
+    }
+  }, [user])
+
   const refreshData = async (filterStatus = statusFilter, query = eventQuery) => {
     const [epRes, evRes, ruleRes] = await Promise.all([
       api.listEndpoints(),
@@ -1623,7 +1950,7 @@ export function App() {
         if (cancelled) return
         setUser(res.user)
         setLocale(res.user.locale ?? readLocalePreference())
-        await refreshData()
+        if (res.user.mfaEnabled) await refreshData()
       })
       .catch(() => {
         if (!cancelled) setUser(null)
@@ -1648,7 +1975,7 @@ export function App() {
           </div>
           <h1>{translate("ui.driftheal")}</h1>
           <p className="muted">{translate("ui.loading_your_workspace")}</p>
-          <span className="loading-version">{translate("ui.version")} {" "}{translate("ui.0_6_1")}</span>
+          <span className="loading-version">{translate("ui.version")} {" "}{translate("ui.0_7_0")}</span>
         </section>
       </main>
     )
@@ -1665,9 +1992,19 @@ export function App() {
         onAuthenticated={(u) => {
           setUser(u)
           setLocale(u.locale ?? readLocalePreference())
-          void refreshData()
+          if (u.mfaEnabled) void refreshData()
         }}
       />
+    )
+  }
+
+  if (!user.mfaEnabled) {
+    return (
+      <TotpEnrollmentGate onComplete={async () => {
+        const result = await api.me()
+        setUser(result.user)
+        await refreshData()
+      }} />
     )
   }
 
@@ -1690,13 +2027,13 @@ export function App() {
               type="button"
               className="secondary"
               onClick={() => {
-                void api.logout().then(() => {
-                  setUser(null)
-                  setEndpoints([])
-                  setEvents([])
-                  setEventsNextCursor(null)
-                  setRules([])
-                })
+                setUser(null)
+                setEndpoints([])
+                setEvents([])
+                setEventsNextCursor(null)
+                setRules([])
+                setNotice(null)
+                void api.logout().catch(() => {})
               }}
             >
               {translate("ui.sign_out")}</button>

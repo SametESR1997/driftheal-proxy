@@ -8,6 +8,7 @@ import { encryptSecret, generateMasterKey, sha256Hex } from './crypto/secrets.ts
 import { normalizeDatabaseUrl } from './db/config.ts'
 import { MemoryStore } from './store/memory.ts'
 import { verifyShopifyHmac, verifyStripeSignature } from './webhook/auth.ts'
+import { totpCodeForTest } from './auth/totp.ts'
 
 function extractSessionCookie(res: Response): string {
   const raw = res.headers.get('set-cookie') ?? ''
@@ -17,6 +18,237 @@ function extractSessionCookie(res: Response): string {
 }
 
 describe('Hono app integration', () => {
+  it('records rejected authentication and validation requests without logging request content', async () => {
+    const lines: string[] = []
+    const app = createApp({
+      store: new MemoryStore(),
+      masterKey: generateMasterKey(),
+      logger: {
+        debug: (entry) => lines.push(JSON.stringify(entry)),
+        info: (entry) => lines.push(JSON.stringify(entry)),
+        warn: (entry) => lines.push(JSON.stringify(entry)),
+        error: (entry) => lines.push(JSON.stringify(entry)),
+      },
+    })
+    const unauthorized = await app.request('/api/endpoints')
+    assert.equal(unauthorized.status, 401)
+    const invalid = await app.request('/api/auth/register', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'invalid', password: 'never-log-this-value' }),
+    })
+    assert.equal(invalid.status, 400)
+    assert.ok(lines.some((line) => line.includes('request_rejected') && line.includes('http_401')))
+    assert.ok(lines.some((line) => line.includes('request_rejected') && line.includes('http_400')))
+    assert.doesNotMatch(lines.join('\n'), /never-log-this-value|invalid@example/)
+  })
+
+  it('requires TOTP enrollment, verifies TOTP and single-use recovery codes, and manages sessions', async () => {
+    const store = new MemoryStore()
+    let nowMs = 1_800_000_000_000
+    let sentResetCode = ''
+    const app = createApp({
+      store,
+      masterKey: generateMasterKey(),
+      nowMs: () => nowMs,
+      requireTotpMfa: true,
+      sendPasswordResetEmail: async ({ code }) => { sentResetCode = code; return true },
+    })
+    const registration = await app.request('/api/auth/register', {
+      method: 'POST', headers: { 'content-type': 'application/json', 'user-agent': 'Firefox/120 Android' },
+      body: JSON.stringify({ name: 'MFA User', email: 'mfa@example.com', password: 'Maple-Quartz!47', confirmPassword: 'Maple-Quartz!47' }),
+    })
+    assert.equal(registration.status, 201)
+    const cookie = extractSessionCookie(registration)
+    const preEnrollmentLogin = await app.request('/api/auth/login', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'mfa@example.com', password: 'Maple-Quartz!47' }),
+    })
+    assert.equal(preEnrollmentLogin.status, 200)
+    const preEnrollmentCookie = extractSessionCookie(preEnrollmentLogin)
+    const blocked = await app.request('/api/endpoints', { headers: { cookie } })
+    assert.equal(blocked.status, 403)
+    assert.deepEqual(await blocked.json(), { error: 'mfa_setup_required' })
+
+    const rejectedSetup = await app.request('/api/auth/mfa/totp/setup', {
+      method: 'POST', headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ currentPassword: 'wrong-password' }),
+    })
+    assert.equal(rejectedSetup.status, 401)
+    const setup = await app.request('/api/auth/mfa/totp/setup', {
+      method: 'POST', headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ currentPassword: 'Maple-Quartz!47' }),
+    })
+    assert.equal(setup.status, 200)
+    const { secret } = await setup.json() as { secret: string; otpauthUri: string }
+    const invalidEnable = await app.request('/api/auth/mfa/totp/enable', {
+      method: 'POST', headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ currentPassword: 'Maple-Quartz!47', code: '000000' }),
+    })
+    assert.equal(invalidEnable.status, 401)
+    assert.equal((await invalidEnable.json() as { error: string }).error, 'invalid_mfa_code')
+
+    const enable = await app.request('/api/auth/mfa/totp/enable', {
+      method: 'POST', headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ currentPassword: 'Maple-Quartz!47', code: totpCodeForTest(secret, nowMs) }),
+    })
+    assert.equal(enable.status, 200)
+    const recoveryCodes = (await enable.json() as { recoveryCodes: string[] }).recoveryCodes
+    assert.equal((await app.request('/api/auth/me', { headers: { cookie: preEnrollmentCookie } })).status, 401)
+    assert.equal(recoveryCodes.length, 10)
+    assert.equal(new Set(recoveryCodes).size, 10)
+    assert.ok(recoveryCodes.every((code) => /^[A-HJ-NP-Z2-9]{8}-[A-HJ-NP-Z2-9]{9}-[A-HJ-NP-Z2-9]{9}$/.test(code)))
+    assert.equal((await app.request('/api/endpoints', { headers: { cookie } })).status, 200)
+
+    const mfaRequired = await app.request('/api/auth/login', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'mfa@example.com', password: 'Maple-Quartz!47' }),
+    })
+    assert.equal(mfaRequired.status, 401)
+    assert.equal((await mfaRequired.json() as { error: string }).error, 'mfa_required')
+
+    const replayedTotpLogin = await app.request('/api/auth/login', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'mfa@example.com', password: 'Maple-Quartz!47', mfaCode: totpCodeForTest(secret, nowMs) }),
+    })
+    assert.equal(replayedTotpLogin.status, 401)
+    assert.equal((await replayedTotpLogin.json() as { error: string }).error, 'invalid_mfa_code')
+    nowMs += 30_000
+
+    const recoveryLogin = await app.request('/api/auth/login', {
+      method: 'POST', headers: { 'content-type': 'application/json', 'user-agent': 'Firefox/120 Android' },
+      body: JSON.stringify({ email: 'mfa@example.com', password: 'Maple-Quartz!47', mfaCode: recoveryCodes[0] }),
+    })
+    assert.equal(recoveryLogin.status, 200)
+    const recoveryCookie = extractSessionCookie(recoveryLogin)
+    const replayedRecoveryLogin = await app.request('/api/auth/login', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'mfa@example.com', password: 'Maple-Quartz!47', mfaCode: recoveryCodes[0] }),
+    })
+    assert.equal(replayedRecoveryLogin.status, 401)
+    assert.equal((await replayedRecoveryLogin.json() as { error: string }).error, 'invalid_mfa_code')
+
+    const sessionsRes = await app.request('/api/auth/sessions', { headers: { cookie: recoveryCookie } })
+    const sessions = (await sessionsRes.json() as { sessions: Array<{ id: string; current: boolean; deviceLabel: string }> }).sessions
+    assert.ok(sessions.length >= 2)
+    assert.equal(sessions.filter((session) => session.current).length, 1)
+    assert.ok(sessions.every((session) => session.deviceLabel === 'Firefox on Android'))
+    const current = sessions.find((session) => session.current)!
+    const revokeCurrent = await app.request(`/api/auth/sessions/${current.id}`, {
+      method: 'DELETE', headers: { cookie: recoveryCookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ currentPassword: 'Maple-Quartz!47', mfaCode: recoveryCodes[1] }),
+    })
+    assert.equal(revokeCurrent.status, 409)
+    const revokedOthers = await app.request('/api/auth/sessions/revoke-others', {
+      method: 'POST', headers: { cookie: recoveryCookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ currentPassword: 'Maple-Quartz!47', mfaCode: recoveryCodes[2] }),
+    })
+    assert.equal(revokedOthers.status, 200)
+    assert.ok(((await revokedOthers.json()) as { revokedCount: number }).revokedCount >= 1)
+    const onlyCurrent = await app.request('/api/auth/sessions', { headers: { cookie: recoveryCookie } })
+    assert.equal(((await onlyCurrent.json()) as { sessions: unknown[] }).sessions.length, 1)
+
+    const otherSessionLogin = await app.request('/api/auth/login', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'mfa@example.com', password: 'Maple-Quartz!47', mfaCode: recoveryCodes[4] }),
+    })
+    assert.equal(otherSessionLogin.status, 200)
+    const otherSessionCookie = extractSessionCookie(otherSessionLogin)
+    nowMs += 30_000
+    const rotated = await app.request('/api/auth/mfa/totp/recovery-codes/rotate', {
+      method: 'POST', headers: { cookie: recoveryCookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ currentPassword: 'Maple-Quartz!47', totpCode: totpCodeForTest(secret, nowMs) }),
+    })
+    assert.equal(rotated.status, 200)
+    const rotatedCodes = (await rotated.json() as { recoveryCodes: string[] }).recoveryCodes
+    assert.equal(rotatedCodes.length, 10)
+    assert.equal((await app.request('/api/auth/me', { headers: { cookie: otherSessionCookie } })).status, 401)
+    const revokedRecoveryCode = await app.request('/api/auth/login', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'mfa@example.com', password: 'Maple-Quartz!47', mfaCode: recoveryCodes[5] }),
+    })
+    assert.equal(revokedRecoveryCode.status, 401)
+
+    const requestedReset = await app.request('/api/auth/forgot-password', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'mfa@example.com' }),
+    })
+    assert.equal(requestedReset.status, 200)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    assert.match(sentResetCode, /^\d{6}$/)
+    const reset = await app.request('/api/auth/reset-password', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        email: 'mfa@example.com', code: sentResetCode,
+        password: 'Cedar-Quartz!82', confirmPassword: 'Cedar-Quartz!82',
+      }),
+    })
+    assert.equal(reset.status, 200)
+    assert.equal((await store.findUserByEmail('mfa@example.com'))?.totpEnabledAtIso === null, false)
+    const mfaStillRequired = await app.request('/api/auth/login', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'mfa@example.com', password: 'Cedar-Quartz!82' }),
+    })
+    assert.equal((await mfaStillRequired.json() as { error: string }).error, 'mfa_required')
+    const loginWithRecovery = await app.request('/api/auth/login', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        email: 'mfa@example.com', password: 'Cedar-Quartz!82', mfaCode: rotatedCodes[0],
+      }),
+    })
+    assert.equal(loginWithRecovery.status, 200)
+  })
+
+  it('issues one-time scoped API tokens, enforces scopes, and revokes tokens', async () => {
+    const store = new MemoryStore()
+    const app = createApp({ store, masterKey: generateMasterKey() })
+    const registration = await app.request('/api/auth/register', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'CLI user', email: 'cli@example.com', password: 'Maple-Quartz!47', confirmPassword: 'Maple-Quartz!47' }),
+    })
+    const cookie = extractSessionCookie(registration)
+    const tunnel = await app.request('/api/endpoints', {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: 'CLI tunnel', provider: 'custom', targetKind: 'cli_tunnel',
+        auth: { type: 'shared_secret', headerName: 'x-webhook-secret', secret: 'incoming-secret' },
+      }),
+    })
+    assert.equal(tunnel.status, 201)
+    const tunnelEndpoint = (await tunnel.json() as { endpoint: { targetKind: string; targetUrl: string } }).endpoint
+    assert.equal(tunnelEndpoint.targetKind, 'cli_tunnel')
+    assert.equal(tunnelEndpoint.targetUrl, 'tunnel://cli')
+    const created = await app.request('/api/auth/tokens', {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ scopes: ['endpoints:read', 'events:read'], expiresInDays: 90 }),
+    })
+    assert.equal(created.status, 201)
+    const createdBody = await created.json() as { token: string; apiToken: { id: string; prefix: string } }
+    assert.match(createdBody.token, /^dhp_[A-Za-z0-9_-]{40,60}$/)
+    assert.equal(createdBody.apiToken.prefix, createdBody.token.slice(0, 12))
+    assert.equal(JSON.stringify(await store.listApiTokensByOwner((await store.findUserByEmail('cli@example.com'))!.id)).includes(createdBody.token), false)
+
+    const endpointRead = await app.request('/api/endpoints', { headers: { authorization: `Bearer ${createdBody.token}` } })
+    assert.equal(endpointRead.status, 200)
+    const endpointWrite = await app.request('/api/endpoints', {
+      method: 'POST', headers: { authorization: `Bearer ${createdBody.token}`, 'content-type': 'application/json' }, body: '{}',
+    })
+    assert.equal(endpointWrite.status, 403)
+    assert.deepEqual(await endpointWrite.json(), { error: 'insufficient_scope', requiredScope: 'endpoints:write' })
+    const tokenManagement = await app.request('/api/auth/tokens', { headers: { authorization: `Bearer ${createdBody.token}` } })
+    assert.equal(tokenManagement.status, 403)
+
+    const listed = await app.request('/api/auth/tokens', { headers: { cookie } })
+    assert.equal(listed.status, 200)
+    assert.equal(JSON.stringify(await listed.json()).includes('tokenHash'), false)
+    const revoked = await app.request(`/api/auth/tokens/${createdBody.apiToken.id}`, { method: 'DELETE', headers: { cookie } })
+    assert.equal(revoked.status, 200)
+    const afterRevoke = await app.request('/api/endpoints', { headers: { authorization: `Bearer ${createdBody.token}` } })
+    assert.equal(afterRevoke.status, 401)
+  })
+
   it('stores account locale preferences and returns them from auth routes', async () => {
     const store = new MemoryStore()
     const app = createApp({ store, masterKey: generateMasterKey() })
@@ -114,17 +346,42 @@ describe('Hono app integration', () => {
     await store.createSession({
       tokenHash: sha256Hex('expired-session'),
       userId: user.id,
+      createdAtIso: '2026-12-28T00:00:00.000Z',
       expiresAtIso: '2026-12-29T00:00:00.000Z',
+    })
+    await store.createSession({
+      tokenHash: sha256Hex('idle-session'),
+      userId: user.id,
+      createdAtIso: '2026-12-30T00:00:00.000Z',
+      expiresAtIso: '2027-01-02T00:00:00.000Z',
     })
     await store.createSession({
       tokenHash: sha256Hex('live-session'),
       userId: user.id,
+      createdAtIso: '2026-12-30T00:30:00.000Z',
       expiresAtIso: '2027-01-02T00:00:00.000Z',
     })
 
-    assert.equal(await store.purgeExpiredSessions('2026-12-30T00:00:00.000Z'), 1)
-    assert.equal(await store.findSession(sha256Hex('expired-session'), '2026-12-30T00:00:00.000Z'), null)
-    assert.ok(await store.findSession(sha256Hex('live-session'), '2026-12-30T00:00:00.000Z'))
+    assert.equal(await store.purgeExpiredSessions('2026-12-30T01:01:00.000Z'), 1)
+    assert.equal(await store.findSession(sha256Hex('expired-session'), '2026-12-30T01:01:00.000Z'), null)
+    assert.equal(await store.findSession(sha256Hex('idle-session'), '2026-12-30T01:01:00.000Z'), null)
+    assert.ok(await store.findSession(sha256Hex('live-session'), '2026-12-30T01:01:00.000Z'))
+  })
+
+  it('keeps at most ten active sessions and revokes the oldest on the next login', async () => {
+    const store = new MemoryStore()
+    const user = await store.createUser({ email: 'session-cap@example.com', name: 'Session Cap', passwordHash: 'x:y' })
+    const expiresAtIso = '2027-01-08T00:00:00.000Z'
+    for (let index = 0; index < 11; index += 1) {
+      await store.createSession({
+        tokenHash: sha256Hex(`session-cap-${index}`), userId: user.id,
+        createdAtIso: `2027-01-01T00:00:${String(index).padStart(2, '0')}.000Z`, expiresAtIso,
+      })
+    }
+    const sessions = await store.listSessionsByUser(user.id, '2027-01-01T00:01:00.000Z')
+    assert.equal(sessions.length, 10)
+    assert.equal(await store.findSession(sha256Hex('session-cap-0'), '2027-01-01T00:01:00.000Z'), null)
+    assert.ok(await store.findSession(sha256Hex('session-cap-10'), '2027-01-01T00:01:00.000Z'))
   })
 
   it('supports auth, secret hiding, tenant isolation, drift healing, replay, and GDPR erasure', async () => {
@@ -522,7 +779,7 @@ describe('Hono app integration', () => {
       },
     })
     const publicConfig = await app.request('/api/config')
-    assert.equal((await publicConfig.json() as { appVersion: string }).appVersion, '0.6.1')
+    assert.equal((await publicConfig.json() as { appVersion: string }).appVersion, '0.7.0')
     const unauthenticatedToggle = await app.request('/api/settings/fail-open', {
       method: 'PATCH',
       headers: { 'content-type': 'application/json' },
@@ -796,10 +1053,15 @@ describe('Hono app integration', () => {
     const health = await app.request('/health')
     assert.equal(health.status, 200)
     assert.ok(health.headers.get('content-security-policy')?.includes("frame-ancestors 'none'"))
+    assert.ok(health.headers.get('content-security-policy')?.includes("base-uri 'none'"))
     assert.equal(health.headers.get('x-frame-options'), 'DENY')
     assert.equal(health.headers.get('referrer-policy'), 'no-referrer')
     assert.equal(health.headers.get('x-content-type-options'), 'nosniff')
     assert.equal(health.headers.get('cross-origin-resource-policy'), 'same-origin')
+    const apiConfig = await app.request('/api/config')
+    assert.equal(apiConfig.headers.get('cache-control'), 'no-store')
+    const notFound = await app.request('/unregistered-route')
+    assert.equal(notFound.status, 404)
     const emailLogo = await app.request('/logo.png?email=1')
     assert.equal(emailLogo.headers.get('cross-origin-resource-policy'), 'cross-origin')
 

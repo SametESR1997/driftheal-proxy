@@ -4,6 +4,7 @@ import type { NewWebhookEvent, WebhookStore } from '../webhook/ingest.ts'
 import type { Locale } from '../locale.ts'
 
 export type EndpointMode = 'safe' | 'auto_heal'
+export type EndpointTargetKind = 'http' | 'cli_tunnel'
 
 export type EventStatus =
   | 'accepted'
@@ -18,6 +19,7 @@ export type EventStatus =
 export type HealingRuleStatus = 'proposed' | 'approved' | 'rejected' | 'superseded'
 export type HealingRuleSource = 'manual' | 'deterministic' | 'ai'
 export const MAX_ENDPOINTS_PER_OWNER = 20
+export const MAX_ACTIVE_SESSIONS_PER_USER = 10
 
 export interface HealDecision {
   mode: EndpointMode
@@ -38,13 +40,38 @@ export interface UserRecord {
   erasedAtIso: string | null
   failOpenEnabled: boolean
   locale: Locale | null
+  totpSecretEncrypted: string | null
+  totpPendingSecretEncrypted: string | null
+  totpEnabledAtIso: string | null
+  totpLastCounter: number
 }
 
 export interface SessionRecord {
+  id: string
   tokenHash: string
   userId: string
   createdAtIso: string
+  lastSeenAtIso: string
+  deviceLabel: string
   expiresAtIso: string
+}
+
+export const API_TOKEN_SCOPES = [
+  'endpoints:read', 'endpoints:write', 'events:read', 'events:replay',
+  'rules:read', 'rules:write', 'tunnels:open',
+] as const
+export type ApiTokenScope = (typeof API_TOKEN_SCOPES)[number]
+
+export interface ApiTokenRecord {
+  id: string
+  ownerId: string
+  tokenHash: string
+  prefix: string
+  scopes: ApiTokenScope[]
+  createdAtIso: string
+  expiresAtIso: string
+  lastUsedAtIso: string | null
+  revokedAtIso: string | null
 }
 
 export interface PasswordResetCodeRecord {
@@ -62,6 +89,7 @@ export interface EndpointRecord {
   ownerId: string
   name: string
   provider: Provider
+  targetKind: EndpointTargetKind
   targetUrl: string
   authType: EndpointAuthConfig['type']
   authConfigEncrypted: string | null
@@ -142,6 +170,7 @@ export interface CreateEndpointInput {
   ownerId: string
   name: string
   provider: Provider
+  targetKind?: EndpointTargetKind
   targetUrl: string
   authType: EndpointAuthConfig['type']
   authConfigEncrypted: string
@@ -195,13 +224,34 @@ export interface DriftHealStore extends WebhookStore {
   findUserByEmail(email: string): Promise<UserRecord | null>
   findUserById(userId: string): Promise<UserRecord | null>
   updateUserPassword(userId: string, passwordHash: string): Promise<void>
+  updateUserPasswordAndRevokeSessions(userId: string, passwordHash: string): Promise<void>
   updateUserFailOpenEnabled(userId: string, enabled: boolean): Promise<UserRecord | null>
   updateUserLocale(userId: string, locale: Locale): Promise<UserRecord | null>
 
-  createSession(input: { tokenHash: string; userId: string; expiresAtIso: string }): Promise<void>
+  createSession(input: { tokenHash: string; userId: string; expiresAtIso: string; createdAtIso?: string; deviceLabel?: string }): Promise<void>
   findSession(tokenHash: string, nowIso: string): Promise<SessionRecord | null>
   deleteSession(tokenHash: string): Promise<void>
+  listSessionsByUser(userId: string, nowIso: string): Promise<SessionRecord[]>
+  deleteSessionById(sessionId: string, userId: string): Promise<boolean>
+  deleteOtherSessions(userId: string, exceptTokenHash: string): Promise<number>
   deleteSessionsByUser(userId: string): Promise<void>
+
+  setPendingTotpSecret(userId: string, encryptedSecret: string): Promise<boolean>
+  enableTotp(userId: string, encryptedSecret: string, recoveryCodeHashes: string[], lastCounter: number, nowIso: string, exceptTokenHash: string): Promise<number | null>
+  consumeTotpCounter(userId: string, counter: number, nowIso: string): Promise<boolean>
+  consumeTotpRecoveryCode(userId: string, codeHash: string, nowIso: string): Promise<boolean>
+  replaceTotpRecoveryCodes(userId: string, recoveryCodeHashes: string[], nowIso: string, exceptTokenHash: string): Promise<number | null>
+
+  createApiToken(input: {
+    ownerId: string
+    tokenHash: string
+    prefix: string
+    scopes: ApiTokenScope[]
+    expiresAtIso: string
+  }): Promise<ApiTokenRecord>
+  findApiToken(tokenHash: string, nowIso: string): Promise<ApiTokenRecord | null>
+  listApiTokensByOwner(ownerId: string): Promise<Array<Omit<ApiTokenRecord, 'tokenHash'>>>
+  revokeApiToken(tokenId: string, ownerId: string, nowIso: string): Promise<boolean>
 
   createPasswordResetCode(input: { userId: string; codeHash: string; expiresAtIso: string }): Promise<void>
   findActivePasswordResetCode(userId: string, nowIso: string): Promise<PasswordResetCodeRecord | null>

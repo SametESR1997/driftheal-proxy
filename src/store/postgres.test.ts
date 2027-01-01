@@ -37,6 +37,43 @@ describe('PostgresStore SQL contract', () => {
     assert.equal(calls.some((call) => call.text.includes('INSERT INTO endpoints')), false)
   })
 
+  it('serializes session creation on the user row and enforces the active-session cap', async () => {
+    const calls: Array<{ text: string; values: unknown[] }> = []
+    const fakePool: PgQueryable = {
+      async query(text, values = []) {
+        calls.push({ text, values })
+        return { rows: [], rowCount: 1 }
+      },
+    }
+    const store = new PostgresStore(fakePool, createPayloadKeyRing(generateMasterKey()))
+    await store.createSession({
+      tokenHash: 'hash', userId: '00000000-0000-4000-8000-000000000001',
+      createdAtIso: '2027-01-01T00:00:00.000Z', expiresAtIso: '2027-01-08T00:00:00.000Z',
+    })
+    assert.equal(calls.length, 4)
+    assert.match(calls[0].text, /SELECT id FROM users .*FOR UPDATE/)
+    assert.match(calls[1].text, /last_seen_at <= .*interval '60 minutes'/)
+    assert.match(calls[2].text, /INSERT INTO sessions/)
+    assert.match(calls[3].text, /ORDER BY last_seen_at DESC.*OFFSET \$2/s)
+    assert.equal(calls[3].values[1], 10)
+  })
+
+  it('changes the password and revokes sessions and API tokens in one transaction', async () => {
+    const calls: Array<{ text: string; values: unknown[] }> = []
+    const fakePool: PgQueryable = {
+      async query(text, values = []) {
+        calls.push({ text, values })
+        return { rows: [], rowCount: 1 }
+      },
+    }
+    const store = new PostgresStore(fakePool, createPayloadKeyRing(generateMasterKey()))
+    await store.updateUserPasswordAndRevokeSessions('00000000-0000-4000-8000-000000000001', 'salt:hash')
+    assert.equal(calls.length, 3)
+    assert.match(calls[0].text, /UPDATE users SET password_hash/)
+    assert.match(calls[1].text, /DELETE FROM sessions/)
+    assert.match(calls[2].text, /DELETE FROM api_tokens/)
+  })
+
   it('encrypts raw payloads with AES-256-GCM AAD, uses ON CONFLICT idempotency, and clears both legacy and encrypted columns on erasure', async () => {
     const keyRing = createPayloadKeyRing(generateMasterKey())
     const calls: Array<{ text: string; values: unknown[] }> = []

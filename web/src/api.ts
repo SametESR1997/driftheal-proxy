@@ -4,12 +4,34 @@ export interface User {
   email: string
   failOpenEnabled: boolean
   locale: 'en' | 'de' | 'pt-BR' | 'ja' | 'fr' | 'es' | null
+  mfaEnabled: boolean
+}
+
+export interface SessionSummary {
+  id: string
+  createdAtIso: string
+  lastSeenAtIso: string
+  deviceLabel: string
+  absoluteExpiryIso: string
+  current: boolean
+}
+
+export type ApiTokenScope = 'endpoints:read' | 'endpoints:write' | 'events:read' | 'events:replay' | 'rules:read' | 'rules:write' | 'tunnels:open'
+export interface ApiTokenSummary {
+  id: string
+  prefix: string
+  scopes: ApiTokenScope[]
+  createdAtIso: string
+  expiresAtIso: string
+  lastUsedAtIso: string | null
+  revokedAtIso: string | null
 }
 
 export interface Endpoint {
   id: string
   name: string
   provider: 'custom' | 'n8n' | 'make' | 'zapier' | 'shopify' | 'stripe' | 'standard_webhooks'
+  targetKind: 'http' | 'cli_tunnel'
   proxyPath: string
   targetUrl: string
   authType: string
@@ -86,6 +108,9 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   })
   const data = (await res.json().catch(() => ({}))) as Record<string, unknown>
   if (!res.ok) {
+    if (res.status === 401 && typeof window !== 'undefined') {
+      window.dispatchEvent(new Event('driftheal:session-expired'))
+    }
     throw new Error(String(data.error ?? data.reason ?? `HTTP ${res.status}`))
   }
   return data as T
@@ -109,7 +134,7 @@ export const api = {
     turnstileToken?: string
   }) =>
     request<{ user: User }>('/api/auth/register', { method: 'POST', body: JSON.stringify(payload) }),
-  login: (payload: { email: string; password: string; turnstileToken?: string }) =>
+  login: (payload: { email: string; password: string; mfaCode?: string; turnstileToken?: string }) =>
     request<{ user: User }>('/api/auth/login', { method: 'POST', body: JSON.stringify(payload) }),
   forgotPassword: (payload: { email: string; turnstileToken?: string }) =>
     request<{ status: string }>('/api/auth/forgot-password', {
@@ -131,12 +156,30 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  listApiTokens: () => request<{ apiTokens: ApiTokenSummary[] }>('/api/auth/tokens'),
+  createApiToken: (payload: { scopes: ApiTokenScope[]; expiresInDays: number }) =>
+    request<{ token: string; apiToken: Omit<ApiTokenSummary, 'lastUsedAtIso' | 'revokedAtIso'> }>('/api/auth/tokens', { method: 'POST', body: JSON.stringify(payload) }),
+  revokeApiToken: (id: string) => request<{ status: string }>(`/api/auth/tokens/${id}`, { method: 'DELETE' }),
+  startTotpSetup: (currentPassword: string) =>
+    request<{ secret: string; otpauthUri: string }>('/api/auth/mfa/totp/setup', {
+      method: 'POST', body: JSON.stringify({ currentPassword }),
+    }),
+  enableTotp: (payload: { currentPassword: string; code: string }) =>
+    request<{ mfaEnabled: boolean; recoveryCodes: string[] }>('/api/auth/mfa/totp/enable', { method: 'POST', body: JSON.stringify(payload) }),
+  rotateTotpRecoveryCodes: (payload: { currentPassword: string; totpCode: string }) =>
+    request<{ recoveryCodes: string[] }>('/api/auth/mfa/totp/recovery-codes/rotate', { method: 'POST', body: JSON.stringify(payload) }),
+  listSessions: () => request<{ sessions: SessionSummary[] }>('/api/auth/sessions'),
+  revokeSession: (id: string, payload: { currentPassword: string; mfaCode: string }) =>
+    request<{ status: string }>(`/api/auth/sessions/${id}`, { method: 'DELETE', body: JSON.stringify(payload) }),
+  revokeOtherSessions: (payload: { currentPassword: string; mfaCode: string }) =>
+    request<{ revokedCount: number }>('/api/auth/sessions/revoke-others', { method: 'POST', body: JSON.stringify(payload) }),
   logout: () => request<{ status: string }>('/api/auth/logout', { method: 'POST' }),
 
   listEndpoints: () => request<{ endpoints: Endpoint[] }>('/api/endpoints'),
   createEndpoint: (payload: {
     name: string
     provider: Endpoint['provider']
+    targetKind: Endpoint['targetKind']
     targetUrl: string
     mode: Endpoint['mode']
     auth: Record<string, unknown>

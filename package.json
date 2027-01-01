@@ -1,6 +1,6 @@
 {
   "name": "driftheal-proxy",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "private": true,
   "license": "Apache-2.0",
   "type": "module",
@@ -8,13 +8,15 @@
     "dev:api": "node --env-file-if-exists=.env.local --watch src/server.ts",
     "start": "node --env-file-if-exists=.env.local src/server.ts",
     "build:web": "vite build",
+    "build:cli": "pnpm exec tsc -p packages/cli/tsconfig.json",
     "db:migrate": "node --env-file-if-exists=.env.local src/db/migrate.ts",
     "db:encrypt-payloads": "node --env-file-if-exists=.env.local src/db/encrypt-payloads.ts",
     "test:load": "node scripts/load-test.ts --smoke",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.web.json --noEmit",
     "lint": "eslint src web",
     "check:i18n": "node --experimental-strip-types scripts/check-i18n.ts",
-    "test": "node --test src/webhook/ingest.test.ts src/webhook/providers.test.ts src/webhook/standard-webhooks.test.ts src/webhook/mask.test.ts src/webhook/mask-path-input.test.ts src/crypto/secrets.test.ts src/crypto/payload.test.ts src/auth/security.test.ts src/schema/transform.test.ts src/transform/jsonata-pool.test.ts src/ai/suggest.test.ts src/notify/telegram.test.ts src/delivery/ssrf.test.ts src/delivery/worker.test.ts src/delivery/auto-heal.test.ts src/observability/observability.test.ts src/maintenance.test.ts src/store/postgres.test.ts src/store/postgres.live.test.ts src/app.test.ts"
+    "check:crypto": "node scripts/check-crypto-inventory.mjs",
+    "test": "pnpm run build:cli && node --test src/webhook/ingest.test.ts src/webhook/providers.test.ts src/webhook/standard-webhooks.test.ts src/webhook/mask.test.ts src/webhook/mask-path-input.test.ts src/crypto/secrets.test.ts src/crypto/payload.test.ts src/auth/security.test.ts src/auth/totp.test.ts src/schema/transform.test.ts src/transform/jsonata-pool.test.ts src/ai/suggest.test.ts src/notify/telegram.test.ts src/delivery/ssrf.test.ts src/delivery/worker.test.ts src/delivery/auto-heal.test.ts src/observability/observability.test.ts src/maintenance.test.ts src/store/postgres.test.ts src/store/postgres.live.test.ts src/tunnel/hub.test.ts packages/cli/src/tunnel.test.ts src/app.test.ts"
   },
   "dependencies": {
     "@hono/node-server": "^2.2.0",
@@ -25,7 +27,8 @@
     "jsonata": "^2.3.3",
     "pg": "^8.23.1",
     "react": "^19.3.1",
-    "react-dom": "^19.3.1"
+    "react-dom": "^19.3.1",
+    "ws": "^8.23.4"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.3.5",
@@ -33,6 +36,7 @@
     "@types/pg": "^8.23.1",
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
+    "@types/ws": "^8.18.2",
     "@vitejs/plugin-react": "^6.4.0",
     "eslint": "^10.17.0",
     "stripe": "^23.4.0",

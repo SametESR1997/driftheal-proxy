@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { safeEqual } from '../webhook/auth.ts'
 import type { NewWebhookEvent } from '../webhook/ingest.ts'
-import { MAX_ENDPOINTS_PER_OWNER } from './types.ts'
+import { MAX_ACTIVE_SESSIONS_PER_USER, MAX_ENDPOINTS_PER_OWNER } from './types.ts'
 import type {
   AuditLogRecord,
   ClaimEventResult,
@@ -16,12 +16,16 @@ import type {
   SessionRecord,
   UserRecord,
   WebhookEventRecord,
+  ApiTokenRecord,
+  ApiTokenScope,
 } from './types.ts'
 import type { Locale } from '../locale.ts'
 
 export class MemoryStore implements DriftHealStore {
   private readonly users = new Map<string, UserRecord>()
   private readonly sessions = new Map<string, SessionRecord>()
+  private readonly apiTokens = new Map<string, ApiTokenRecord>()
+  private readonly totpRecoveryCodes = new Map<string, string>()
   private readonly resetCodes = new Map<string, PasswordResetCodeRecord>()
   private readonly endpoints = new Map<string, EndpointRecord>()
   private readonly events = new Map<string, WebhookEventRecord>()
@@ -46,6 +50,10 @@ export class MemoryStore implements DriftHealStore {
       erasedAtIso: null,
       failOpenEnabled: true,
       locale: input.locale ?? 'en',
+      totpSecretEncrypted: null,
+      totpPendingSecretEncrypted: null,
+      totpEnabledAtIso: null,
+      totpLastCounter: -1,
     }
     this.users.set(user.id, user)
     return user
@@ -71,6 +79,11 @@ export class MemoryStore implements DriftHealStore {
     this.users.set(userId, { ...user, passwordHash })
   }
 
+  async updateUserPasswordAndRevokeSessions(userId: string, passwordHash: string): Promise<void> {
+    await this.updateUserPassword(userId, passwordHash)
+    await this.deleteSessionsByUser(userId)
+  }
+
   async updateUserFailOpenEnabled(userId: string, enabled: boolean): Promise<UserRecord | null> {
     const user = this.users.get(userId)
     if (!user || user.erasedAtIso) return null
@@ -87,25 +100,69 @@ export class MemoryStore implements DriftHealStore {
     return updated
   }
 
-  async createSession(input: { tokenHash: string; userId: string; expiresAtIso: string }): Promise<void> {
+  async createSession(input: { tokenHash: string; userId: string; expiresAtIso: string; createdAtIso?: string; deviceLabel?: string }): Promise<void> {
+    const now = input.createdAtIso ?? new Date().toISOString()
+    const staleBefore = Date.parse(now) - 60 * 60_000
+    for (const [tokenHash, session] of this.sessions) {
+      if (session.userId === input.userId && (session.expiresAtIso <= now || Date.parse(session.lastSeenAtIso) <= staleBefore)) {
+        this.sessions.delete(tokenHash)
+      }
+    }
     this.sessions.set(input.tokenHash, {
+      id: randomUUID(),
       ...input,
-      createdAtIso: new Date().toISOString(),
+      createdAtIso: now,
+      lastSeenAtIso: now,
+      deviceLabel: input.deviceLabel ?? 'Unknown device',
     })
+    const userSessions = [...this.sessions.entries()]
+      .filter(([, session]) => session.userId === input.userId)
+      .sort((a, b) => a[1].lastSeenAtIso.localeCompare(b[1].lastSeenAtIso) || a[1].createdAtIso.localeCompare(b[1].createdAtIso))
+    while (userSessions.length > MAX_ACTIVE_SESSIONS_PER_USER) {
+      const oldest = userSessions.shift()
+      if (oldest) this.sessions.delete(oldest[0])
+    }
   }
 
   async findSession(tokenHash: string, nowIso: string): Promise<SessionRecord | null> {
     const session = this.sessions.get(tokenHash)
     if (!session) return null
-    if (session.expiresAtIso <= nowIso) {
+    if (session.expiresAtIso <= nowIso || Date.parse(session.lastSeenAtIso) <= Date.parse(nowIso) - 60 * 60_000) {
       this.sessions.delete(tokenHash)
       return null
     }
-    return session
+    const updated = { ...session, lastSeenAtIso: nowIso }
+    this.sessions.set(tokenHash, updated)
+    return updated
   }
 
   async deleteSession(tokenHash: string): Promise<void> {
     this.sessions.delete(tokenHash)
+  }
+
+  async listSessionsByUser(userId: string, nowIso: string): Promise<SessionRecord[]> {
+    return [...this.sessions.values()]
+      .filter((session) => session.userId === userId && session.expiresAtIso > nowIso &&
+        Date.parse(session.lastSeenAtIso) > Date.parse(nowIso) - 60 * 60_000)
+      .sort((a, b) => b.lastSeenAtIso.localeCompare(a.lastSeenAtIso))
+  }
+
+  async deleteSessionById(sessionId: string, userId: string): Promise<boolean> {
+    const entry = [...this.sessions.entries()].find(([, session]) => session.id === sessionId && session.userId === userId)
+    if (!entry) return false
+    this.sessions.delete(entry[0])
+    return true
+  }
+
+  async deleteOtherSessions(userId: string, exceptTokenHash: string): Promise<number> {
+    let removed = 0
+    for (const [tokenHash, session] of this.sessions.entries()) {
+      if (session.userId === userId && tokenHash !== exceptTokenHash) {
+        this.sessions.delete(tokenHash)
+        removed += 1
+      }
+    }
+    return removed
   }
 
   async deleteSessionsByUser(userId: string): Promise<void> {
@@ -114,6 +171,88 @@ export class MemoryStore implements DriftHealStore {
         this.sessions.delete(tokenHash)
       }
     }
+
+    for (const [id, token] of this.apiTokens.entries()) {
+      if (token.ownerId === userId) this.apiTokens.delete(id)
+    }
+  }
+
+  async setPendingTotpSecret(userId: string, encryptedSecret: string): Promise<boolean> {
+    const user = this.users.get(userId)
+    if (!user || user.erasedAtIso || user.totpEnabledAtIso) return false
+    this.users.set(userId, { ...user, totpPendingSecretEncrypted: encryptedSecret })
+    return true
+  }
+
+  async enableTotp(userId: string, encryptedSecret: string, recoveryCodeHashes: string[], lastCounter: number, nowIso: string, exceptTokenHash: string): Promise<number | null> {
+    const user = this.users.get(userId)
+    if (!user || user.erasedAtIso || !user.totpPendingSecretEncrypted || user.totpEnabledAtIso) return null
+    this.users.set(userId, {
+      ...user, totpSecretEncrypted: encryptedSecret, totpPendingSecretEncrypted: null,
+      totpEnabledAtIso: nowIso, totpLastCounter: lastCounter,
+    })
+    for (const [key, ownerId] of this.totpRecoveryCodes) if (ownerId === userId) this.totpRecoveryCodes.delete(key)
+    for (const codeHash of recoveryCodeHashes) this.totpRecoveryCodes.set(`${userId}:${codeHash}`, userId)
+    return this.deleteOtherSessions(userId, exceptTokenHash)
+  }
+
+  async consumeTotpCounter(userId: string, counter: number, _nowIso: string): Promise<boolean> {
+    const user = this.users.get(userId)
+    if (!user || user.erasedAtIso || !user.totpEnabledAtIso || counter <= user.totpLastCounter) return false
+    this.users.set(userId, { ...user, totpLastCounter: counter })
+    return true
+  }
+
+  async consumeTotpRecoveryCode(userId: string, codeHash: string, _nowIso: string): Promise<boolean> {
+    const key = `${userId}:${codeHash}`
+    if (!this.totpRecoveryCodes.has(key)) return false
+    this.totpRecoveryCodes.delete(key)
+    return true
+  }
+
+  async replaceTotpRecoveryCodes(userId: string, recoveryCodeHashes: string[], _nowIso: string, exceptTokenHash: string): Promise<number | null> {
+    const user = this.users.get(userId)
+    if (!user || user.erasedAtIso || !user.totpEnabledAtIso) return null
+    for (const [key, ownerId] of this.totpRecoveryCodes) if (ownerId === userId) this.totpRecoveryCodes.delete(key)
+    for (const codeHash of recoveryCodeHashes) this.totpRecoveryCodes.set(`${userId}:${codeHash}`, userId)
+    return this.deleteOtherSessions(userId, exceptTokenHash)
+  }
+
+  async createApiToken(input: {
+    ownerId: string
+    tokenHash: string
+    prefix: string
+    scopes: ApiTokenScope[]
+    expiresAtIso: string
+  }): Promise<ApiTokenRecord> {
+    const record: ApiTokenRecord = {
+      id: randomUUID(), ...input, scopes: [...input.scopes],
+      createdAtIso: new Date().toISOString(), lastUsedAtIso: null, revokedAtIso: null,
+    }
+    this.apiTokens.set(record.id, record)
+    return record
+  }
+
+  async findApiToken(tokenHash: string, nowIso: string): Promise<ApiTokenRecord | null> {
+    const record = [...this.apiTokens.values()].find((candidate) => candidate.tokenHash === tokenHash)
+    if (!record || record.revokedAtIso || record.expiresAtIso <= nowIso) return null
+    const updated = { ...record, lastUsedAtIso: nowIso }
+    this.apiTokens.set(record.id, updated)
+    return updated
+  }
+
+  async listApiTokensByOwner(ownerId: string): Promise<Array<Omit<ApiTokenRecord, 'tokenHash'>>> {
+    return [...this.apiTokens.values()]
+      .filter((token) => token.ownerId === ownerId)
+      .map(({ tokenHash: _tokenHash, ...token }) => token)
+      .sort((a, b) => b.createdAtIso.localeCompare(a.createdAtIso))
+  }
+
+  async revokeApiToken(tokenId: string, ownerId: string, nowIso: string): Promise<boolean> {
+    const record = this.apiTokens.get(tokenId)
+    if (!record || record.ownerId !== ownerId || record.revokedAtIso) return false
+    this.apiTokens.set(tokenId, { ...record, revokedAtIso: nowIso })
+    return true
   }
 
   async createPasswordResetCode(input: {
@@ -195,6 +334,7 @@ export class MemoryStore implements DriftHealStore {
     const record: EndpointRecord = {
       id: randomUUID(),
       ...input,
+      targetKind: input.targetKind ?? 'http',
       maskPaths: input.maskPaths ? [...input.maskPaths] : [],
       driftPolicy: input.driftPolicy ?? 'hold',
       active: true,
@@ -723,7 +863,7 @@ export class MemoryStore implements DriftHealStore {
   async purgeExpiredSessions(nowIso: string): Promise<number> {
     let removed = 0
     for (const [tokenHash, session] of this.sessions.entries()) {
-      if (session.expiresAtIso <= nowIso) {
+      if (session.expiresAtIso <= nowIso || Date.parse(session.lastSeenAtIso) <= Date.parse(nowIso) - 60 * 60_000) {
         this.sessions.delete(tokenHash)
         removed += 1
       }
@@ -740,6 +880,10 @@ export class MemoryStore implements DriftHealStore {
       email: null,
       name: null,
       passwordHash: null,
+      totpSecretEncrypted: null,
+      totpPendingSecretEncrypted: null,
+      totpEnabledAtIso: null,
+      totpLastCounter: -1,
       erasedAtIso: nowIso,
     })
 
@@ -747,6 +891,12 @@ export class MemoryStore implements DriftHealStore {
       if (session.userId === userId) {
         this.sessions.delete(tokenHash)
       }
+    }
+    for (const [id, token] of this.apiTokens.entries()) {
+      if (token.ownerId === userId) this.apiTokens.delete(id)
+    }
+    for (const [key, ownerId] of this.totpRecoveryCodes) {
+      if (ownerId === userId) this.totpRecoveryCodes.delete(key)
     }
 
     for (const [codeId, code] of this.resetCodes.entries()) {

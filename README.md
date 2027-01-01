@@ -97,6 +97,10 @@ Secrets are encrypted at rest with AES-256-GCM using `DRIFTHEAL_MASTER_KEY` (req
 node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
 ```
 
+## CLI
+
+The separate `packages/cli` package contains the Node.js 26+ `driftheal` command. It supports remote endpoint, event, rule, and schema operations in English, German, Brazilian Portuguese, Japanese, French, and Spanish. Create a scoped API token in **Settings → API tokens**, then sign in with `driftheal auth login`. CLI details and supported commands are in [packages/cli/README.md](packages/cli/README.md).
+
 ## Verification
 
 ```bash

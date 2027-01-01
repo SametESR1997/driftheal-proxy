@@ -571,6 +571,102 @@ button.danger:not([data-glass-host]) {
   width: min(100%, 420px);
 }
 
+.api-token-scopes {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 0.55rem 1rem;
+  margin: 1rem 0;
+}
+
+.api-token-scopes label {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+}
+
+.api-token-created,
+.api-token-item {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 0.85rem;
+  margin: 0.75rem 0;
+}
+
+.api-token-created code {
+  display: block;
+  overflow-wrap: anywhere;
+  margin: 0.5rem 0;
+}
+
+.api-token-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.8rem;
+}
+
+.api-token-item > div {
+  display: grid;
+  gap: 0.25rem;
+  min-width: 0;
+}
+
+.api-token-item small {
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.mfa-setup-card {
+  margin: auto;
+  max-width: 620px;
+}
+
+.mfa-secret-panel {
+  display: grid;
+  gap: 0.65rem;
+  padding: 1rem;
+  margin: 1rem 0;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}
+
+.mfa-secret-panel code {
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+.recovery-code-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+  gap: 0.45rem 1rem;
+  padding-left: 1.4rem;
+}
+
+.session-list {
+  display: grid;
+  gap: 0.65rem;
+}
+
+.session-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.8rem;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 0.85rem;
+}
+
+.session-item > div {
+  display: grid;
+  gap: 0.25rem;
+  min-width: 0;
+}
+
+.session-item small {
+  color: var(--muted);
+}
+
 .settings-password-form .muted {
   margin: 0;
 }
