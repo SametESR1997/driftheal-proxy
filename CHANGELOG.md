@@ -6,6 +6,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.7.2] - 2027-01-01
+
+### Added
+
+- Added English legal documents (`TERMS.md`, `PRIVACY.md`, `DISCLAIMER.md`), public `/terms`, `/privacy`, and `/disclaimer` web pages rendered safely in pure React JSX (no HTML parsing sinks), footer and Settings links, a mandatory unchecked registration acceptance checkbox with demo/non-production warnings, and six-locale short UI labels.
+- Added migration `db/014_legal_acceptance.sql` to store `legal_accepted_at` and `legal_version` on registration (cleared on account erasure) and `POST /api/auth/register` enforcement returning `400 legal_acceptance_required` uniformly before password hashing/email lookup.
+- Added `docs/openapi.json` (OpenAPI 3.1.0) with automated route-parity verification (`src/openapi.test.ts`), `tsconfig.tools.json` for `scripts/` and `vite.config.ts`, and `pnpm audit --prod --audit-level=high` in CI.
+- Added unit and integration tests covering rate limiter window/cost/LRU eviction, web API client and mask-path parity, CLI routing/exit codes/config permissions, TunnelHub limits/1013/60-min expiry/status bounds, single replay restrictions, direct webhook auth failure limits, `X-Real-IP` trust opt-in, `maxBodyBytes`, Golden Schema bounds, and rule response sanitization.
+
+### Fixed
+
+- Restricted single-event replay (`POST /api/events/:id/replay`) to `dlq` and `drift_detected`, applied `replayEventsRateLimit`, and checked active leases before returning `not_replayable` in `claimEventForReplay`.
+- Enforced `webhook_auth_failure` rate limiting regardless of `TRUST_PROXY` (using socket address when direct) and required explicit `TRUST_REAL_IP_HEADER=1` opt-in before trusting `X-Real-IP`.
+- Fixed rate limiter `prune()` to loop until under `maxKeys` and refresh recency on hits for LRU eviction.
+- Sanitized healing rule API responses (`GET /api/rules`, approve/reject/revoke) to omit internal `ownerId` and `approvedBy` fields.
+- Bounded JSON Schema compilation to 64 KiB serialized size and depth 32 with cycle protection and explicit validation error codes.
+- Aligned `maxBodyBytes` (`1024..1048576`) across API validation, ingestion, and DB migration `db/015_tighten_constraints.sql`; removed unused legacy `valid` and `healed` `EventStatus` values.
+- Removed unused `neon.ts` and `components.json`, extracted pure request/sanitizer helpers from `src/app.ts` into `src/app-helpers.ts`, documented the `DRIFTHEAL_MASTER_KEY` loss warning and multi-instance per-process rate-limit behavior, and bumped versions/PWA shell cache to `0.7.2`/`v16`.
+
 ## [0.7.1] - 2027-01-01
 
 ### Fixed

@@ -94,11 +94,12 @@ describe('replay atomicity and race conditions', () => {
     })
     assert.deepEqual(busyRes, { ok: false, reason: 'busy' })
 
-    // After lease expires, replay can claim and deliver using the exact same event ID.
+    // After lease expires, explicit allowedStatuses permits reclaiming the event using the same event ID.
     let seenEventId = ''
     const reclaimed = await replayEvent(eventId, userA.id, {
       store,
       masterKey,
+      allowedStatuses: ['accepted', 'dlq', 'drift_detected'],
       deliver: async (input) => {
         seenEventId = input.eventId
         return { ok: true, statusCode: 200, errorCode: null, durationMs: 1 }

@@ -19,7 +19,7 @@ export interface RateLimitResult {
 
 export function createRateLimiter(options: RateLimiterOptions) {
   const { windowMs, maxRequests } = options
-  const maxKeys = options.maxKeys ?? 5000
+  const maxKeys = Math.max(1, Math.floor(options.maxKeys ?? 5000))
   const nowMs = options.nowMs ?? Date.now
   const buckets = new Map<string, Bucket>()
 
@@ -29,11 +29,10 @@ export function createRateLimiter(options: RateLimiterOptions) {
         buckets.delete(key)
       }
     }
-    if (buckets.size >= maxKeys) {
+    while (buckets.size >= maxKeys) {
       const oldestKey = buckets.keys().next().value
-      if (oldestKey !== undefined) {
-        buckets.delete(oldestKey)
-      }
+      if (oldestKey === undefined) break
+      buckets.delete(oldestKey)
     }
   }
 
@@ -45,6 +44,7 @@ export function createRateLimiter(options: RateLimiterOptions) {
     const existing = buckets.get(key)
 
     if (!existing || existing.resetAtMs <= now) {
+      if (existing) buckets.delete(key)
       if (buckets.size >= maxKeys) {
         prune(now)
       }
@@ -54,6 +54,10 @@ export function createRateLimiter(options: RateLimiterOptions) {
         retryAfterSec: safeCost <= maxRequests ? 0 : Math.max(1, Math.ceil(windowMs / 1000)),
       }
     }
+
+    // Refresh insertion order for LRU eviction.
+    buckets.delete(key)
+    buckets.set(key, existing)
 
     if (existing.count + safeCost > maxRequests) {
       return {

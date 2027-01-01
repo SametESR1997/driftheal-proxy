@@ -34,7 +34,14 @@ export class MemoryStore implements DriftHealStore {
   private readonly rules = new Map<string, HealingRuleRecord>()
   private readonly audits: AuditLogRecord[] = []
 
-  async createUser(input: { email: string; name: string; passwordHash: string; locale?: Locale }): Promise<UserRecord> {
+  async createUser(input: {
+    email: string
+    name: string
+    passwordHash: string
+    locale?: Locale
+    legalAcceptedAtIso?: string | null
+    legalVersion?: string | null
+  }): Promise<UserRecord> {
     const normalizedEmail = input.email.trim().toLowerCase()
     for (const existing of this.users.values()) {
       if (existing.email === normalizedEmail) {
@@ -54,6 +61,8 @@ export class MemoryStore implements DriftHealStore {
       totpPendingSecretEncrypted: null,
       totpEnabledAtIso: null,
       totpLastCounter: -1,
+      legalAcceptedAtIso: input.legalAcceptedAtIso ?? null,
+      legalVersion: input.legalVersion ?? null,
     }
     this.users.set(user.id, user)
     return user
@@ -520,12 +529,12 @@ export class MemoryStore implements DriftHealStore {
     if (existing.status === 'erased' || existing.rawBody.byteLength === 0) {
       return { outcome: 'erased' }
     }
-    if (allowedStatuses && !allowedStatuses.includes(existing.status)) {
-      return { outcome: 'not_replayable' }
-    }
     const hasActiveLease = existing.leaseExpiresAtIso !== null && existing.leaseExpiresAtIso > nowIso
     if (hasActiveLease) {
       return { outcome: 'busy' }
+    }
+    if (allowedStatuses && !allowedStatuses.includes(existing.status)) {
+      return { outcome: 'not_replayable' }
     }
     const leaseUntilIso = new Date(Date.parse(nowIso) + leaseMs).toISOString()
     const claimed: WebhookEventRecord = {
@@ -930,6 +939,8 @@ export class MemoryStore implements DriftHealStore {
       totpPendingSecretEncrypted: null,
       totpEnabledAtIso: null,
       totpLastCounter: -1,
+      legalAcceptedAtIso: null,
+      legalVersion: null,
       erasedAtIso: nowIso,
     })
 

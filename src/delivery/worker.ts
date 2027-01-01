@@ -10,7 +10,13 @@ import {
   suggestSimpleRenameRule,
   validateAgainstGoldenSchema,
 } from '../schema/drift.ts'
-import type { DriftHealStore, EndpointTargetKind, HealDecision, WebhookEventRecord } from '../store/types.ts'
+import {
+  REPLAYABLE_EVENT_STATUSES,
+  type DriftHealStore,
+  type EndpointTargetKind,
+  type HealDecision,
+  type WebhookEventRecord,
+} from '../store/types.ts'
 import { runSafeJsonataTransform } from '../transform/jsonata.ts'
 import { deliverWebhookSafely, type DeliveryResponse, type TargetUrlPolicy } from './ssrf.ts'
 
@@ -756,7 +762,7 @@ export async function replayEvent(
     nowIso,
     leaseMs,
     options.leaseOwner,
-    options.allowedStatuses,
+    options.allowedStatuses ?? REPLAYABLE_EVENT_STATUSES,
   )
   if (claim.outcome !== 'claimed') {
     return { ok: false, reason: claim.outcome }

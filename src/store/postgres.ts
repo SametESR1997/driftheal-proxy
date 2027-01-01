@@ -60,6 +60,8 @@ const mapUser = (row: Record<string, unknown>): UserRecord => ({
   totpPendingSecretEncrypted: (row.totp_pending_secret_encrypted as string | null) ?? null,
   totpEnabledAtIso: row.totp_enabled_at ? new Date(row.totp_enabled_at as string | Date).toISOString() : null,
   totpLastCounter: Number(row.totp_last_counter ?? -1),
+  legalAcceptedAtIso: row.legal_accepted_at ? new Date(row.legal_accepted_at as string | Date).toISOString() : null,
+  legalVersion: (row.legal_version as string | null) ?? null,
 })
 
 const mapSession = (row: Record<string, unknown>): SessionRecord => ({
@@ -271,14 +273,29 @@ export class PostgresStore implements DriftHealStore {
     return fn(this.pool)
   }
 
-  async createUser(input: { email: string; name: string; passwordHash: string; locale?: Locale }): Promise<UserRecord> {
+  async createUser(input: {
+    email: string
+    name: string
+    passwordHash: string
+    locale?: Locale
+    legalAcceptedAtIso?: string | null
+    legalVersion?: string | null
+  }): Promise<UserRecord> {
     const id = randomUUID()
     try {
       const { rows } = await this.pool.query(
-        `INSERT INTO users (id, email, name, password_hash, locale)
-         VALUES ($1, $2, $3, $4, $5)
+        `INSERT INTO users (id, email, name, password_hash, locale, legal_accepted_at, legal_version)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
          RETURNING *`,
-        [id, input.email.trim().toLowerCase(), input.name.trim(), input.passwordHash, input.locale ?? 'en'],
+        [
+          id,
+          input.email.trim().toLowerCase(),
+          input.name.trim(),
+          input.passwordHash,
+          input.locale ?? 'en',
+          input.legalAcceptedAtIso ?? null,
+          input.legalVersion ?? null,
+        ],
       )
       return mapUser(rows[0])
     } catch (err) {
@@ -745,6 +762,7 @@ export class PostgresStore implements DriftHealStore {
     if (patch.authConfigEncrypted !== undefined) push('auth_config_encrypted', patch.authConfigEncrypted)
     if (patch.targetSecretEncrypted !== undefined) push('target_secret_encrypted', patch.targetSecretEncrypted)
     if (patch.retentionDays !== undefined) push('retention_days', patch.retentionDays)
+    if (patch.maxBodyBytes !== undefined) push('max_body_bytes', patch.maxBodyBytes)
     if (patch.driftPolicy !== undefined) push('drift_policy', patch.driftPolicy)
 
     values.push(endpointId, ownerId)
@@ -984,6 +1002,7 @@ export class PostgresStore implements DriftHealStore {
     }
     const check = await this.pool.query(
       `SELECT status,
+              lease_expires_at,
               (
                 (raw_body_encrypted IS NULL OR length(raw_body_encrypted) = 0)
                 AND (raw_body IS NULL OR octet_length(raw_body) = 0)
@@ -996,6 +1015,12 @@ export class PostgresStore implements DriftHealStore {
     if (!check.rows[0]) return { outcome: 'not_found' }
     if (check.rows[0].status === 'erased' || Boolean(check.rows[0].is_empty)) {
       return { outcome: 'erased' }
+    }
+    const leaseExpiresAt = check.rows[0].lease_expires_at
+      ? new Date(check.rows[0].lease_expires_at as string | Date).toISOString()
+      : null
+    if (leaseExpiresAt && leaseExpiresAt > nowIso) {
+      return { outcome: 'busy' }
     }
     if (allowedStatuses) return { outcome: 'not_replayable' }
     return { outcome: 'busy' }
@@ -1492,7 +1517,8 @@ export class PostgresStore implements DriftHealStore {
         `UPDATE users
          SET email = NULL, name = NULL, password_hash = NULL,
              totp_secret_encrypted = NULL, totp_pending_secret_encrypted = NULL,
-             totp_enabled_at = NULL, erased_at = $2::timestamptz
+             totp_enabled_at = NULL, legal_accepted_at = NULL, legal_version = NULL,
+             erased_at = $2::timestamptz
          WHERE id = $1 AND erased_at IS NULL`,
         [userId, nowIso],
       )

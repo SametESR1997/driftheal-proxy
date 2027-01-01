@@ -1,16 +1,14 @@
 import { createHmac, randomBytes, randomInt } from 'node:crypto'
 import { Hono, type Context } from 'hono'
-import type { HttpBindings } from '@hono/node-server'
 import { bodyLimit } from 'hono/body-limit'
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie'
 import { HTTPException } from 'hono/http-exception'
 import { requestId } from 'hono/request-id'
 import { secureHeaders } from 'hono/secure-headers'
 import { timeout } from 'hono/timeout'
-import type { RuleSuggester } from './ai/suggest.ts'
 import { isCommonPassword } from './auth/password-policy.ts'
 import { createTotpUri, generateTotpSecret, matchTotpCounter } from './auth/totp.ts'
-import { verifyTurnstileToken, type TurnstileConfig } from './auth/turnstile.ts'
+import { verifyTurnstileToken } from './auth/turnstile.ts'
 import { translate, translatePlural } from './i18n.ts'
 import {
   decryptSecretWithKeyRing,
@@ -20,17 +18,14 @@ import {
   sha256Hex,
   verifyPassword,
 } from './crypto/secrets.ts'
-import type { PasswordResetEmailSender } from './notify/email.ts'
 import {
   answerTelegramCallback,
   parseTelegramCallback,
   verifyTelegramSecret,
-  type DriftNotifier,
-  type TelegramConfig,
 } from './notify/telegram.ts'
-import { validateTargetUrlSyntax, type TargetUrlPolicy } from './delivery/ssrf.ts'
-import { processDueEvents, replayEvent, type DeliverFn } from './delivery/worker.ts'
-import { inferGoldenSchema, isValidJsonSchema, type JsonSchema } from './schema/drift.ts'
+import { validateTargetUrlSyntax } from './delivery/ssrf.ts'
+import { processDueEvents, replayEvent } from './delivery/worker.ts'
+import { inferGoldenSchema, validateGoldenSchema, type JsonSchema } from './schema/drift.ts'
 import { createRateLimiter } from './middleware/rateLimit.ts'
 import {
   GITHUB_REPO_URL,
@@ -39,22 +34,40 @@ import {
   MAINTENANCE_RETRY_AFTER_SEC,
   isJsonMaintenancePath,
 } from './maintenance.ts'
-import { defaultLogger, sanitizeErrorCode, type Logger } from './observability/logger.ts'
-import { defaultMetrics, type MetricsRegistry } from './observability/metrics.ts'
-import type { ApiTokenScope, DriftHealStore, EndpointMode, EndpointRecord, EventStatus, WebhookEventRecord } from './store/types.ts'
-import { API_TOKEN_SCOPES, MAX_ENDPOINTS_PER_OWNER } from './store/types.ts'
+import { defaultLogger, sanitizeErrorCode } from './observability/logger.ts'
+import { defaultMetrics } from './observability/metrics.ts'
+import type {
+  ApiTokenScope,
+  DriftHealStore,
+  EndpointMode,
+  EndpointRecord,
+  EventStatus,
+} from './store/types.ts'
+import { API_TOKEN_SCOPES, MAX_ENDPOINTS_PER_OWNER, REPLAYABLE_EVENT_STATUSES } from './store/types.ts'
 import { runSafeJsonataTransform } from './transform/jsonata.ts'
-import {
-  isValidHttpHeaderName,
-  isValidStandardWebhooksConfig,
-  safeEqual,
-  type EndpointAuthConfig,
-  type Provider,
-} from './webhook/auth.ts'
+import { safeEqual, type EndpointAuthConfig, type Provider } from './webhook/auth.ts'
 import { DEFAULT_MAX_BODY_BYTES, ingestWebhook } from './webhook/ingest.ts'
 import { maskForLogOrAi, validateMaskPaths } from './webhook/mask.ts'
 import { APP_VERSION } from './version.ts'
+import { LEGAL_VERSION } from './legal-version.ts'
 import { isLocale } from './locale.ts'
+import {
+  EVENT_ID_RE,
+  createRecoveryCodes,
+  decodeEventCursor,
+  encodeEventCursor,
+  normalizeRecoveryCode,
+  normalizeSupportEmail,
+  parseAuthInput,
+  readJsonBody,
+  sanitizeEndpoint,
+  sanitizeEvent,
+  sanitizeRule,
+  sessionDeviceLabel,
+  type AppConfig,
+  type AppEnv,
+} from './app-helpers.ts'
+export type { AppConfig }
 
 const LEGACY_SESSION_COOKIE = 'dh_session'
 const DEVELOPMENT_SESSION_COOKIE = 'dh_session_dev'
@@ -66,8 +79,6 @@ const VALID_PROVIDERS = new Set<Provider>(['custom', 'n8n', 'make', 'zapier', 's
 const VALID_MODES = new Set<EndpointMode>(['safe', 'auto_heal'])
 const VALID_EVENT_STATUSES = new Set<EventStatus>([
   'accepted',
-  'valid',
-  'healed',
   'drift_detected',
   'delivered',
   'retrying',
@@ -75,250 +86,13 @@ const VALID_EVENT_STATUSES = new Set<EventStatus>([
   'erased',
 ])
 
-const EVENT_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
-const RECOVERY_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
-
-function createRecoveryCodes(): string[] {
-  return Array.from({ length: 10 }, () => {
-    // 26 base32 characters carry 130 bits, so a plain SHA-256 lookup hash is safe.
-    const raw = [...randomBytes(26)].map((byte) => RECOVERY_ALPHABET[byte & 31]).join('')
-    return `${raw.slice(0, 8)}-${raw.slice(8, 17)}-${raw.slice(17)}`
-  })
-}
-
-function normalizeRecoveryCode(value: string): string | null {
-  const normalized = value.toUpperCase().replace(/[\s-]/g, '')
-  return /^[A-HJ-NP-Z2-9]{26}$/.test(normalized) ? normalized : null
-}
-
-function sessionDeviceLabel(userAgent: string): string {
-  const browser = /Edg\//.test(userAgent) ? 'Edge' : /Firefox\//.test(userAgent) ? 'Firefox' : /Chrome\//.test(userAgent) ? 'Chrome' : /Safari\//.test(userAgent) ? 'Safari' : 'Browser'
-  const platform = /Android/.test(userAgent) ? 'Android' : /iPhone|iPad|iPod/.test(userAgent) ? 'iOS' : /Windows/.test(userAgent) ? 'Windows' : /Mac OS X/.test(userAgent) ? 'macOS' : /Linux/.test(userAgent) ? 'Linux' : ''
-  return platform ? `${browser} on ${platform}` : browser
-}
-
-function encodeEventCursor(ownerId: string, receivedAtIso: string, id: string, key: Buffer): string {
-  const payload = Buffer.from(JSON.stringify({ ownerId, receivedAtIso, id })).toString('base64url')
-  const signature = createHmac('sha256', key).update(payload).digest('base64url')
-  return `${payload}.${signature}`
-}
-
-function decodeEventCursor(value: string, ownerId: string, key: Buffer): { receivedAtIso: string; id: string } | null {
-  if (value.length > 2048) return null
-  const [payload, signature, extra] = value.split('.')
-  if (!payload || !signature || extra !== undefined) return null
-  const expected = createHmac('sha256', key).update(payload).digest('base64url')
-  if (!safeEqual(signature, expected)) return null
-  try {
-    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as Record<string, unknown>
-    if (parsed.ownerId !== ownerId || typeof parsed.receivedAtIso !== 'string' ||
-        typeof parsed.id !== 'string' || !EVENT_ID_RE.test(parsed.id) ||
-        !Number.isFinite(Date.parse(parsed.receivedAtIso))) return null
-    return { receivedAtIso: new Date(parsed.receivedAtIso).toISOString(), id: parsed.id }
-  } catch {
-    return null
-  }
-}
-
-export interface AppConfig {
-  store: DriftHealStore
-  masterKey: Buffer
-  previousMasterKeys?: Buffer[]
-  secureCookies?: boolean
-  urlPolicy?: TargetUrlPolicy
-  deliver?: DeliverFn
-  suggestRule?: RuleSuggester
-  notifyDrift?: DriftNotifier
-  telegram?: TelegramConfig
-  turnstile?: TurnstileConfig
-  supportEmail?: string
-  sendPasswordResetEmail?: PasswordResetEmailSender
-  nowMs?: () => number
-  processImmediately?: boolean
-  onEventAccepted?: () => void
-  trustProxy?: boolean
-  trustedProxyHops?: number
-  authRateLimitMax?: number
-  webhookRateLimitMax?: number
-  webhookAuthFailureRateLimitMax?: number
-  checkReady?: () => Promise<boolean>
-  metricsToken?: string
-  metrics?: MetricsRegistry
-  logger?: Logger
-  maintenanceMode?: boolean
-  requireTotpMfa?: boolean
-}
-
-type AppEnv = {
-  Bindings: HttpBindings
-  Variables: {
-    userId: string
-    sessionTokenHash: string
-    authKind: 'session' | 'api_token'
-    apiTokenScopes: ApiTokenScope[]
-    mfaEnabled: boolean
-    sessionId: string
-  }
-}
-
-function sanitizeEndpoint(ep: EndpointRecord, masterKey?: Buffer, previousMasterKeys: Buffer[] = []) {
-  let standardAuth: Partial<{ algorithm: 'v1' | 'v2a'; endpointId: string }> = {}
-  if (ep.authType === 'standard_webhooks' && ep.authConfigEncrypted && masterKey) {
-    try {
-      const auth = JSON.parse(decryptSecretWithKeyRing(ep.authConfigEncrypted, masterKey, previousMasterKeys)) as {
-        algorithm?: 'v1' | 'v2a'; endpointId?: string
-      }
-      standardAuth = { algorithm: auth.algorithm, endpointId: auth.endpointId }
-    } catch {
-      standardAuth = {}
-    }
-  }
-  return {
-    id: ep.id,
-    name: ep.name,
-    provider: ep.provider,
-    targetKind: ep.targetKind,
-    proxyPath: `/w/${ep.id}`,
-    targetUrl: ep.targetUrl,
-    authType: ep.authType,
-    authConfigured: Boolean(ep.authConfigEncrypted),
-    authAlgorithm: standardAuth.algorithm,
-    authEndpointId: standardAuth.endpointId,
-    targetSecretConfigured: Boolean(ep.targetSecretEncrypted),
-    mode: ep.mode,
-    goldenSchema: ep.goldenSchema,
-    maskPaths: ep.maskPaths ?? [],
-    driftPolicy: ep.driftPolicy ?? 'hold',
-    active: ep.active,
-    retentionDays: ep.retentionDays,
-    maxBodyBytes: ep.maxBodyBytes,
-    createdAtIso: ep.createdAtIso,
-    updatedAtIso: ep.updatedAtIso,
-  }
-}
-
-function normalizeSupportEmail(value?: string): string | null {
-  const email = value?.trim() ?? ''
-  return email.length <= 254 && /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(email) ? email : null
-}
-
-function sanitizeEvent(ev: WebhookEventRecord, customMaskPaths: string[] = []) {
-  let maskedPayload: unknown = null
-  if (ev.status !== 'erased' && ev.rawBody.byteLength > 0) {
-    try {
-      const parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(ev.rawBody))
-      maskedPayload = maskForLogOrAi(parsed, { customPaths: customMaskPaths })
-    } catch {
-      maskedPayload = '[UNPARSEABLE]'
-    }
-  }
-  return {
-    id: ev.id,
-    endpointId: ev.endpointId,
-    provider: ev.provider,
-    status: ev.status,
-    authMethod: ev.authMethod,
-    idempotencyKey: ev.idempotencyKey,
-    schemaFingerprint: ev.schemaFingerprint,
-    driftSummary: ev.driftSummary,
-    ruleId: ev.ruleId,
-    healDecision: ev.healDecision,
-    attemptCount: ev.attemptCount,
-    nextAttemptAtIso: ev.nextAttemptAtIso,
-    lastError: ev.lastError,
-    receivedAtIso: ev.receivedAtIso,
-    expiresAtIso: ev.expiresAtIso,
-    erasedAtIso: ev.erasedAtIso,
-    safeHeaders: ev.safeHeaders,
-    maskedPayload,
-    maskedTransformedBody:
-      ev.transformedBody !== null
-        ? maskForLogOrAi(ev.transformedBody, { customPaths: customMaskPaths })
-        : null,
-  }
-}
-
-function parseAuthInput(input: unknown): EndpointAuthConfig | null {
-  if (!input || typeof input !== 'object') return null
-  const raw = input as Record<string, unknown>
-  switch (raw.type) {
-    case 'shared_secret':
-      if (typeof raw.secret !== 'string' || raw.secret.length === 0) return null
-      if (typeof raw.headerName === 'string' && raw.headerName.trim() &&
-          !isValidHttpHeaderName(raw.headerName.trim())) return null
-      return {
-        type: 'shared_secret',
-        headerName:
-          typeof raw.headerName === 'string' && raw.headerName.trim()
-            ? raw.headerName.trim().toLowerCase()
-            : 'x-webhook-secret',
-        secret: raw.secret,
-      }
-    case 'bearer':
-      if (typeof raw.secret !== 'string' || raw.secret.length === 0) return null
-      return { type: 'bearer', secret: raw.secret }
-    case 'basic':
-      if (
-        typeof raw.username !== 'string' ||
-        raw.username.length === 0 ||
-        typeof raw.password !== 'string' ||
-        raw.password.length === 0
-      ) {
-        return null
-      }
-      return { type: 'basic', username: raw.username, password: raw.password }
-    case 'shopify_hmac':
-      if (typeof raw.secret !== 'string' || raw.secret.length === 0) return null
-      return { type: 'shopify_hmac', secret: raw.secret }
-    case 'stripe_signature':
-      if (typeof raw.secret !== 'string' || raw.secret.length === 0) return null
-      return {
-        type: 'stripe_signature',
-        secret: raw.secret,
-        toleranceSec:
-          typeof raw.toleranceSec === 'number' && raw.toleranceSec > 0 && raw.toleranceSec <= 3600
-            ? Math.floor(raw.toleranceSec)
-            : undefined,
-      }
-    case 'standard_webhooks': {
-      if (raw.algorithm !== 'v1' && raw.algorithm !== 'v2a') return null
-      if (typeof raw.currentKey !== 'string') return null
-      if (raw.previousKeys !== undefined &&
-          (!Array.isArray(raw.previousKeys) || raw.previousKeys.some((key) => typeof key !== 'string'))) return null
-      const config: Extract<EndpointAuthConfig, { type: 'standard_webhooks' }> = {
-        type: 'standard_webhooks',
-        algorithm: raw.algorithm,
-        currentKey: raw.currentKey,
-        previousKeys: Array.isArray(raw.previousKeys) && raw.previousKeys.every((key) => typeof key === 'string')
-          ? raw.previousKeys as string[]
-          : undefined,
-        endpointId: typeof raw.endpointId === 'string' ? raw.endpointId : undefined,
-        toleranceSec: typeof raw.toleranceSec === 'number' ? raw.toleranceSec : undefined,
-      }
-      return isValidStandardWebhooksConfig(config) ? config : null
-    }
-    default:
-      return null
-  }
-}
-
-async function readJsonBody(c: { req: { text(): Promise<string> } }): Promise<Record<string, unknown> | null> {
-  try {
-    const parsed = JSON.parse(await c.req.text())
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : null
-  } catch {
-    return null
-  }
-}
-
 export function createApp(config: AppConfig): Hono<AppEnv> {
   const { store, masterKey } = config
   const previousMasterKeys = config.previousMasterKeys ?? []
   const nowMs = config.nowMs ?? Date.now
   const secureCookies = config.secureCookies ?? false
   const trustProxy = config.trustProxy ?? false
+  const trustRealIpHeader = config.trustRealIpHeader ?? false
   const trustedProxyHops =
     typeof config.trustedProxyHops === 'number' &&
     Number.isFinite(config.trustedProxyHops) &&
@@ -435,7 +209,11 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
     nowMs,
   })
   const replayBatchRateLimit = createRateLimiter({ windowMs: 60_000, maxRequests: 5, nowMs })
-  const replayEventsRateLimit = createRateLimiter({ windowMs: 60_000, maxRequests: 100, nowMs })
+  const replayEventsRateLimit = createRateLimiter({
+    windowMs: 60_000,
+    maxRequests: config.replayEventsRateLimitMax ?? 100,
+    nowMs,
+  })
   const telegramRateLimit = createRateLimiter({
     windowMs: 60_000,
     maxRequests: 60,
@@ -448,6 +226,7 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
   })
   // Read from the right side of X-Forwarded-For using trustedProxyHops so spoofed
   // client-supplied leftmost entries cannot bypass IP rate limits.
+  // X-Real-IP is only trusted when explicitly opted in via trustRealIpHeader.
   const clientKeyOf = (headers: Headers, remoteAddress?: string): string => {
     if (!trustProxy) return remoteAddress?.trim() || 'direct'
     const forwarded = headers.get('x-forwarded-for')
@@ -460,7 +239,11 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
         return parts[Math.max(0, parts.length - trustedProxyHops)]
       }
     }
-    return headers.get('x-real-ip')?.trim() || remoteAddress?.trim() || 'direct'
+    if (trustRealIpHeader) {
+      const realIp = headers.get('x-real-ip')?.trim()
+      if (realIp) return realIp
+    }
+    return remoteAddress?.trim() || 'direct'
   }
   const app = new Hono<AppEnv>()
 
@@ -661,12 +444,10 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
         store,
         nowMs: nowMs(),
         afterAuth: () => authenticatedWebhookRateLimit('webhook', record.id),
-        onAuthFailure: () => trustProxy
-          ? webhookAuthFailureRateLimit(
-              'webhook_auth_failure',
-              `${clientKeyOf(c.req.raw.headers, c.env?.incoming?.socket?.remoteAddress)}:${record.id}`,
-            )
-          : { allowed: true, retryAfterSec: 0 },
+        onAuthFailure: () => webhookAuthFailureRateLimit(
+          'webhook_auth_failure',
+          `${clientKeyOf(c.req.raw.headers, c.env?.incoming?.socket?.remoteAddress)}:${record.id}`,
+        ),
       })
 
       if (result.status === 429) {
@@ -912,6 +693,7 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
   api.get('/config', (c) =>
     c.json({
       appVersion: APP_VERSION,
+      legalVersion: LEGAL_VERSION,
       turnstileSiteKey: config.turnstile?.siteKey ?? null,
       passwordResetEnabled: Boolean(config.sendPasswordResetEmail),
       supportEmail: normalizeSupportEmail(config.supportEmail),
@@ -932,6 +714,9 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
     const body = await readJsonBody(c)
     if (!(await checkTurnstile(body, c.req.raw.headers, c.env?.incoming?.socket?.remoteAddress))) {
       return c.json({ error: 'captcha_failed' }, 403)
+    }
+    if (body?.legalAccepted !== true) {
+      return c.json({ error: 'legal_acceptance_required' }, 400)
     }
     const email = typeof body?.email === 'string' ? body.email.trim().toLowerCase() : ''
     const name = typeof body?.name === 'string' ? body.name.trim() : ''
@@ -956,7 +741,14 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
     }
     let user
     try {
-      user = await store.createUser({ email, name, passwordHash, locale })
+      user = await store.createUser({
+        email,
+        name,
+        passwordHash,
+        locale,
+        legalAcceptedAtIso: new Date(nowMs()).toISOString(),
+        legalVersion: LEGAL_VERSION,
+      })
     } catch (err) {
       if (err instanceof Error && err.message === 'email_already_exists') {
         return c.json({ status: 'accepted' }, 202)
@@ -1582,6 +1374,15 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
       typeof body?.retentionDays === 'number' && body.retentionDays >= 1 && body.retentionDays <= 365
         ? Math.floor(body.retentionDays)
         : 30
+    const maxBodyBytes = body?.maxBodyBytes === undefined ? DEFAULT_MAX_BODY_BYTES : body.maxBodyBytes
+    if (
+      typeof maxBodyBytes !== 'number' ||
+      !Number.isInteger(maxBodyBytes) ||
+      maxBodyBytes < 1024 ||
+      maxBodyBytes > DEFAULT_MAX_BODY_BYTES
+    ) {
+      return c.json({ error: 'invalid_max_body_bytes' }, 400)
+    }
 
     if (!name || !VALID_PROVIDERS.has(provider) || !VALID_MODES.has(mode) || !auth ||
         (targetKind !== 'http' && targetKind !== 'cli_tunnel') ||
@@ -1595,10 +1396,11 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
     }
     let goldenSchema: JsonSchema | null = null
     if (body?.goldenSchema !== undefined && body?.goldenSchema !== null) {
-      if (!isValidJsonSchema(body.goldenSchema)) {
-        return c.json({ error: 'invalid_golden_schema' }, 400)
+      const checkedSchema = validateGoldenSchema(body.goldenSchema)
+      if (!checkedSchema.ok) {
+        return c.json({ error: checkedSchema.reason }, 400)
       }
-      goldenSchema = body.goldenSchema
+      goldenSchema = checkedSchema.schema
     }
 
     let maskPaths: string[] = []
@@ -1623,7 +1425,7 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
         goldenSchema,
         maskPaths,
         retentionDays,
-        maxBodyBytes: DEFAULT_MAX_BODY_BYTES,
+        maxBodyBytes,
         driftPolicy,
       })
     } catch (err) {
@@ -1678,13 +1480,22 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
       }
       patch.retentionDays = body.retentionDays
     }
+    if (body.maxBodyBytes !== undefined) {
+      if (typeof body.maxBodyBytes !== 'number' || !Number.isInteger(body.maxBodyBytes) ||
+          body.maxBodyBytes < 1024 || body.maxBodyBytes > DEFAULT_MAX_BODY_BYTES) {
+        return c.json({ error: 'invalid_max_body_bytes' }, 400)
+      }
+      patch.maxBodyBytes = body.maxBodyBytes
+    }
     if (body.goldenSchema !== undefined) {
       if (body.goldenSchema === null) {
         patch.goldenSchema = null
-      } else if (isValidJsonSchema(body.goldenSchema)) {
-        patch.goldenSchema = body.goldenSchema
       } else {
-        return c.json({ error: 'invalid_golden_schema' }, 400)
+        const checkedSchema = validateGoldenSchema(body.goldenSchema)
+        if (!checkedSchema.ok) {
+          return c.json({ error: checkedSchema.reason }, 400)
+        }
+        patch.goldenSchema = checkedSchema.schema
       }
     }
     if (body.maskPaths !== undefined) {
@@ -1857,7 +1668,7 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
     }
     const results = await Promise.all(eventIds.map(async (eventId) => ({
       eventId,
-      outcome: await store.queueEventForReplay(eventId, c.var.userId, nowIso, ['dlq', 'drift_detected']),
+      outcome: await store.queueEventForReplay(eventId, c.var.userId, nowIso, REPLAYABLE_EVENT_STATUSES),
     })))
     const queuedEventIds = results.filter((item) => item.outcome === 'queued').map((item) => item.eventId)
     const skippedCount = results.length - queuedEventIds.length
@@ -1881,6 +1692,11 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
   })
 
   api.post('/events/:id/replay', async (c) => {
+    const eventLimit = replayEventsRateLimit('replay_events', c.var.userId, 1)
+    if (!eventLimit.allowed) {
+      c.header('Retry-After', String(eventLimit.retryAfterSec))
+      return c.json({ error: 'rate_limited' }, 429)
+    }
     const res = await replayEvent(c.req.param('id'), c.var.userId, {
       store,
       masterKey,
@@ -1892,6 +1708,7 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
       nowMs,
       metrics,
       logger,
+      allowedStatuses: REPLAYABLE_EVENT_STATUSES,
     })
     if (!res.ok) {
       metrics.incCounter('driftheal_replays_total', { outcome: res.reason })
@@ -1904,7 +1721,7 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
 
   api.get('/rules', async (c) => {
     const rules = await store.listHealingRulesForOwner(c.var.userId, c.req.query('endpointId'))
-    return c.json({ rules })
+    return c.json({ rules: rules.map(sanitizeRule) })
   })
 
   api.post('/rules/:id/test', async (c) => {
@@ -1971,7 +1788,7 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
       resourceType: 'healing_rule',
       resourceId: rule.id,
     })
-    return c.json({ rule: updated, requeuedEvents })
+    return c.json({ rule: sanitizeRule(updated), requeuedEvents })
   })
 
   api.post('/rules/:id/reject', async (c) => {
@@ -1986,7 +1803,7 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
       resourceType: 'healing_rule',
       resourceId: updated.id,
     })
-    return c.json({ rule: updated })
+    return c.json({ rule: sanitizeRule(updated) })
   })
 
   api.post('/rules/:id/revoke', async (c) => {
@@ -2001,7 +1818,7 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
       resourceType: 'healing_rule',
       resourceId: revoked.id,
     })
-    return c.json({ rule: revoked })
+    return c.json({ rule: sanitizeRule(revoked) })
   })
 
   app.route('/api', api)

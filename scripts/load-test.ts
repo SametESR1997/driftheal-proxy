@@ -10,7 +10,7 @@
  *   DATABASE_URL=postgresql://... node scripts/load-test.ts --smoke
  */
 import { performance } from 'node:perf_hooks'
-import { createHash, createHmac, generateKeyPairSync, sign } from 'node:crypto'
+import { createHash, createHmac, generateKeyPairSync, sign, type KeyObject } from 'node:crypto'
 import pg from 'pg'
 import { createApp } from '../src/app.ts'
 import { createPayloadKeyRing } from '../src/crypto/payload.ts'
@@ -193,7 +193,7 @@ async function main() {
       const standardEndpointId = `std-${algorithm}-${suffix}`
       let currentKey: string
       let secretBytes: Buffer | undefined
-      let privateKey: ReturnType<typeof generateKeyPairSync>['privateKey'] | undefined
+      let privateKey: KeyObject | undefined
       if (algorithm === 'v1') {
         secretBytes = Buffer.alloc(32, 17)
         currentKey = `whsec_${secretBytes.toString('base64')}`

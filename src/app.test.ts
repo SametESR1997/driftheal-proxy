@@ -24,7 +24,7 @@ async function registerAndLogin(
   const registration = await app.request('/api/auth/register', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(input),
+    body: JSON.stringify({ legalAccepted: true, ...input }),
   })
   assert.equal(registration.status, 202)
   const login = await app.request('/api/auth/login', {
@@ -93,7 +93,13 @@ describe('Hono app integration', () => {
     const register = (email: string) => app.request('/api/auth/register', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ name: 'Candidate', email, password: 'Maple-Quartz!47', confirmPassword: 'Maple-Quartz!47' }),
+      body: JSON.stringify({
+        name: 'Candidate',
+        email,
+        password: 'Maple-Quartz!47',
+        confirmPassword: 'Maple-Quartz!47',
+        legalAccepted: true,
+      }),
     })
     const fresh = await register('fresh@example.com')
     const existing = await register('existing@example.com')
@@ -146,7 +152,7 @@ describe('Hono app integration', () => {
     })
     const registration = await app.request('/api/auth/register', {
       method: 'POST', headers: { 'content-type': 'application/json', 'user-agent': 'Firefox/120 Android' },
-      body: JSON.stringify({ name: 'MFA User', email: 'mfa@example.com', password: 'Maple-Quartz!47', confirmPassword: 'Maple-Quartz!47' }),
+      body: JSON.stringify({ name: 'MFA User', email: 'mfa@example.com', password: 'Maple-Quartz!47', confirmPassword: 'Maple-Quartz!47', legalAccepted: true }),
     })
     assert.equal(registration.status, 202)
     const preEnrollmentLogin = await app.request('/api/auth/login', {
@@ -686,10 +692,12 @@ describe('Hono app integration', () => {
     assert.equal(deliveredPayloads.length, 1)
 
     const rulesRes = (await (await app.request('/api/rules', { headers: { cookie: cookieA } })).json()) as {
-      rules: Array<{ id: string; status: string; jsonataExpression: string }>
+      rules: Array<Record<string, unknown> & { id: string; status: string; jsonataExpression: string }>
     }
     assert.equal(rulesRes.rules.length, 1)
     assert.equal(rulesRes.rules[0].status, 'proposed')
+    assert.equal('ownerId' in rulesRes.rules[0], false)
+    assert.equal('approvedBy' in rulesRes.rules[0], false)
 
     // User B cannot approve User A's rule.
     const crossApprove = await app.request(`/api/rules/${rulesRes.rules[0].id}/approve`, {
@@ -709,13 +717,14 @@ describe('Hono app integration', () => {
     assert.equal(deliveredPayloads.length, 2)
     assert.deepEqual(JSON.parse(deliveredPayloads[1].body), { id: 'ord_2', totalAmount: 99 })
 
-    // Manual replay after delivery still succeeds with at-least-once semantics and same event ID.
+    // Already-delivered events cannot be manually replayed via single-event replay.
     const replayRes = await app.request(`/api/events/${driftedJson.eventId}/replay`, {
       method: 'POST',
       headers: { cookie: cookieA },
     })
-    assert.equal(replayRes.status, 200)
-    assert.equal(deliveredPayloads.length, 3)
+    assert.equal(replayRes.status, 409)
+    assert.equal((await replayRes.json() as { error: string }).error, 'not_replayable')
+    assert.equal(deliveredPayloads.length, 2)
 
     // 3. GDPR erasure removes PII, sessions, raw event payloads, and writes pseudonymized audit log.
     const userA = await store.findUserByEmail('alice@example.com')
@@ -917,6 +926,7 @@ describe('Hono app integration', () => {
     const eventId = (await accepted.json() as { eventId: string }).eventId
     assert.equal(kicks, 1)
     kicks = 0
+    await store.updateEvent(eventId, { status: 'dlq', nextAttemptAtIso: null, leaseExpiresAtIso: null, leaseOwner: null })
 
     const replay = await app.request(`/api/events/${eventId}/replay`, {
       method: 'POST',
@@ -931,6 +941,7 @@ describe('Hono app integration', () => {
       body: JSON.stringify({ id: 'evt_replay_wake_throw' }),
     })
     const secondEventId = (await acceptedAfterThrow.json() as { eventId: string }).eventId
+    await store.updateEvent(secondEventId, { status: 'dlq', nextAttemptAtIso: null, leaseExpiresAtIso: null, leaseOwner: null })
     kicks = 0
     throwOnNextDelivery = true
     const replayAfterThrow = await app.request(`/api/events/${secondEventId}/replay`, {
@@ -960,7 +971,7 @@ describe('Hono app integration', () => {
       },
     })
     const publicConfig = await app.request('/api/config')
-    assert.equal((await publicConfig.json() as { appVersion: string }).appVersion, '0.7.1')
+    assert.equal((await publicConfig.json() as { appVersion: string }).appVersion, '0.7.2')
     const unauthenticatedToggle = await app.request('/api/settings/fail-open', {
       method: 'PATCH',
       headers: { 'content-type': 'application/json' },
@@ -1123,6 +1134,7 @@ describe('Hono app integration', () => {
         email: 'race@example.com',
         password: 'Maple-Quartz!47',
         confirmPassword: 'Maple-Quartz!47',
+        legalAccepted: true,
       }),
     })
     assert.equal(raceRes.status, 202)
@@ -1257,6 +1269,7 @@ describe('Hono app integration', () => {
         email: 'long@example.com',
         password: longPassword,
         confirmPassword: longPassword,
+        legalAccepted: true,
       }),
     })
     assert.equal(regLong.status, 400)
@@ -1351,5 +1364,280 @@ describe('Hono app integration', () => {
     })
     assert.equal(hook.status, 202)
     assert.equal(deliveredSecret, 'dst-old')
+  })
+
+  it('requires legal acceptance uniformly and persists/clears accepted policy metadata', async () => {
+    const store = new MemoryStore()
+    const nowValue = 1_700_000_000_000
+    const app = createApp({ store, masterKey: generateMasterKey(), nowMs: () => nowValue })
+    await store.createUser({ email: 'exists@example.com', name: 'Exists', passwordHash: 'a:b' })
+
+    const missingFresh = await app.request('/api/auth/register', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: 'New',
+        email: 'new-legal@example.com',
+        password: 'Maple-Quartz!47',
+        confirmPassword: 'Maple-Quartz!47',
+      }),
+    })
+    const falseExisting = await app.request('/api/auth/register', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Existing',
+        email: 'exists@example.com',
+        password: 'Maple-Quartz!47',
+        confirmPassword: 'Maple-Quartz!47',
+        legalAccepted: false,
+      }),
+    })
+    assert.equal(missingFresh.status, 400)
+    assert.equal(falseExisting.status, 400)
+    assert.deepEqual(await missingFresh.json(), { error: 'legal_acceptance_required' })
+    assert.deepEqual(await falseExisting.json(), { error: 'legal_acceptance_required' })
+
+    const accepted = await app.request('/api/auth/register', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Accepted',
+        email: 'accepted-legal@example.com',
+        password: 'Maple-Quartz!47',
+        confirmPassword: 'Maple-Quartz!47',
+        legalAccepted: true,
+      }),
+    })
+    assert.equal(accepted.status, 202)
+    const user = await store.findUserByEmail('accepted-legal@example.com')
+    assert.equal(user?.legalVersion, '2027-01-01')
+    assert.equal(user?.legalAcceptedAtIso, new Date(nowValue).toISOString())
+  })
+
+  it('enforces webhook auth failure limits with TRUST_PROXY=0 and ignores untrusted X-Real-IP headers', async () => {
+    const store = new MemoryStore()
+    const masterKey = generateMasterKey()
+    const owner = await store.createUser({ email: 'direct-rl@example.com', name: 'Direct RL', passwordHash: 'a:b' })
+    const ep = await store.createEndpoint({
+      ownerId: owner.id,
+      name: 'Direct RL EP',
+      provider: 'custom',
+      targetUrl: 'https://hooks.example.com/direct-rl',
+      authType: 'shared_secret',
+      authConfigEncrypted: encryptSecret(
+        JSON.stringify({ type: 'shared_secret', headerName: 'x-webhook-secret', secret: 'good' }),
+        masterKey,
+      ),
+      targetSecretEncrypted: null,
+      mode: 'safe',
+      goldenSchema: null,
+      retentionDays: 30,
+      maxBodyBytes: 1024 * 1024,
+    })
+
+    const directApp = createApp({
+      store,
+      masterKey,
+      trustProxy: false,
+      webhookAuthFailureRateLimitMax: 2,
+      authRateLimitMax: 2,
+    })
+    const sendDirect = (secret: string, remoteAddress: string, spoofHeader: string) => {
+      const bindings = {
+        incoming: { socket: { remoteAddress } },
+        outgoing: {},
+      } as unknown as HttpBindings
+      return directApp.fetch(new Request(`http://localhost/w/${ep.id}`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-webhook-secret': secret,
+          'x-forwarded-for': spoofHeader,
+          'x-real-ip': spoofHeader,
+        },
+        body: '{}',
+      }), bindings)
+    }
+
+    assert.equal((await sendDirect('bad', '192.0.2.50', '10.0.0.1')).status, 401)
+    assert.equal((await sendDirect('bad', '192.0.2.50', '10.0.0.2')).status, 401)
+    const blocked = await sendDirect('bad', '192.0.2.50', '10.0.0.3')
+    assert.equal(blocked.status, 429)
+    assert.ok(blocked.headers.get('retry-after'))
+
+    // Even with trustProxy=true, X-Real-IP is ignored unless trustRealIpHeader=true.
+    const proxyApp = createApp({ store: new MemoryStore(), masterKey, trustProxy: true, authRateLimitMax: 1 })
+    const sendProxy = (realIp: string) => {
+      const bindings = {
+        incoming: { socket: { remoteAddress: '198.51.100.1' } },
+        outgoing: {},
+      } as unknown as HttpBindings
+      return proxyApp.fetch(new Request('http://localhost/api/auth/login', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-real-ip': realIp },
+        body: JSON.stringify({ email: 'nobody@example.com', password: 'wrong' }),
+      }), bindings)
+    }
+    assert.equal((await sendProxy('203.0.113.1')).status, 401)
+    assert.equal((await sendProxy('203.0.113.2')).status, 429)
+
+    const realIpApp = createApp({
+      store: new MemoryStore(),
+      masterKey,
+      trustProxy: true,
+      trustRealIpHeader: true,
+      authRateLimitMax: 1,
+    })
+    const sendTrustedRealIp = (realIp: string) => realIpApp.request('/api/auth/login', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-real-ip': realIp },
+      body: JSON.stringify({ email: 'nobody@example.com', password: 'wrong' }),
+    })
+    assert.equal((await sendTrustedRealIp('203.0.113.10')).status, 401)
+    assert.equal((await sendTrustedRealIp('203.0.113.11')).status, 401)
+    assert.equal((await sendTrustedRealIp('203.0.113.10')).status, 429)
+  })
+
+  it('rate-limits single replay, rejects erased/delivered events, validates maxBodyBytes/schema bounds, and drops legacy EventStatus', async () => {
+    const store = new MemoryStore()
+    const masterKey = generateMasterKey()
+    const app = createApp({
+      store,
+      masterKey,
+      replayEventsRateLimitMax: 1,
+      deliver: async () => ({ ok: true, statusCode: 200, errorCode: null, durationMs: 1 }),
+    })
+    const { cookie } = await registerAndLogin(app, {
+      name: 'Checks',
+      email: 'checks@example.com',
+      password: 'Maple-Quartz!47',
+      confirmPassword: 'Maple-Quartz!47',
+    })
+
+    // Legacy EventStatus values rejected
+    assert.equal((await app.request('/api/events?status=valid', { headers: { cookie } })).status, 400)
+    assert.equal((await app.request('/api/events?status=healed', { headers: { cookie } })).status, 400)
+
+    // maxBodyBytes validation
+    const tooBigBody = await app.request('/api/endpoints', {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Too big',
+        provider: 'custom',
+        targetUrl: 'https://hooks.example.com/big',
+        maxBodyBytes: 10 * 1024 * 1024,
+        auth: { type: 'shared_secret', headerName: 'x-webhook-secret', secret: 's' },
+      }),
+    })
+    assert.equal(tooBigBody.status, 400)
+    assert.equal(((await tooBigBody.json()) as { error: string }).error, 'invalid_max_body_bytes')
+
+    const tooSmallBody = await app.request('/api/endpoints', {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Too small',
+        provider: 'custom',
+        targetUrl: 'https://hooks.example.com/small',
+        maxBodyBytes: 512,
+        auth: { type: 'shared_secret', headerName: 'x-webhook-secret', secret: 's' },
+      }),
+    })
+    assert.equal(tooSmallBody.status, 400)
+
+    // Oversized goldenSchema rejected
+    const oversizedSchema = await app.request('/api/endpoints', {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Big schema',
+        provider: 'custom',
+        targetUrl: 'https://hooks.example.com/schema',
+        auth: { type: 'shared_secret', headerName: 'x-webhook-secret', secret: 's' },
+        goldenSchema: { type: 'object', description: 'x'.repeat(70 * 1024) },
+      }),
+    })
+    assert.equal(oversizedSchema.status, 400)
+    assert.equal(((await oversizedSchema.json()) as { error: string }).error, 'schema_too_large')
+
+    // Valid endpoint
+    const epRes = await app.request('/api/endpoints', {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Replay RL',
+        provider: 'custom',
+        targetUrl: 'https://hooks.example.com/rl',
+        maxBodyBytes: 4096,
+        auth: { type: 'shared_secret', headerName: 'x-webhook-secret', secret: 's' },
+      }),
+    })
+    assert.equal(epRes.status, 201)
+    const ep = ((await epRes.json()) as { endpoint: { id: string; maxBodyBytes: number } }).endpoint
+    assert.equal(ep.maxBodyBytes, 4096)
+
+    const patchBadBody = await app.request(`/api/endpoints/${ep.id}`, {
+      method: 'PATCH',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ maxBodyBytes: 2 * 1024 * 1024 }),
+    })
+    assert.equal(patchBadBody.status, 400)
+
+    const ev1 = await app.request(`/w/${ep.id}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-webhook-secret': 's' },
+      body: '{"ok":1}',
+    })
+    const eventId1 = ((await ev1.json()) as { eventId: string }).eventId
+    await store.updateEvent(eventId1, { status: 'dlq', nextAttemptAtIso: null, leaseExpiresAtIso: null, leaseOwner: null })
+
+    const firstReplay = await app.request(`/api/events/${eventId1}/replay`, {
+      method: 'POST',
+      headers: { cookie },
+    })
+    assert.equal(firstReplay.status, 200)
+
+    // Second single replay in same window hits rate limit.
+    const rateLimitedReplay = await app.request(`/api/events/${eventId1}/replay`, {
+      method: 'POST',
+      headers: { cookie },
+    })
+    assert.equal(rateLimitedReplay.status, 429)
+    assert.ok(rateLimitedReplay.headers.get('retry-after'))
+
+    // Erased event check on fresh rate-limit app
+    const app2 = createApp({ store, masterKey, replayEventsRateLimitMax: 10 })
+    const { cookie: c2 } = await registerAndLogin(app2, {
+      name: 'Erased',
+      email: 'erased-check@example.com',
+      password: 'Maple-Quartz!47',
+      confirmPassword: 'Maple-Quartz!47',
+    })
+    const ep2Res = await app2.request('/api/endpoints', {
+      method: 'POST',
+      headers: { cookie: c2, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: 'EP2',
+        provider: 'custom',
+        targetUrl: 'https://hooks.example.com/ep2',
+        auth: { type: 'shared_secret', headerName: 'x-webhook-secret', secret: 's' },
+      }),
+    })
+    const ep2Id = ((await ep2Res.json()) as { endpoint: { id: string } }).endpoint.id
+    const ev2 = await app2.request(`/w/${ep2Id}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-webhook-secret': 's' },
+      body: '{"ok":2}',
+    })
+    const eventId2 = ((await ev2.json()) as { eventId: string }).eventId
+    await store.updateEvent(eventId2, { status: 'erased', nextAttemptAtIso: null })
+    const erasedReplay = await app2.request(`/api/events/${eventId2}/replay`, {
+      method: 'POST',
+      headers: { cookie: c2 },
+    })
+    assert.equal(erasedReplay.status, 409)
+    assert.equal(((await erasedReplay.json()) as { error: string }).error, 'erased')
   })
 })

@@ -39,6 +39,7 @@ describe('Provider end-to-end flows & endpoint deletion', () => {
         email: 'prov-a@example.com',
         password: 'Maple-Quartz!47',
         confirmPassword: 'Maple-Quartz!47',
+        legalAccepted: true,
       }),
     })
     assert.equal(regA.status, 202)
@@ -58,6 +59,7 @@ describe('Provider end-to-end flows & endpoint deletion', () => {
         email: 'prov-b@example.com',
         password: 'Maple-Quartz!47',
         confirmPassword: 'Maple-Quartz!47',
+        legalAccepted: true,
       }),
     })
     assert.equal(regB.status, 202)

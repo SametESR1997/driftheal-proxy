@@ -26,6 +26,12 @@ describe('static web routes', () => {
       assert.equal(navigation.status, 200)
       assert.match(await navigation.text(), /<title>shell<\/title>/)
 
+      for (const legalPath of ['/terms', '/privacy', '/disclaimer']) {
+        const legalRes = await app.request(legalPath, { headers: { accept: 'text/html' } })
+        assert.equal(legalRes.status, 200)
+        assert.match(await legalRes.text(), /<title>shell<\/title>/)
+      }
+
       const missingAsset = await app.request('/assets/missing.js', {
         headers: { accept: 'text/html' },
       })

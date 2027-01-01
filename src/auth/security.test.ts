@@ -176,7 +176,8 @@ describe('Confirm password, Turnstile, and password reset flow', () => {
       supportEmail: string | null
     }
     assert.deepEqual(cfg, {
-      appVersion: '0.7.1',
+      appVersion: '0.7.2',
+      legalVersion: '2027-01-01',
       turnstileSiteKey: 'public-site-key',
       passwordResetEnabled: true,
       supportEmail: 'helpdesk@example.com',
@@ -191,6 +192,7 @@ describe('Confirm password, Turnstile, and password reset flow', () => {
         email: 'alice@example.com',
         password: 'Maple-Quartz!47',
         confirmPassword: 'Maple-Quartz!47',
+        legalAccepted: true,
         turnstileToken: 'wrong-token',
       }),
     })
@@ -204,6 +206,7 @@ describe('Confirm password, Turnstile, and password reset flow', () => {
         email: 'alice@example.com',
         password: 'password123',
         confirmPassword: 'password123',
+        legalAccepted: true,
         turnstileToken: 'ok-token',
       }),
     })
@@ -219,6 +222,7 @@ describe('Confirm password, Turnstile, and password reset flow', () => {
         email: 'alice@example.com',
         password: 'Maple-Quartz!47',
         confirmPassword: 'password999',
+        legalAccepted: true,
         turnstileToken: 'ok-token',
       }),
     })
@@ -234,6 +238,7 @@ describe('Confirm password, Turnstile, and password reset flow', () => {
         email: 'alice@example.com',
         password: 'Maple-Quartz!47',
         confirmPassword: 'Maple-Quartz!47',
+        legalAccepted: true,
         turnstileToken: 'ok-token',
       }),
     })
@@ -422,7 +427,7 @@ describe('Confirm password, Turnstile, and password reset flow', () => {
     const registration = await app.request('/api/auth/register', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ name: 'Session User', email: 'session@example.com', password: 'Maple-Quartz!47', confirmPassword: 'Maple-Quartz!47' }),
+      body: JSON.stringify({ name: 'Session User', email: 'session@example.com', password: 'Maple-Quartz!47', confirmPassword: 'Maple-Quartz!47', legalAccepted: true }),
     })
     assert.equal(registration.status, 202)
     const initialLogin = await app.request('/api/auth/login', {
@@ -454,7 +459,7 @@ describe('Confirm password, Turnstile, and password reset flow', () => {
     const response = await app.request('https://driftheal.example/api/auth/register', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ name: 'Secure User', email: 'secure@example.com', password: 'Maple-Quartz!47', confirmPassword: 'Maple-Quartz!47' }),
+      body: JSON.stringify({ name: 'Secure User', email: 'secure@example.com', password: 'Maple-Quartz!47', confirmPassword: 'Maple-Quartz!47', legalAccepted: true }),
     })
     assert.equal(response.status, 202)
     const login = await app.request('https://driftheal.example/api/auth/login', {
@@ -478,7 +483,7 @@ describe('Confirm password, Turnstile, and password reset flow', () => {
     const local = await localApp.request('/api/auth/register', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ name: 'Dev User', email: 'dev@example.com', password: 'Maple-Quartz!47', confirmPassword: 'Maple-Quartz!47' }),
+      body: JSON.stringify({ name: 'Dev User', email: 'dev@example.com', password: 'Maple-Quartz!47', confirmPassword: 'Maple-Quartz!47', legalAccepted: true }),
     })
     assert.equal(local.status, 202)
     const localLogin = await localApp.request('/api/auth/login', {
@@ -509,7 +514,7 @@ describe('Confirm password, Turnstile, and password reset flow', () => {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
         name: 'Long Password', email: 'long-password@example.com', password,
-        confirmPassword: password,
+        confirmPassword: password, legalAccepted: true,
       }),
     })
     assert.equal(registration.status, 202)

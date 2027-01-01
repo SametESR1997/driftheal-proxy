@@ -13,6 +13,8 @@ import {
   type WebhookEvent,
 } from './api.ts'
 import { TurnstileWidget } from './components/TurnstileWidget.tsx'
+import { LegalPage } from './components/LegalPage.tsx'
+import { LEGAL_DOC_LIST, LEGAL_VERSION, legalDocFromPathname, type LegalDocId } from './legal.ts'
 import { validateMaskPathsInput } from './maskPaths.ts'
 import { formatDateTime, formatNumber, isSupportedLocale, LOCALE_NAMES, setActiveLocale, SUPPORTED_LOCALES, translate, translateEnum, translatePlural, translateProvider, type Locale } from './i18n.ts'
 
@@ -87,6 +89,31 @@ function SupportLink({ email }: { email: string | null }) {
   return (
     <a className="github-link support-link" href={`mailto:${encodeURIComponent(email)}?subject=DriftHeal%20Proxy%20Support`}>
       {translate("ui.email_support")}</a>
+  )
+}
+
+function LegalLinks({
+  onOpenDoc,
+  compact = false,
+}: {
+  onOpenDoc: (docId: LegalDocId) => void
+  compact?: boolean
+}) {
+  return (
+    <nav className={`legal-links${compact ? ' compact' : ''}`} aria-label={translate('ui.legal_and_policies')}>
+      {LEGAL_DOC_LIST.map((doc) => (
+        <a
+          key={doc.id}
+          href={doc.path}
+          onClick={(event) => {
+            event.preventDefault()
+            onOpenDoc(doc.id)
+          }}
+        >
+          {translate(doc.titleKey)}
+        </a>
+      ))}
+    </nav>
   )
 }
 
@@ -256,6 +283,7 @@ function AuthView({
   glassEnabled,
   onGlassEnabledChange,
   theme,
+  onOpenLegal,
 }: {
   onAuthenticated: (user: User) => void
   locale: Locale
@@ -263,10 +291,12 @@ function AuthView({
   glassEnabled: boolean
   onGlassEnabledChange: (enabled: boolean) => void
   theme: 'dark' | 'light'
+  onOpenLegal: (docId: LegalDocId) => void
 }) {
   const [mode, setMode] = useState<AuthMode>('login')
   const [publicConfig, setPublicConfig] = useState<AppPublicConfig>({
-    appVersion: '0.7.1',
+    appVersion: '0.7.2',
+    legalVersion: LEGAL_VERSION,
     turnstileSiteKey: null,
     passwordResetEnabled: false,
     supportEmail: null,
@@ -275,6 +305,7 @@ function AuthView({
   const [turnstileResetKey, setTurnstileResetKey] = useState(0)
   const [resetEmail, setResetEmail] = useState('')
   const [loginEmail, setLoginEmail] = useState('')
+  const [legalAccepted, setLegalAccepted] = useState(false)
   const [info, setInfo] = useState<string | null>(null)
   const [resendCount, setResendCount] = useState(0)
   const [resendVerificationRequired, setResendVerificationRequired] = useState(false)
@@ -287,6 +318,7 @@ function AuthView({
   const confirmPasswordId = useId()
   const codeId = useId()
   const mfaCodeId = useId()
+  const legalConsentId = useId()
 
   useEffect(() => {
     void api
@@ -306,6 +338,7 @@ function AuthView({
     if (!keepInfo) setInfo(null)
     setResendError(null)
     setResendVerificationRequired(false)
+    setLegalAccepted(false)
     setTurnstileToken('')
     setTurnstileResetKey((k) => k + 1)
   }
@@ -327,11 +360,15 @@ function AuthView({
           if (password !== confirmPassword) {
             return "ui.passwords_do_not_match"
           }
+          if (!legalAccepted) {
+            return 'ui.please_accept_legal_documents'
+          }
           const res = await api.register({
             name,
             email,
             password,
             confirmPassword,
+            legalAccepted,
             locale,
             turnstileToken: turnstileToken || undefined,
           })
@@ -384,6 +421,7 @@ function AuthView({
         if (msg === 'common_password') return "ui.new_password_is_too_common"
         if (msg === 'email_in_use') return "ui.an_account_with_this_email_address_already_exists_try_signing_in_or_reset_your_password"
         if (msg === 'invalid_registration') return "ui.please_check_your_name_email_and_password_requirements"
+        if (msg === 'legal_acceptance_required') return 'ui.please_accept_legal_documents'
         if (msg === 'email_not_configured') return "ui.password_reset_is_temporarily_unavailable_please_contact_support"
         if (msg === 'rate_limited') return "ui.too_many_attempts_please_wait_a_moment_and_try_again"
         return "ui.request_failed"
@@ -530,6 +568,31 @@ function AuthView({
           </div>
         ) : null}
 
+        {mode === 'register' ? (
+          <div className="legal-consent-block">
+            <p className="muted legal-demo-hint">{translate('ui.legal_demo_notice')}</p>
+            <label className="legal-consent" htmlFor={legalConsentId}>
+              <input
+                id={legalConsentId}
+                name="legalAccepted"
+                type="checkbox"
+                checked={legalAccepted}
+                required
+                onChange={(event) => setLegalAccepted(event.target.checked)}
+              />
+              <span>
+                {translate('ui.legal_accept_prefix')}
+                <a href="/terms" target="_blank" rel="noopener noreferrer">{translate('ui.terms_of_service')}</a>
+                {translate('ui.legal_accept_middle')}
+                <a href="/privacy" target="_blank" rel="noopener noreferrer">{translate('ui.privacy_policy')}</a>
+                {translate('ui.legal_accept_and')}
+                <a href="/disclaimer" target="_blank" rel="noopener noreferrer">{translate('ui.disclaimer')}</a>
+                {translate('ui.legal_accept_suffix')}
+              </span>
+            </label>
+          </div>
+        ) : null}
+
         {showTurnstile && publicConfig.turnstileSiteKey ? (
           <TurnstileWidget
             siteKey={publicConfig.turnstileSiteKey}
@@ -579,6 +642,7 @@ function AuthView({
         <LanguagePicker locale={locale} onChange={onLocaleChange} />
         <LiquidGlassPreference enabled={glassEnabled} onChange={onGlassEnabledChange} compact />
         <SupportLink email={publicConfig.supportEmail} />
+        <LegalLinks onOpenDoc={onOpenLegal} compact />
         <a className="github-link" href={GITHUB_REPO_URL} target="_blank" rel="noopener noreferrer">
           <GitHubIcon />
           {translate("ui.view_on_github")}</a>
@@ -1829,6 +1893,7 @@ function SettingsTab({
   onGlassEnabledChange,
   theme,
   onThemeChange,
+  onOpenLegal,
 }: {
   locale: Locale
   onLocaleChange: (locale: Locale) => void
@@ -1836,10 +1901,15 @@ function SettingsTab({
   onGlassEnabledChange: (enabled: boolean) => void
   theme: 'dark' | 'light'
   onThemeChange: (theme: 'dark' | 'light') => void
+  onOpenLegal: (docId: LegalDocId) => void
 }) {
   const [supportEmail, setSupportEmail] = useState<string | null>(null)
+  const [legalVersion, setLegalVersion] = useState<string>(LEGAL_VERSION)
   useEffect(() => {
-    void api.config().then((cfg) => setSupportEmail(cfg.supportEmail)).catch(() => {})
+    void api.config().then((cfg) => {
+      setSupportEmail(cfg.supportEmail)
+      if (cfg.legalVersion) setLegalVersion(cfg.legalVersion)
+    }).catch(() => {})
   }, [])
 
   return (
@@ -1859,6 +1929,17 @@ function SettingsTab({
       <PasswordChangeForm />
       <SessionSecurityPanel />
       <ApiTokensPanel />
+      <div className="settings-legal-row">
+        <div>
+          <h3>{translate('ui.legal_and_policies')}</h3>
+          <p className="muted">{translate('ui.legal_documents_note')}</p>
+          <p className="muted">{translate('ui.legal_demo_notice')}</p>
+          <p className="muted legal-meta">
+            {translate('ui.legal_english_only_notice')}{' · '}{translate('ui.legal_version_label', { version: legalVersion })}
+          </p>
+        </div>
+        <LegalLinks onOpenDoc={onOpenLegal} />
+      </div>
       <div className="settings-support-row">
         <div>
           <h3>{translate("ui.need_help")}</h3>
@@ -1876,6 +1957,27 @@ export function App() {
   const [user, setUser] = useState<User | null>(null)
   const [loading, setLoading] = useState(true)
   const [tab, setTab] = useState<Tab>('endpoints')
+  const [activeLegalDoc, setActiveLegalDoc] = useState<LegalDocId | null>(() =>
+    legalDocFromPathname(window.location.pathname),
+  )
+
+  useEffect(() => {
+    const onPopState = () => setActiveLegalDoc(legalDocFromPathname(window.location.pathname))
+    window.addEventListener('popstate', onPopState)
+    return () => window.removeEventListener('popstate', onPopState)
+  }, [])
+
+  const openLegalDoc = (docId: LegalDocId) => {
+    setActiveLegalDoc(docId)
+    const nextPath = `/${docId}`
+    if (window.location.pathname !== nextPath) window.history.pushState({}, '', nextPath)
+    window.scrollTo({ top: 0 })
+  }
+
+  const closeLegalDoc = () => {
+    setActiveLegalDoc(null)
+    if (window.location.pathname !== '/') window.history.pushState({}, '', '/')
+  }
   const [glassEnabled, setGlassEnabled] = useState(readLiquidGlassPreference)
   const [theme, setTheme] = useState(readThemePreference)
   const [endpoints, setEndpoints] = useState<Endpoint[]>([])
@@ -2032,6 +2134,18 @@ export function App() {
 
   const showMessage = (message: string, isError = false) => setNotice({ text: translate(message), isError })
 
+  if (activeLegalDoc) {
+    return (
+      <LegalPage
+        docId={activeLegalDoc}
+        theme={theme}
+        glassEnabled={glassEnabled}
+        onSelectDoc={openLegalDoc}
+        onBack={closeLegalDoc}
+      />
+    )
+  }
+
   if (loading) {
     return (
       <main className="app-shell" data-glass-effects={glassEnabled ? 'on' : 'off'}>
@@ -2042,7 +2156,7 @@ export function App() {
           </div>
           <h1>{translate("ui.driftheal")}</h1>
           <p className="muted">{translate("ui.loading_your_workspace")}</p>
-          <span className="loading-version">{translate("ui.version")} {" "}{translate("ui.0_7_1")}</span>
+          <span className="loading-version">{translate("ui.version")} {" "}{translate("ui.0_7_2")}</span>
         </section>
       </main>
     )
@@ -2056,6 +2170,7 @@ export function App() {
         glassEnabled={glassEnabled}
         onGlassEnabledChange={updateGlassPreference}
         theme={theme}
+        onOpenLegal={openLegalDoc}
         onAuthenticated={(u) => {
           setUser(u)
           setLocale(u.locale ?? readLocalePreference())
@@ -2226,11 +2341,12 @@ export function App() {
           />
         ) : null}
         {tab === 'settings' ? (
-          <SettingsTab locale={locale} onLocaleChange={(nextLocale) => void updateLocale(nextLocale)} glassEnabled={glassEnabled} onGlassEnabledChange={updateGlassPreference} theme={theme} onThemeChange={updateTheme} />
+          <SettingsTab locale={locale} onLocaleChange={(nextLocale) => void updateLocale(nextLocale)} glassEnabled={glassEnabled} onGlassEnabledChange={updateGlassPreference} theme={theme} onThemeChange={updateTheme} onOpenLegal={openLegalDoc} />
         ) : null}
 
         <footer className="app-footer">
           <span>{translate("ui.driftheal_safe_mode_webhook_recovery")}</span>
+          <LegalLinks onOpenDoc={openLegalDoc} compact />
           <a href={GITHUB_REPO_URL} target="_blank" rel="noopener noreferrer">
             <GitHubIcon />
             {translate("ui.sametesr1997_driftheal_proxy")}</a>
