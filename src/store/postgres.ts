@@ -11,7 +11,7 @@ import {
 import { defaultMetrics } from '../observability/metrics.ts'
 import { safeEqual } from '../webhook/auth.ts'
 import type { NewWebhookEvent } from '../webhook/ingest.ts'
-import { MAX_ENDPOINTS_PER_OWNER } from './types.ts'
+import { MAX_ACTIVE_SESSIONS_PER_USER, MAX_ENDPOINTS_PER_OWNER } from './types.ts'
 import type {
   AuditLogRecord,
   AuditInput,
@@ -280,6 +280,18 @@ export class PostgresStore implements DriftHealStore {
     )
   }
 
+  async updateUserPasswordAndRevokeSessions(userId: string, passwordHash: string): Promise<void> {
+    if (!isUuid(userId)) return
+    await this.withTransaction(async (client) => {
+      await client.query(
+        `UPDATE users SET password_hash = $2 WHERE id = $1 AND erased_at IS NULL`,
+        [userId, passwordHash],
+      )
+      await client.query(`DELETE FROM sessions WHERE user_id = $1`, [userId])
+      await client.query(`DELETE FROM api_tokens WHERE owner_id = $1`, [userId])
+    })
+  }
+
   async updateUserFailOpenEnabled(userId: string, enabled: boolean): Promise<UserRecord | null> {
     if (!isUuid(userId)) return null
     const { rows } = await this.pool.query(
@@ -299,11 +311,29 @@ export class PostgresStore implements DriftHealStore {
   }
 
   async createSession(input: { tokenHash: string; userId: string; expiresAtIso: string; createdAtIso?: string; deviceLabel?: string }): Promise<void> {
-    await this.pool.query(
-      `INSERT INTO sessions (token_hash, user_id, created_at, last_seen_at, expires_at, device_label)
-       VALUES ($1, $2, $3::timestamptz, $3::timestamptz, $4::timestamptz, $5)`,
-      [input.tokenHash, input.userId, input.createdAtIso ?? new Date().toISOString(), input.expiresAtIso, input.deviceLabel ?? 'Unknown device'],
-    )
+    if (!isUuid(input.userId)) return
+    const createdAtIso = input.createdAtIso ?? new Date().toISOString()
+    await this.withTransaction(async (client) => {
+      // Serialize session creation on the account row so parallel logins cannot exceed the cap.
+      await client.query(`SELECT id FROM users WHERE id = $1 FOR UPDATE`, [input.userId])
+      await client.query(
+        `DELETE FROM sessions WHERE user_id = $1 AND
+         (expires_at <= $2::timestamptz OR last_seen_at <= $2::timestamptz - interval '60 minutes')`,
+        [input.userId, createdAtIso],
+      )
+      await client.query(
+        `INSERT INTO sessions (token_hash, user_id, created_at, last_seen_at, expires_at, device_label)
+         VALUES ($1, $2, $3::timestamptz, $3::timestamptz, $4::timestamptz, $5)`,
+        [input.tokenHash, input.userId, createdAtIso, input.expiresAtIso, input.deviceLabel ?? 'Unknown device'],
+      )
+      await client.query(
+        `DELETE FROM sessions WHERE session_id IN (
+           SELECT session_id FROM sessions WHERE user_id = $1
+           ORDER BY last_seen_at DESC, created_at DESC, session_id DESC OFFSET $2
+         )`,
+        [input.userId, MAX_ACTIVE_SESSIONS_PER_USER],
+      )
+    })
   }
 
   async findSession(tokenHash: string, nowIso: string): Promise<SessionRecord | null> {
@@ -364,8 +394,8 @@ export class PostgresStore implements DriftHealStore {
     return (rowCount ?? 0) > 0
   }
 
-  async enableTotp(userId: string, encryptedSecret: string, recoveryCodeHashes: string[], lastCounter: number, nowIso: string): Promise<boolean> {
-    if (!isUuid(userId) || recoveryCodeHashes.length !== 10 || !Number.isSafeInteger(lastCounter) || lastCounter < 0) return false
+  async enableTotp(userId: string, encryptedSecret: string, recoveryCodeHashes: string[], lastCounter: number, nowIso: string, exceptTokenHash: string): Promise<number | null> {
+    if (!isUuid(userId) || recoveryCodeHashes.length !== 10 || !Number.isSafeInteger(lastCounter) || lastCounter < 0) return null
     return this.withTransaction(async (client) => {
       const { rowCount } = await client.query(
         `UPDATE users SET totp_secret_encrypted = $2, totp_pending_secret_encrypted = NULL,
@@ -373,7 +403,7 @@ export class PostgresStore implements DriftHealStore {
          WHERE id = $1 AND erased_at IS NULL AND totp_enabled_at IS NULL
            AND totp_pending_secret_encrypted = $2`, [userId, encryptedSecret, nowIso, lastCounter],
       )
-      if (!rowCount) return false
+      if (!rowCount) return null
       await client.query(`DELETE FROM totp_recovery_codes WHERE user_id = $1`, [userId])
       for (const codeHash of recoveryCodeHashes) {
         await client.query(
@@ -381,7 +411,10 @@ export class PostgresStore implements DriftHealStore {
           [userId, codeHash, nowIso],
         )
       }
-      return true
+      const revoked = await client.query(
+        `DELETE FROM sessions WHERE user_id = $1 AND token_hash <> $2`, [userId, exceptTokenHash],
+      )
+      return revoked.rowCount ?? 0
     })
   }
 
@@ -404,13 +437,13 @@ export class PostgresStore implements DriftHealStore {
     return (rowCount ?? 0) > 0
   }
 
-  async replaceTotpRecoveryCodes(userId: string, recoveryCodeHashes: string[], nowIso: string): Promise<boolean> {
-    if (!isUuid(userId) || recoveryCodeHashes.length !== 10) return false
+  async replaceTotpRecoveryCodes(userId: string, recoveryCodeHashes: string[], nowIso: string, exceptTokenHash: string): Promise<number | null> {
+    if (!isUuid(userId) || recoveryCodeHashes.length !== 10) return null
     return this.withTransaction(async (client) => {
       const user = await client.query(
         `SELECT id FROM users WHERE id = $1 AND erased_at IS NULL AND totp_enabled_at IS NOT NULL FOR UPDATE`, [userId],
       )
-      if (!user.rowCount) return false
+      if (!user.rowCount) return null
       await client.query(`DELETE FROM totp_recovery_codes WHERE user_id = $1`, [userId])
       for (const codeHash of recoveryCodeHashes) {
         await client.query(
@@ -418,7 +451,10 @@ export class PostgresStore implements DriftHealStore {
           [userId, codeHash, nowIso],
         )
       }
-      return true
+      const revoked = await client.query(
+        `DELETE FROM sessions WHERE user_id = $1 AND token_hash <> $2`, [userId, exceptTokenHash],
+      )
+      return revoked.rowCount ?? 0
     })
   }
 

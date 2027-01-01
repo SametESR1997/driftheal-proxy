@@ -39,7 +39,18 @@ describe('CLI WSS tunnel', () => {
     await once(server, 'listening')
     const address = server.address()
     assert.ok(address && typeof address === 'object')
-    const client = new WebSocket('ws://127.0.0.1:' + address.port + '/api/tunnels/' + endpoint.id, {
+    const tunnelUrl = 'ws://127.0.0.1:' + address.port + '/api/tunnels/' + endpoint.id
+    const crossOrigin = new WebSocket(tunnelUrl, {
+      headers: { authorization: 'Bearer ' + token },
+      origin: 'https://evil.example',
+    })
+    const rejectedOrigin = await new Promise<number>((resolve, reject) => {
+      crossOrigin.once('unexpected-response', (_request, incoming) => resolve(incoming.statusCode ?? 0))
+      crossOrigin.once('open', () => reject(new Error('cross-origin tunnel unexpectedly opened')))
+      crossOrigin.once('error', () => {})
+    })
+    assert.equal(rejectedOrigin, 403)
+    const client = new WebSocket(tunnelUrl, {
       headers: { authorization: 'Bearer ' + token },
     })
     const firstMessage = once(client, 'message')

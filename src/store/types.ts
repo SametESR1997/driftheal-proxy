@@ -19,6 +19,7 @@ export type EventStatus =
 export type HealingRuleStatus = 'proposed' | 'approved' | 'rejected' | 'superseded'
 export type HealingRuleSource = 'manual' | 'deterministic' | 'ai'
 export const MAX_ENDPOINTS_PER_OWNER = 20
+export const MAX_ACTIVE_SESSIONS_PER_USER = 10
 
 export interface HealDecision {
   mode: EndpointMode
@@ -223,6 +224,7 @@ export interface DriftHealStore extends WebhookStore {
   findUserByEmail(email: string): Promise<UserRecord | null>
   findUserById(userId: string): Promise<UserRecord | null>
   updateUserPassword(userId: string, passwordHash: string): Promise<void>
+  updateUserPasswordAndRevokeSessions(userId: string, passwordHash: string): Promise<void>
   updateUserFailOpenEnabled(userId: string, enabled: boolean): Promise<UserRecord | null>
   updateUserLocale(userId: string, locale: Locale): Promise<UserRecord | null>
 
@@ -235,10 +237,10 @@ export interface DriftHealStore extends WebhookStore {
   deleteSessionsByUser(userId: string): Promise<void>
 
   setPendingTotpSecret(userId: string, encryptedSecret: string): Promise<boolean>
-  enableTotp(userId: string, encryptedSecret: string, recoveryCodeHashes: string[], lastCounter: number, nowIso: string): Promise<boolean>
+  enableTotp(userId: string, encryptedSecret: string, recoveryCodeHashes: string[], lastCounter: number, nowIso: string, exceptTokenHash: string): Promise<number | null>
   consumeTotpCounter(userId: string, counter: number, nowIso: string): Promise<boolean>
   consumeTotpRecoveryCode(userId: string, codeHash: string, nowIso: string): Promise<boolean>
-  replaceTotpRecoveryCodes(userId: string, recoveryCodeHashes: string[], nowIso: string): Promise<boolean>
+  replaceTotpRecoveryCodes(userId: string, recoveryCodeHashes: string[], nowIso: string, exceptTokenHash: string): Promise<number | null>
 
   createApiToken(input: {
     ownerId: string

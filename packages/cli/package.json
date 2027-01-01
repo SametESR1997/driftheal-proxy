@@ -1,6 +1,6 @@
 {
   "name": "driftheal-cli",
-  "version": "0.7.0-dev.0",
+  "version": "0.7.0",
   "description": "Command line interface for managing a DriftHeal Proxy instance and forwarding webhooks to localhost.",
   "license": "Apache-2.0",
   "type": "module",

@@ -57,13 +57,8 @@ export function matchTotpCounter(secret: string, code: string, nowMs = Date.now(
   if (!/^\d{6}$/.test(code)) return null
   const counter = Math.floor(nowMs / 1000 / STEP_SECONDS)
   const candidate = Buffer.from(code)
-  for (const delta of [-1, 0, 1]) {
-    const candidateCounter = counter + delta
-    if (candidateCounter < 0) continue
-    const expected = Buffer.from(codeAtCounter(secret, candidateCounter))
-    if (candidate.length === expected.length && timingSafeEqual(candidate, expected)) return candidateCounter
-  }
-  return null
+  const expected = Buffer.from(codeAtCounter(secret, counter))
+  return candidate.length === expected.length && timingSafeEqual(candidate, expected) ? counter : null
 }
 
 export function verifyTotp(secret: string, code: string, nowMs = Date.now()): boolean {

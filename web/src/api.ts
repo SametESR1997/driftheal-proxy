@@ -108,6 +108,9 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   })
   const data = (await res.json().catch(() => ({}))) as Record<string, unknown>
   if (!res.ok) {
+    if (res.status === 401 && typeof window !== 'undefined') {
+      window.dispatchEvent(new Event('driftheal:session-expired'))
+    }
     throw new Error(String(data.error ?? data.reason ?? `HTTP ${res.status}`))
   }
   return data as T
@@ -157,7 +160,10 @@ export const api = {
   createApiToken: (payload: { scopes: ApiTokenScope[]; expiresInDays: number }) =>
     request<{ token: string; apiToken: Omit<ApiTokenSummary, 'lastUsedAtIso' | 'revokedAtIso'> }>('/api/auth/tokens', { method: 'POST', body: JSON.stringify(payload) }),
   revokeApiToken: (id: string) => request<{ status: string }>(`/api/auth/tokens/${id}`, { method: 'DELETE' }),
-  startTotpSetup: () => request<{ secret: string; otpauthUri: string }>('/api/auth/mfa/totp/setup', { method: 'POST' }),
+  startTotpSetup: (currentPassword: string) =>
+    request<{ secret: string; otpauthUri: string }>('/api/auth/mfa/totp/setup', {
+      method: 'POST', body: JSON.stringify({ currentPassword }),
+    }),
   enableTotp: (payload: { currentPassword: string; code: string }) =>
     request<{ mfaEnabled: boolean; recoveryCodes: string[] }>('/api/auth/mfa/totp/enable', { method: 'POST', body: JSON.stringify(payload) }),
   rotateTotpRecoveryCodes: (payload: { currentPassword: string; totpCode: string }) =>

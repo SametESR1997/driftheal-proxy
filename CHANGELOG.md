@@ -4,7 +4,9 @@ All notable changes to DriftHeal Proxy are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased] — v0.7.0 development
+## [Unreleased]
+
+## [0.7.0] - 2027-01-01
 
 ### Added
 
@@ -14,6 +16,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Added mandatory TOTP setup for interactive accounts, encrypted TOTP secrets, rate-limited login checks, and ten single-use hashed recovery codes.
 - Added active-session listing and revocation with device labels, last-seen time, 60-minute idle expiry, seven-day absolute expiry, and re-authentication for sensitive actions.
 - Added scoped WSS CLI tunnels that deliver queued webhooks only to an explicitly configured loopback service.
+- Added an offline, version-pinned password blocklist and reset-code HMAC storage, ten-session cap, password re-authentication for MFA changes, and session revocation on MFA changes.
+- Added the ASVS 5.0.0 L1/L2 verification matrix and V11/V15 L3 assessment, plus a reviewed crypto inventory enforced in CI.
+- Added WebSocket Origin validation, browser session clearing after authentication failure, and security event logging without request contents.
+
+### Changed
+
+- Set the app, API, delivery user-agent, CLI package, and PWA shell cache to v0.7.0/v14.
+- Reduced TOTP acceptance to the current 30-second counter and increased recovery codes to 130 bits of entropy.
 
 ## [0.6.1] - 2027-01-01
 

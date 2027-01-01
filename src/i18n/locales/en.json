@@ -173,7 +173,7 @@
   "ui.version_v": "Version v",
   "ui.uses": "· Uses:",
   "ui.left_parenthesis": "(",
-  "ui.0_6_1": "0.6.1",
+  "ui.0_7_0": "0.7.0",
   "ui.delivered": "Delivered",
   "ui.drift": "Drift",
   "ui.pending": "Pending",
@@ -324,6 +324,7 @@
   "ui.recovery_codes_rotated": "Recovery codes replaced. Save the new codes now.",
   "ui.other_sessions_revoked_count": "Signed out of {count} other session(s).",
   "ui.active_sessions": "Active sessions",
+  "ui.session_limit_note": "Up to {count} active sessions are kept. Signing in again closes the oldest session automatically.",
   "ui.current_session": "Current session",
   "ui.session_created": "Created",
   "ui.session_last_seen": "Last active",
@@ -340,5 +341,6 @@
   "ui.http_delivery": "HTTP target",
   "ui.cli_tunnel": "CLI tunnel",
   "ui.cli_tunnel_local_target": "The CLI supplies a loopback target when the tunnel is opened.",
-  "ui.cli_tunnel_command_help": "Start this command on the machine that can reach your local service:"
+  "ui.cli_tunnel_command_help": "Start this command on the machine that can reach your local service:",
+  "ui.start_mfa_setup": "Start MFA setup"
 }

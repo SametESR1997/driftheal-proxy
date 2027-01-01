@@ -173,7 +173,7 @@
   "ui.version_v": "Version v",
   "ui.uses": "· Verwendungen:",
   "ui.left_parenthesis": "(",
-  "ui.0_6_1": "0.6.1",
+  "ui.0_7_0": "0.7.0",
   "ui.delivered": "Zugestellt",
   "ui.drift": "Abweichungen",
   "ui.pending": "Ausstehend",
@@ -324,6 +324,7 @@
   "ui.recovery_codes_rotated": "Wiederherstellungscodes ersetzt. Speichere die neuen Codes jetzt.",
   "ui.other_sessions_revoked_count": "{count} weitere Sitzung(en) wurden abgemeldet.",
   "ui.active_sessions": "Aktive Sitzungen",
+  "ui.session_limit_note": "Es bleiben bis zu {count} aktive Sitzungen erhalten. Bei einer weiteren Anmeldung wird die älteste automatisch beendet.",
   "ui.current_session": "Aktuelle Sitzung",
   "ui.session_created": "Erstellt",
   "ui.session_last_seen": "Zuletzt aktiv",
@@ -340,5 +341,6 @@
   "ui.http_delivery": "HTTP-Ziel",
   "ui.cli_tunnel": "CLI-Tunnel",
   "ui.cli_tunnel_local_target": "Die CLI gibt beim Öffnen des Tunnels ein Loopback-Ziel an.",
-  "ui.cli_tunnel_command_help": "Führe diesen Befehl auf dem Rechner aus, der deinen lokalen Dienst erreicht:"
+  "ui.cli_tunnel_command_help": "Führe diesen Befehl auf dem Rechner aus, der deinen lokalen Dienst erreicht:",
+  "ui.start_mfa_setup": "MFA-Einrichtung starten"
 }

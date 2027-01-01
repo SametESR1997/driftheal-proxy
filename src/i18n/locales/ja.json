@@ -173,7 +173,7 @@
   "ui.version_v": "バージョン v",
   "ui.uses": "· 使用回数:",
   "ui.left_parenthesis": "（",
-  "ui.0_6_1": "0.6.1",
+  "ui.0_7_0": "0.7.0",
   "ui.delivered": "配信済み",
   "ui.drift": "差異",
   "ui.pending": "保留中",
@@ -324,6 +324,7 @@
   "ui.recovery_codes_rotated": "リカバリーコードを更新しました。新しいコードを保存してください。",
   "ui.other_sessions_revoked_count": "他の {count} 件のセッションからサインアウトしました。",
   "ui.active_sessions": "アクティブなセッション",
+  "ui.session_limit_note": "アクティブなセッションは最大 {count} 件まで保持されます。新たにログインすると、最も古いセッションが自動的に終了します。",
   "ui.current_session": "現在のセッション",
   "ui.session_created": "作成",
   "ui.session_last_seen": "最終アクティブ",
@@ -340,5 +341,6 @@
   "ui.http_delivery": "HTTP 送信先",
   "ui.cli_tunnel": "CLI トンネル",
   "ui.cli_tunnel_local_target": "トンネルを開くときに CLI でループバック先を指定します。",
-  "ui.cli_tunnel_command_help": "ローカルサービスに接続できる端末で次のコマンドを実行してください:"
+  "ui.cli_tunnel_command_help": "ローカルサービスに接続できる端末で次のコマンドを実行してください:",
+  "ui.start_mfa_setup": "MFA の設定を開始"
 }

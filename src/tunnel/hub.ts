@@ -91,6 +91,29 @@ export class TunnelHub {
     const endpointMatch = /^\/api\/tunnels\/([0-9a-f-]{36})$/.exec(pathname)
     if (!endpointMatch) return false
     const endpointId = endpointMatch[1]
+    const origin = request.headers.origin
+    if (origin) {
+      let originHost = ''
+      let originProtocol = ''
+      try {
+        const parsedOrigin = new URL(origin)
+        originHost = parsedOrigin.host.toLowerCase()
+        originProtocol = parsedOrigin.protocol
+      } catch {
+        rejectUpgrade(socket, 403, 'Forbidden')
+        return true
+      }
+      const forwardedProtoHeader = request.headers['x-forwarded-proto']
+      const forwardedProto = (Array.isArray(forwardedProtoHeader)
+        ? forwardedProtoHeader[0]
+        : forwardedProtoHeader)?.split(',')[0]?.trim().toLowerCase()
+      if (!['https:', 'http:'].includes(originProtocol) || !request.headers.host ||
+          originHost !== request.headers.host.toLowerCase() ||
+          (forwardedProto && originProtocol !== forwardedProto + ':')) {
+        rejectUpgrade(socket, 403, 'Forbidden')
+        return true
+      }
+    }
     const authorization = request.headers.authorization ?? ''
     const token = /^Bearer (dhp_[A-Za-z0-9_-]{40,60})$/.exec(authorization)?.[1]
     if (!token) {

@@ -8,8 +8,9 @@ describe('TOTP', () => {
     const secret = encodeBase32(source)
     assert.equal(decodeBase32(secret).toString(), source.toString())
     assert.equal(verifyTotp(secret, '287082', 59_000), true)
-    assert.equal(verifyTotp(secret, '287082', 89_000), true)
-    assert.equal(verifyTotp(secret, '287082', 120_000), false)
+    assert.equal(verifyTotp(secret, '287082', 59_999), true)
+    assert.equal(verifyTotp(secret, '287082', 60_000), false)
+    assert.equal(verifyTotp(secret, '287082', 89_000), false)
   })
 
   it('rejects malformed secrets and codes and creates an authenticator URI', () => {

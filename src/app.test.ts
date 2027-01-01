@@ -18,6 +18,30 @@ function extractSessionCookie(res: Response): string {
 }
 
 describe('Hono app integration', () => {
+  it('records rejected authentication and validation requests without logging request content', async () => {
+    const lines: string[] = []
+    const app = createApp({
+      store: new MemoryStore(),
+      masterKey: generateMasterKey(),
+      logger: {
+        debug: (entry) => lines.push(JSON.stringify(entry)),
+        info: (entry) => lines.push(JSON.stringify(entry)),
+        warn: (entry) => lines.push(JSON.stringify(entry)),
+        error: (entry) => lines.push(JSON.stringify(entry)),
+      },
+    })
+    const unauthorized = await app.request('/api/endpoints')
+    assert.equal(unauthorized.status, 401)
+    const invalid = await app.request('/api/auth/register', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'invalid', password: 'never-log-this-value' }),
+    })
+    assert.equal(invalid.status, 400)
+    assert.ok(lines.some((line) => line.includes('request_rejected') && line.includes('http_401')))
+    assert.ok(lines.some((line) => line.includes('request_rejected') && line.includes('http_400')))
+    assert.doesNotMatch(lines.join('\n'), /never-log-this-value|invalid@example/)
+  })
+
   it('requires TOTP enrollment, verifies TOTP and single-use recovery codes, and manages sessions', async () => {
     const store = new MemoryStore()
     let nowMs = 1_800_000_000_000
@@ -35,11 +59,25 @@ describe('Hono app integration', () => {
     })
     assert.equal(registration.status, 201)
     const cookie = extractSessionCookie(registration)
+    const preEnrollmentLogin = await app.request('/api/auth/login', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'mfa@example.com', password: 'Maple-Quartz!47' }),
+    })
+    assert.equal(preEnrollmentLogin.status, 200)
+    const preEnrollmentCookie = extractSessionCookie(preEnrollmentLogin)
     const blocked = await app.request('/api/endpoints', { headers: { cookie } })
     assert.equal(blocked.status, 403)
     assert.deepEqual(await blocked.json(), { error: 'mfa_setup_required' })
 
-    const setup = await app.request('/api/auth/mfa/totp/setup', { method: 'POST', headers: { cookie } })
+    const rejectedSetup = await app.request('/api/auth/mfa/totp/setup', {
+      method: 'POST', headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ currentPassword: 'wrong-password' }),
+    })
+    assert.equal(rejectedSetup.status, 401)
+    const setup = await app.request('/api/auth/mfa/totp/setup', {
+      method: 'POST', headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ currentPassword: 'Maple-Quartz!47' }),
+    })
     assert.equal(setup.status, 200)
     const { secret } = await setup.json() as { secret: string; otpauthUri: string }
     const invalidEnable = await app.request('/api/auth/mfa/totp/enable', {
@@ -55,8 +93,10 @@ describe('Hono app integration', () => {
     })
     assert.equal(enable.status, 200)
     const recoveryCodes = (await enable.json() as { recoveryCodes: string[] }).recoveryCodes
+    assert.equal((await app.request('/api/auth/me', { headers: { cookie: preEnrollmentCookie } })).status, 401)
     assert.equal(recoveryCodes.length, 10)
     assert.equal(new Set(recoveryCodes).size, 10)
+    assert.ok(recoveryCodes.every((code) => /^[A-HJ-NP-Z2-9]{8}-[A-HJ-NP-Z2-9]{9}-[A-HJ-NP-Z2-9]{9}$/.test(code)))
     assert.equal((await app.request('/api/endpoints', { headers: { cookie } })).status, 200)
 
     const mfaRequired = await app.request('/api/auth/login', {
@@ -107,6 +147,27 @@ describe('Hono app integration', () => {
     const onlyCurrent = await app.request('/api/auth/sessions', { headers: { cookie: recoveryCookie } })
     assert.equal(((await onlyCurrent.json()) as { sessions: unknown[] }).sessions.length, 1)
 
+    const otherSessionLogin = await app.request('/api/auth/login', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'mfa@example.com', password: 'Maple-Quartz!47', mfaCode: recoveryCodes[4] }),
+    })
+    assert.equal(otherSessionLogin.status, 200)
+    const otherSessionCookie = extractSessionCookie(otherSessionLogin)
+    nowMs += 30_000
+    const rotated = await app.request('/api/auth/mfa/totp/recovery-codes/rotate', {
+      method: 'POST', headers: { cookie: recoveryCookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ currentPassword: 'Maple-Quartz!47', totpCode: totpCodeForTest(secret, nowMs) }),
+    })
+    assert.equal(rotated.status, 200)
+    const rotatedCodes = (await rotated.json() as { recoveryCodes: string[] }).recoveryCodes
+    assert.equal(rotatedCodes.length, 10)
+    assert.equal((await app.request('/api/auth/me', { headers: { cookie: otherSessionCookie } })).status, 401)
+    const revokedRecoveryCode = await app.request('/api/auth/login', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'mfa@example.com', password: 'Maple-Quartz!47', mfaCode: recoveryCodes[5] }),
+    })
+    assert.equal(revokedRecoveryCode.status, 401)
+
     const requestedReset = await app.request('/api/auth/forgot-password', {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ email: 'mfa@example.com' }),
@@ -131,7 +192,7 @@ describe('Hono app integration', () => {
     const loginWithRecovery = await app.request('/api/auth/login', {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
-        email: 'mfa@example.com', password: 'Cedar-Quartz!82', mfaCode: recoveryCodes[3],
+        email: 'mfa@example.com', password: 'Cedar-Quartz!82', mfaCode: rotatedCodes[0],
       }),
     })
     assert.equal(loginWithRecovery.status, 200)
@@ -301,10 +362,26 @@ describe('Hono app integration', () => {
       expiresAtIso: '2027-01-02T00:00:00.000Z',
     })
 
-    assert.equal(await store.purgeExpiredSessions('2026-12-30T01:01:00.000Z'), 2)
+    assert.equal(await store.purgeExpiredSessions('2026-12-30T01:01:00.000Z'), 1)
     assert.equal(await store.findSession(sha256Hex('expired-session'), '2026-12-30T01:01:00.000Z'), null)
     assert.equal(await store.findSession(sha256Hex('idle-session'), '2026-12-30T01:01:00.000Z'), null)
     assert.ok(await store.findSession(sha256Hex('live-session'), '2026-12-30T01:01:00.000Z'))
+  })
+
+  it('keeps at most ten active sessions and revokes the oldest on the next login', async () => {
+    const store = new MemoryStore()
+    const user = await store.createUser({ email: 'session-cap@example.com', name: 'Session Cap', passwordHash: 'x:y' })
+    const expiresAtIso = '2027-01-08T00:00:00.000Z'
+    for (let index = 0; index < 11; index += 1) {
+      await store.createSession({
+        tokenHash: sha256Hex(`session-cap-${index}`), userId: user.id,
+        createdAtIso: `2027-01-01T00:00:${String(index).padStart(2, '0')}.000Z`, expiresAtIso,
+      })
+    }
+    const sessions = await store.listSessionsByUser(user.id, '2027-01-01T00:01:00.000Z')
+    assert.equal(sessions.length, 10)
+    assert.equal(await store.findSession(sha256Hex('session-cap-0'), '2027-01-01T00:01:00.000Z'), null)
+    assert.ok(await store.findSession(sha256Hex('session-cap-10'), '2027-01-01T00:01:00.000Z'))
   })
 
   it('supports auth, secret hiding, tenant isolation, drift healing, replay, and GDPR erasure', async () => {
@@ -702,7 +779,7 @@ describe('Hono app integration', () => {
       },
     })
     const publicConfig = await app.request('/api/config')
-    assert.equal((await publicConfig.json() as { appVersion: string }).appVersion, '0.6.1')
+    assert.equal((await publicConfig.json() as { appVersion: string }).appVersion, '0.7.0')
     const unauthenticatedToggle = await app.request('/api/settings/fail-open', {
       method: 'PATCH',
       headers: { 'content-type': 'application/json' },
@@ -976,10 +1053,15 @@ describe('Hono app integration', () => {
     const health = await app.request('/health')
     assert.equal(health.status, 200)
     assert.ok(health.headers.get('content-security-policy')?.includes("frame-ancestors 'none'"))
+    assert.ok(health.headers.get('content-security-policy')?.includes("base-uri 'none'"))
     assert.equal(health.headers.get('x-frame-options'), 'DENY')
     assert.equal(health.headers.get('referrer-policy'), 'no-referrer')
     assert.equal(health.headers.get('x-content-type-options'), 'nosniff')
     assert.equal(health.headers.get('cross-origin-resource-policy'), 'same-origin')
+    const apiConfig = await app.request('/api/config')
+    assert.equal(apiConfig.headers.get('cache-control'), 'no-store')
+    const notFound = await app.request('/unregistered-route')
+    assert.equal(notFound.status, 404)
     const emailLogo = await app.request('/logo.png?email=1')
     assert.equal(emailLogo.headers.get('cross-origin-resource-policy'), 'cross-origin')
 

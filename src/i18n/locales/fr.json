@@ -173,7 +173,7 @@
   "ui.version_v": "Version v",
   "ui.uses": "· Utilisations :",
   "ui.left_parenthesis": "(",
-  "ui.0_6_1": "0.6.1",
+  "ui.0_7_0": "0.7.0",
   "ui.delivered": "Livrés",
   "ui.drift": "Dérives",
   "ui.pending": "En attente",
@@ -324,6 +324,7 @@
   "ui.recovery_codes_rotated": "Les codes de récupération ont été remplacés. Enregistrez les nouveaux codes.",
   "ui.other_sessions_revoked_count": "Déconnexion de {count} autre(s) session(s).",
   "ui.active_sessions": "Sessions actives",
+  "ui.session_limit_note": "Jusqu’à {count} sessions actives sont conservées. Une nouvelle connexion ferme automatiquement la plus ancienne.",
   "ui.current_session": "Session actuelle",
   "ui.session_created": "Créée",
   "ui.session_last_seen": "Dernière activité",
@@ -340,5 +341,6 @@
   "ui.http_delivery": "Cible HTTP",
   "ui.cli_tunnel": "Tunnel CLI",
   "ui.cli_tunnel_local_target": "La CLI fournit une cible locale lors de l’ouverture du tunnel.",
-  "ui.cli_tunnel_command_help": "Exécutez cette commande sur l’appareil qui peut accéder à votre service local :"
+  "ui.cli_tunnel_command_help": "Exécutez cette commande sur l’appareil qui peut accéder à votre service local :",
+  "ui.start_mfa_setup": "Commencer la configuration MFA"
 }

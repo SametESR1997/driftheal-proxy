@@ -266,7 +266,7 @@ function AuthView({
 }) {
   const [mode, setMode] = useState<AuthMode>('login')
   const [publicConfig, setPublicConfig] = useState<AppPublicConfig>({
-    appVersion: '0.6.1',
+    appVersion: '0.7.0',
     turnstileSiteKey: null,
     passwordResetEnabled: false,
   })
@@ -497,7 +497,7 @@ function AuthView({
         {mode === 'login' ? (
           <div className="field">
             <label htmlFor={mfaCodeId}>{translate('ui.authenticator_or_recovery_code')}</label>
-            <input id={mfaCodeId} name="mfaCode" autoComplete="one-time-code" maxLength={20} />
+            <input id={mfaCodeId} name="mfaCode" autoComplete="one-time-code" maxLength={28} />
           </div>
         ) : null}
 
@@ -1597,9 +1597,20 @@ function TotpEnrollmentGate({ onComplete }: { onComplete: () => Promise<void> })
   const [recoveryCodes, setRecoveryCodes] = useState<string[] | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [pending, setPending] = useState(false)
-  useEffect(() => {
-    void api.startTotpSetup().then(setSetup).catch(() => setError('ui.mfa_setup_failed'))
-  }, [])
+  const start = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    setError(null)
+    setPending(true)
+    try {
+      setSetup(await api.startTotpSetup(password))
+      setPassword('')
+    } catch (reason) {
+      const message = reason instanceof Error ? reason.message : ''
+      setError(message === 'invalid_current_password' ? 'ui.current_password_incorrect' : 'ui.mfa_setup_failed')
+    } finally {
+      setPending(false)
+    }
+  }
 
   const enable = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
@@ -1630,15 +1641,23 @@ function TotpEnrollmentGate({ onComplete }: { onComplete: () => Promise<void> })
         {error ? <div className="notice error" role="alert">{translate(error)}</div> : null}
         {!recoveryCodes ? (
           <>
-            {setup ? (
+            {!setup ? (
+              <form onSubmit={(event) => void start(event)}>
+                <div className="field">
+                  <label htmlFor="totp-start-password">{translate('ui.current_password')}</label>
+                  <input id="totp-start-password" type="password" autoComplete="current-password" maxLength={256} required value={password} onChange={(event) => setPassword(event.target.value)} />
+                </div>
+                <button type="submit" className="primary-action" disabled={pending}>{translate(pending ? 'ui.please_wait' : 'ui.start_mfa_setup')}</button>
+              </form>
+            ) : (
+              <>
               <div className="mfa-secret-panel">
                 <p>{translate('ui.add_this_account_to_your_authenticator_app')}</p>
                 <a href={setup.otpauthUri}>{translate('ui.open_authenticator_app')}</a>
                 <label>{translate('ui.manual_setup_key')}</label>
                 <code>{setup.secret}</code>
               </div>
-            ) : <p className="muted">{translate('ui.loading_authenticator_setup')}</p>}
-            <form onSubmit={(event) => void enable(event)}>
+              <form onSubmit={(event) => void enable(event)}>
               <div className="field">
                 <label htmlFor="totp-enroll-code">{translate('ui.authenticator_code')}</label>
                 <input id="totp-enroll-code" inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{6}" maxLength={6} required value={code} onChange={(event) => setCode(event.target.value)} />
@@ -1648,7 +1667,9 @@ function TotpEnrollmentGate({ onComplete }: { onComplete: () => Promise<void> })
                 <input id="totp-enroll-password" type="password" autoComplete="current-password" maxLength={256} required value={password} onChange={(event) => setPassword(event.target.value)} />
               </div>
               <button type="submit" className="primary-action" disabled={pending || !setup}>{translate(pending ? 'ui.please_wait' : 'ui.enable_mfa')}</button>
-            </form>
+              </form>
+              </>
+            )}
           </>
         ) : (
           <>
@@ -1708,6 +1729,7 @@ function SessionSecurityPanel() {
       {recoveryCodes ? <RecoveryCodes codes={recoveryCodes} /> : null}
       <button type="button" className="secondary" disabled={pending} onClick={rotateCodes}>{translate('ui.rotate_recovery_codes')}</button>
       <h4>{translate('ui.active_sessions')}</h4>
+      <p className="muted">{translate('ui.session_limit_note', { count: 10 })}</p>
       <div className="session-list">
         {sessions.map((session) => (
           <article className="session-item" key={session.id}>
@@ -1731,7 +1753,7 @@ function SessionSecurityPanel() {
       </div>
       <div className="field">
         <label htmlFor="session-reauth-code">{translate('ui.authenticator_or_recovery_code')}</label>
-        <input id="session-reauth-code" autoComplete="one-time-code" maxLength={20} value={mfaCode} onChange={(event) => setMfaCode(event.target.value)} />
+        <input id="session-reauth-code" autoComplete="one-time-code" maxLength={28} value={mfaCode} onChange={(event) => setMfaCode(event.target.value)} />
       </div>
       <button type="button" className="danger" disabled={pending || !password || !mfaCode} onClick={revokeOthers}>{translate('ui.revoke_other_sessions')}</button>
     </div>
@@ -1859,6 +1881,43 @@ export function App() {
     }
   }, [locale])
 
+  useEffect(() => {
+    const clearAuthenticatedData = () => {
+      setUser(null)
+      setEndpoints([])
+      setEvents([])
+      setEventsNextCursor(null)
+      setRules([])
+      setNotice(null)
+    }
+    window.addEventListener('driftheal:session-expired', clearAuthenticatedData)
+    return () => window.removeEventListener('driftheal:session-expired', clearAuthenticatedData)
+  }, [])
+
+  useEffect(() => {
+    if (!user) return
+    let timer = 0
+    const clearAfterIdle = () => {
+      setUser(null)
+      setEndpoints([])
+      setEvents([])
+      setEventsNextCursor(null)
+      setRules([])
+      setNotice(null)
+    }
+    const resetTimer = () => {
+      window.clearTimeout(timer)
+      timer = window.setTimeout(clearAfterIdle, 60 * 60_000)
+    }
+    const activityEvents = ['pointerdown', 'keydown', 'touchstart', 'wheel']
+    for (const eventName of activityEvents) window.addEventListener(eventName, resetTimer, { passive: true })
+    resetTimer()
+    return () => {
+      window.clearTimeout(timer)
+      for (const eventName of activityEvents) window.removeEventListener(eventName, resetTimer)
+    }
+  }, [user])
+
   const refreshData = async (filterStatus = statusFilter, query = eventQuery) => {
     const [epRes, evRes, ruleRes] = await Promise.all([
       api.listEndpoints(),
@@ -1916,7 +1975,7 @@ export function App() {
           </div>
           <h1>{translate("ui.driftheal")}</h1>
           <p className="muted">{translate("ui.loading_your_workspace")}</p>
-          <span className="loading-version">{translate("ui.version")} {" "}{translate("ui.0_6_1")}</span>
+          <span className="loading-version">{translate("ui.version")} {" "}{translate("ui.0_7_0")}</span>
         </section>
       </main>
     )
@@ -1968,13 +2027,13 @@ export function App() {
               type="button"
               className="secondary"
               onClick={() => {
-                void api.logout().then(() => {
-                  setUser(null)
-                  setEndpoints([])
-                  setEvents([])
-                  setEventsNextCursor(null)
-                  setRules([])
-                })
+                setUser(null)
+                setEndpoints([])
+                setEvents([])
+                setEventsNextCursor(null)
+                setRules([])
+                setNotice(null)
+                void api.logout().catch(() => {})
               }}
             >
               {translate("ui.sign_out")}</button>

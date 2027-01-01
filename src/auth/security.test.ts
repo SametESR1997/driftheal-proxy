@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import { createApp } from '../app.ts'
-import { COMMON_PASSWORD_BLOCKLIST_SIZE, isCommonPassword } from './password-policy.ts'
+import { BREACHED_PASSWORD_BLOCKLIST_VERSION, COMMON_PASSWORD_BLOCKLIST_SIZE, isCommonPassword } from './password-policy.ts'
+import { BREACHED_PASSWORD_LIST_ENTRIES } from './breached-passwords.ts'
 import { generateMasterKey, sha256Hex } from '../crypto/secrets.ts'
 import { createBrevoPasswordResetSender } from '../notify/email.ts'
 import { MemoryStore } from '../store/memory.ts'
@@ -167,7 +168,7 @@ describe('Confirm password, Turnstile, and password reset flow', () => {
       passwordResetEnabled: boolean
     }
     assert.deepEqual(cfg, {
-      appVersion: '0.6.1',
+      appVersion: '0.7.0',
       turnstileSiteKey: 'public-site-key',
       passwordResetEnabled: true,
     })
@@ -458,8 +459,35 @@ describe('Confirm password, Turnstile, and password reset flow', () => {
 
   it('keeps a versioned local common-password list with at least 3,000 entries', () => {
     assert.ok(COMMON_PASSWORD_BLOCKLIST_SIZE >= 3_000)
+    assert.ok(BREACHED_PASSWORD_LIST_ENTRIES.length >= 3_000)
+    assert.match(BREACHED_PASSWORD_BLOCKLIST_VERSION, /SecLists xato-net top-100000/)
     assert.equal(isCommonPassword('Password123'), true)
+    assert.equal(isCommonPassword('DRIFTHEALPROXY'), true)
+    assert.equal(isCommonPassword(BREACHED_PASSWORD_LIST_ENTRIES[4999].toUpperCase()), true)
     assert.equal(isCommonPassword('Maple-Quartz!47'), false)
+  })
+
+  it('accepts a 64-character password without truncating or normalizing it', async () => {
+    const store = new MemoryStore()
+    const app = createApp({ store, masterKey: generateMasterKey() })
+    const password = 'Z'.repeat(64)
+    const registration = await app.request('/api/auth/register', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Long Password', email: 'long-password@example.com', password,
+        confirmPassword: password,
+      }),
+    })
+    assert.equal(registration.status, 201)
+    const user = await store.findUserByEmail('long-password@example.com')
+    assert.ok(user?.passwordHash)
+    const login = await app.request('/api/auth/login', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'long-password@example.com', password }),
+    })
+    assert.equal(login.status, 200)
   })
 
   it('atomically enforces the 5-attempt cap on parallel password reset requests', async () => {

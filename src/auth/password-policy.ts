@@ -1,9 +1,11 @@
+import { BREACHED_PASSWORD_LIST_ENTRIES, BREACHED_PASSWORD_LIST_VERSION } from './breached-passwords.ts'
+
 /**
- * Local, versioned common-password denylist. The roots are deliberately kept in
- * source control and expanded only with short numeric suffixes, so password
- * checks never send a candidate to a third party.
+ * Password checks run entirely offline. The versioned SecLists breach-derived
+ * corpus is pinned in source control; no candidate password leaves this process.
  */
 export const COMMON_PASSWORD_BLOCKLIST_VERSION = '2027-01'
+export const BREACHED_PASSWORD_BLOCKLIST_VERSION = BREACHED_PASSWORD_LIST_VERSION
 
 const commonPasswords = [
   '123456', '123456789', '12345678', '12345', '1234567890', '123123', '111111', '000000',
@@ -26,6 +28,8 @@ const commonPasswords = [
   'naruto123', 'pokemon123', 'minecraft', 'minecraft1', 'playstation', 'playstation1',
   'letmein1', 'welcome2024', 'welcome2025', 'welcome2026', 'password2024', 'password2025',
   'password2026', 'admin2024', 'admin2025', 'admin2026', 'qwerty2024', 'qwerty2025', 'qwerty2026',
+  'driftheal proxy', 'drifthealproxy', 'driftheal-proxy', 'driftheal_proxy', 'drifthealproxy.com',
+  'sametesr1997',
 ]
 
 const numericRoots = [
@@ -37,11 +41,13 @@ const numericRoots = [
 ]
 
 const commonPasswordSet = new Set(commonPasswords)
+const breachedPasswordSet = new Set<string>(BREACHED_PASSWORD_LIST_ENTRIES.map((password) => password.toLowerCase()))
 for (const root of numericRoots) {
   for (let suffix = 0; suffix < 100; suffix += 1) {
     commonPasswordSet.add(`${root}${suffix}`)
   }
 }
+for (const password of breachedPasswordSet) commonPasswordSet.add(password)
 
 export const COMMON_PASSWORD_BLOCKLIST_SIZE = commonPasswordSet.size
 
