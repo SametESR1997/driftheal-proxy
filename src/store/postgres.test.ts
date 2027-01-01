@@ -1,10 +1,101 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { createPayloadKeyRing, decryptPayloadBytes } from '../crypto/payload.ts'
+import { createPayloadKeyRing, decryptPayloadBytes, encryptPayloadBytes } from '../crypto/payload.ts'
 import { generateMasterKey } from '../crypto/secrets.ts'
 import { PostgresStore, type PgQueryable } from './postgres.ts'
 
 describe('PostgresStore SQL contract', () => {
+  it('dead-letters only the undecryptable leased row and continues processing the batch', async () => {
+    const key = generateMasterKey()
+    const keyRing = createPayloadKeyRing(key)
+    const ownerId = '00000000-0000-4000-8000-000000000001'
+    const goodId = '00000000-0000-4000-8000-000000000002'
+    const badId = '00000000-0000-4000-8000-000000000003'
+    const goodBody = new TextEncoder().encode('{"event":"good"}')
+    const makeRow = (id: string, encrypted: string) => ({
+      id, owner_id: ownerId, endpoint_id: '00000000-0000-4000-8000-000000000004',
+      provider: 'custom', idempotency_key: id, content_type: 'application/json', safe_headers: {},
+      raw_body_encrypted: encrypted, raw_body: null, raw_body_sha256: 'hash',
+      transformed_body_encrypted: null, transformed_body: null, schema_fingerprint: null,
+      drift_summary: null, rule_id: null, heal_decision: null, auth_method: 'shared_secret',
+      status: 'accepted', attempt_count: 0, next_attempt_at: null,
+      lease_expires_at: new Date('2027-01-01T00:01:00.000Z'), lease_owner: 'worker-a',
+      lease_generation: 1, last_error: null, received_at: new Date('2027-01-01T00:00:00.000Z'),
+      expires_at: new Date('2027-02-01T00:00:00.000Z'), erased_at: null,
+    })
+    const rows = [
+      makeRow(badId, 'v2:corrupt'),
+      makeRow(goodId, encryptPayloadBytes(goodBody, { eventId: goodId, ownerId, kind: 'raw_body' }, keyRing)),
+    ]
+    const calls: Array<{ text: string; values: unknown[] }> = []
+    const fakePool: PgQueryable = {
+      async query(text, values = []) {
+        calls.push({ text, values })
+        if (text.includes('WITH due AS')) return { rows, rowCount: rows.length }
+        return { rows: [], rowCount: 1 }
+      },
+    }
+    const store = new PostgresStore(fakePool, keyRing)
+
+    const due = await store.listDueEvents('2027-01-01T00:00:00.000Z', 25, 60_000, 'worker-a')
+    assert.deepEqual(due.map((event) => event.id), [goodId])
+    assert.ok(calls.some((call) => call.text.includes("status = 'dlq'") && call.text.includes("last_error = 'payload_decryption_failed'")))
+    assert.ok(calls.some((call) => call.values[0] === badId))
+  })
+
+  it('returns healthy event rows when a listed event payload cannot be decrypted', async () => {
+    const keyRing = createPayloadKeyRing(generateMasterKey())
+    const ownerId = '00000000-0000-4000-8000-000000000011'
+    const badId = '00000000-0000-4000-8000-000000000012'
+    const goodId = '00000000-0000-4000-8000-000000000013'
+    const makeRow = (id: string, encrypted: string) => ({
+      id, owner_id: ownerId, endpoint_id: '00000000-0000-4000-8000-000000000014',
+      provider: 'custom', idempotency_key: id, content_type: 'application/json', safe_headers: {},
+      raw_body_encrypted: encrypted, raw_body: null, raw_body_sha256: 'hash',
+      transformed_body_encrypted: null, transformed_body: null, schema_fingerprint: null,
+      drift_summary: null, rule_id: null, heal_decision: null, auth_method: 'shared_secret',
+      status: 'accepted', attempt_count: 0, next_attempt_at: null,
+      lease_expires_at: null, lease_owner: null, lease_generation: 0, last_error: null,
+      received_at: new Date('2027-01-01T00:00:00.000Z'),
+      expires_at: new Date('2027-02-01T00:00:00.000Z'), erased_at: null,
+    })
+    const goodBody = new TextEncoder().encode('{"event":"still_listed"}')
+    const rows = [
+      makeRow(badId, 'v2:corrupt'),
+      makeRow(goodId, encryptPayloadBytes(goodBody, { eventId: goodId, ownerId, kind: 'raw_body' }, keyRing)),
+    ]
+    const fakePool: PgQueryable = {
+      async query(text) {
+        if (text.includes('SELECT * FROM webhook_events')) return { rows, rowCount: rows.length }
+        return { rows: [], rowCount: 1 }
+      },
+    }
+    const store = new PostgresStore(fakePool, keyRing)
+
+    const events = await store.listEventsForOwner(ownerId)
+    assert.equal(events.length, 2)
+    assert.equal(events.find((event) => event.id === badId)?.status, 'dlq')
+    assert.equal(events.find((event) => event.id === badId)?.rawBody.byteLength, 0)
+    assert.equal(events.find((event) => event.id === badId)?.lastError, 'payload_decryption_failed')
+    assert.deepEqual(events.find((event) => event.id === goodId)?.rawBody, goodBody)
+  })
+
+  it('scopes expired-event purge SQL to the requesting owner', async () => {
+    const calls: Array<{ text: string; values: unknown[] }> = []
+    const fakePool: PgQueryable = {
+      async query(text, values = []) {
+        calls.push({ text, values })
+        return { rows: [], rowCount: 2 }
+      },
+    }
+    const ownerId = '00000000-0000-4000-8000-000000000021'
+    const store = new PostgresStore(fakePool, createPayloadKeyRing(generateMasterKey()))
+
+    assert.equal(await store.purgeExpiredEventsForOwner(ownerId, '2027-01-01T00:00:00.000Z'), 2)
+    assert.match(calls[0].text, /WHERE owner_id = \$1 AND status <> 'erased' AND expires_at <= \$2::timestamptz/)
+    assert.deepEqual(calls[0].values, [ownerId, '2027-01-01T00:00:00.000Z'])
+  })
+
   it('checks the endpoint quota while locking the account row', async () => {
     const calls: Array<{ text: string; values: unknown[] }> = []
     const fakePool: PgQueryable = {

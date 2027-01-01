@@ -109,6 +109,32 @@ describe('replay atomicity and race conditions', () => {
     assert.equal(seenEventId, eventId)
   })
 
+  it('releases the replay lease and schedules a retry after an unexpected processing error', async () => {
+    const { store, masterKey, userA, eventId } = await setupFixture()
+    await store.updateEvent(eventId, {
+      status: 'dlq', nextAttemptAtIso: null, leaseExpiresAtIso: null, leaseOwner: null,
+    })
+    const originalFindEndpoint = store.findEndpointById.bind(store)
+    let failOnce = true
+    store.findEndpointById = async (endpointId) => {
+      if (failOnce) {
+        failOnce = false
+        throw new Error('temporary_store_error')
+      }
+      return originalFindEndpoint(endpointId)
+    }
+
+    const replay = await replayEvent(eventId, userA.id, {
+      store, masterKey, nowMs: () => Date.parse('2026-12-26T10:01:00.000Z'),
+    })
+    assert.deepEqual(replay, { ok: true, outcome: 'retrying' })
+    const stored = await store.findEventById(eventId)
+    assert.equal(stored?.status, 'retrying')
+    assert.equal(stored?.attemptCount, 1)
+    assert.equal(stored?.leaseOwner, null)
+    assert.ok(stored?.nextAttemptAtIso)
+  })
+
   it('supports replay of DLQ, drift_detected, failed-then-success, and blocks cross-tenant replay', async () => {
     const { store, masterKey, userA, userB, eventId } = await setupFixture({
       goldenSchema: {
@@ -186,6 +212,103 @@ describe('replay atomicity and race conditions', () => {
     const after = await store.findEventById(eventId)
     assert.equal(after?.attemptCount, 1)
     assert.equal(after?.status, 'retrying')
+  })
+})
+
+describe('bounded delivery concurrency', () => {
+  it('runs different endpoints concurrently while preserving per-endpoint order', async () => {
+    const { store, masterKey, userA, endpoint } = await setupFixture()
+    const otherEndpoint = await store.createEndpoint({
+      ownerId: userA.id, name: 'EP 2', provider: 'custom', targetUrl: 'https://hooks.example.com/receive-2',
+      authType: 'shared_secret',
+      authConfigEncrypted: encryptSecret(JSON.stringify({ type: 'shared_secret', headerName: 'x-hook-secret', secret: 's' }), masterKey),
+      targetSecretEncrypted: null, mode: 'safe', goldenSchema: null, retentionDays: 30,
+      maxBodyBytes: 1024 * 1024,
+    })
+    const secondForFirstEndpoint = new TextEncoder().encode('{"id":"evt_2"}')
+    await store.saveEvent({
+      endpointId: endpoint.id, ownerId: userA.id, provider: 'custom', idempotencyKey: 'k2',
+      contentType: 'application/json', safeHeaders: {}, rawBody: secondForFirstEndpoint,
+      rawBodySha256: sha256Hex(secondForFirstEndpoint), authMethod: 'shared_secret',
+      receivedAtIso: '2026-12-26T10:00:01.000Z',
+    })
+    const eventForSecondEndpoint = new TextEncoder().encode('{"id":"evt_3"}')
+    await store.saveEvent({
+      endpointId: otherEndpoint.id, ownerId: userA.id, provider: 'custom', idempotencyKey: 'k3',
+      contentType: 'application/json', safeHeaders: {}, rawBody: eventForSecondEndpoint,
+      rawBodySha256: sha256Hex(eventForSecondEndpoint), authMethod: 'shared_secret',
+      receivedAtIso: '2026-12-26T10:00:02.000Z',
+    })
+
+    let active = 0
+    let maxActive = 0
+    const activeByEndpoint = new Map<string, number>()
+    const maxByEndpoint = new Map<string, number>()
+    const result = await processDueEvents({
+      store,
+      masterKey,
+      maxConcurrentEndpoints: 2,
+      deliver: async ({ endpointId }) => {
+        active += 1
+        maxActive = Math.max(maxActive, active)
+        const endpointActive = (activeByEndpoint.get(endpointId) ?? 0) + 1
+        activeByEndpoint.set(endpointId, endpointActive)
+        maxByEndpoint.set(endpointId, Math.max(maxByEndpoint.get(endpointId) ?? 0, endpointActive))
+        await new Promise((resolve) => setTimeout(resolve, 25))
+        active -= 1
+        activeByEndpoint.set(endpointId, endpointActive - 1)
+        return { ok: true, statusCode: 204, errorCode: null, durationMs: 25 }
+      },
+      nowMs: () => Date.parse('2026-12-26T10:00:10.000Z'),
+    })
+
+    assert.equal(result.processed, 3)
+    assert.equal(maxActive, 2)
+    assert.equal(maxByEndpoint.get(endpoint.id), 1)
+    assert.equal(maxByEndpoint.get(otherEndpoint.id), 1)
+  })
+})
+
+describe('rule proposal deduplication', () => {
+  it('does not recreate or re-suggest a rejected rule for the same payload and schema fingerprints', async () => {
+    const goldenSchema = {
+      type: 'object', additionalProperties: false, required: ['id', 'totalAmount'],
+      properties: { id: { type: 'string' }, totalAmount: { type: 'number' } },
+    }
+    const { store, masterKey, userA, endpoint } = await setupFixture({ goldenSchema })
+    const suggestRule = async () => {
+      suggestionCalls += 1
+      return {
+        expression: '{ "id": id, "totalAmount": total_amount }',
+        explanation: 'Rename total_amount to totalAmount',
+        source: 'ai' as const,
+      }
+    }
+    let suggestionCalls = 0
+    const addDriftEvent = async (key: string, id: string) => {
+      const rawBody = new TextEncoder().encode(JSON.stringify({ id, total_amount: 42 }))
+      const saved = await store.saveEvent({
+        endpointId: endpoint.id, ownerId: userA.id, provider: 'custom', idempotencyKey: key,
+        contentType: 'application/json', safeHeaders: {}, rawBody,
+        rawBodySha256: sha256Hex(rawBody), authMethod: 'shared_secret',
+        receivedAtIso: new Date().toISOString(),
+      })
+      assert.equal(saved.outcome, 'stored')
+      const event = await store.findEventById(saved.eventId)
+      assert.ok(event)
+      return event
+    }
+
+    const first = await addDriftEvent('drift-1', 'evt_1')
+    assert.equal(await processSingleEvent(first, { store, masterKey, suggestRule }), 'drift_detected')
+    const proposal = (await store.listHealingRulesForOwner(userA.id))[0]
+    assert.ok(proposal)
+    await store.setHealingRuleStatus(proposal.id, userA.id, 'rejected', null)
+
+    const second = await addDriftEvent('drift-2', 'evt_2')
+    assert.equal(await processSingleEvent(second, { store, masterKey, suggestRule }), 'drift_detected')
+    assert.equal(suggestionCalls, 1)
+    assert.equal((await store.listHealingRulesForOwner(userA.id)).length, 1)
   })
 })
 

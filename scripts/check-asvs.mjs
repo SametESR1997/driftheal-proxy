@@ -206,7 +206,6 @@ if (process.argv.includes('--write')) {
 }
 
 const assessment = parseCsv(readFileSync(l3Path, 'utf8'))
-const officialIds = l3Requirements.map((item) => item.req_id)
 const assessmentIds = assessment.map((item) => item['Requirement ID'])
 if (assessment.length !== l3Requirements.length || new Set(assessmentIds).size !== assessmentIds.length) {
   throw new Error(`L3 checklist must contain exactly ${l3Requirements.length} unique official requirements.`)

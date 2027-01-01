@@ -4,6 +4,7 @@ export interface BrevoEmailConfig {
   fromName?: string
   templateId?: number
   publicBaseUrl?: string
+  supportEmail?: string
   fetchImpl?: typeof fetch
   timeoutMs?: number
 }
@@ -50,7 +51,8 @@ export function loadBrevoEmailConfigFromEnv(): BrevoEmailConfig | undefined {
     fromEmail: process.env.MAIL_FROM_EMAIL?.trim() || undefined,
     fromName: process.env.MAIL_FROM_NAME?.trim() || 'DriftHeal Proxy',
     templateId,
-    publicBaseUrl: process.env.PUBLIC_BASE_URL?.trim() || 'https://driftheal-proxy.onrender.com',
+    publicBaseUrl: process.env.PUBLIC_BASE_URL?.trim() || undefined,
+    supportEmail: process.env.MAIL_SUPPORT_EMAIL?.trim() || undefined,
   }
 }
 
@@ -58,7 +60,8 @@ export function createBrevoPasswordResetSender(config: BrevoEmailConfig): Passwo
   const fetchFn = config.fetchImpl ?? fetch
   const timeoutMs = config.timeoutMs ?? DEFAULT_TIMEOUT_MS
   const senderName = config.fromName || 'DriftHeal Proxy'
-  const baseUrl = (config.publicBaseUrl || 'https://driftheal-proxy.onrender.com').replace(/\/+$/, '')
+  const baseUrl = config.publicBaseUrl?.trim().replace(/\/+$/, '') || ''
+  const supportEmail = config.supportEmail?.trim() || ''
 
   return async (input: PasswordResetEmailInput): Promise<boolean> => {
     const controller = new AbortController()
@@ -76,11 +79,16 @@ export function createBrevoPasswordResetSender(config: BrevoEmailConfig): Passwo
       payload.params = {
         CODE: input.code,
         EXPIRES_MIN: input.expiresMinutes,
+        SUPPORT_EMAIL: supportEmail,
+        PUBLIC_BASE_URL: baseUrl,
       }
     } else {
       const safeCode = escapeHtml(input.code)
       const safeExpiresMinutes = escapeHtml(String(input.expiresMinutes))
-      const safeLogoUrl = escapeHtml(`${baseUrl}/logo.png?email=1`)
+      const safeLogoUrl = baseUrl ? escapeHtml(`${baseUrl}/logo.png?email=1`) : ''
+      const supportHtml = supportEmail
+        ? `Need help? <a href="mailto:${escapeHtml(supportEmail)}" style="color:#087d8d;text-decoration:underline;font-weight:700;">Contact support</a>.`
+        : 'Contact your DriftHeal service operator for help.'
       payload.subject = 'Your DriftHeal password reset code'
       payload.textContent = [
         'Hello,',
@@ -95,9 +103,9 @@ export function createBrevoPasswordResetSender(config: BrevoEmailConfig): Passwo
         '',
         'If you did not request this password reset, you can safely ignore this email. Your password will not change.',
         '',
-        'Need help? Contact driftheal-help@outlook.com.',
+        supportEmail ? `Need help? Contact ${supportEmail}.` : 'Contact your DriftHeal service operator for help.',
         '',
-        `DriftHeal · DriftHeal Proxy (${baseUrl})`,
+        baseUrl ? `DriftHeal · DriftHeal Proxy (${baseUrl})` : 'DriftHeal Proxy',
       ].join('\n')
       payload.htmlContent = `<!doctype html>
 <html lang="en">
@@ -116,7 +124,7 @@ export function createBrevoPasswordResetSender(config: BrevoEmailConfig): Passwo
         <tr><td style="height:5px;background-color:#16b8c8;font-size:0;line-height:0;">&nbsp;</td></tr>
         <tr><td style="padding:26px 28px 8px;">
           <table role="presentation" cellspacing="0" cellpadding="0" border="0"><tr>
-            <td valign="middle" style="padding-right:12px;"><img src="${safeLogoUrl}" width="42" height="42" alt="DriftHeal" style="display:block;width:42px;height:42px;border:0;border-radius:12px;"></td>
+            ${safeLogoUrl ? `<td valign="middle" style="padding-right:12px;"><img src="${safeLogoUrl}" width="42" height="42" alt="DriftHeal" style="display:block;width:42px;height:42px;border:0;border-radius:12px;"></td>` : ''}
             <td valign="middle" style="font-size:19px;font-weight:700;letter-spacing:-0.3px;color:#142b3d;">DriftHeal</td>
           </tr></table>
         </td></tr>
@@ -133,7 +141,7 @@ export function createBrevoPasswordResetSender(config: BrevoEmailConfig): Passwo
         <tr><td style="padding:22px 28px 0;font-size:14px;line-height:1.6;color:#4c6070;">This code expires in <strong style="color:#142b3d;">${safeExpiresMinutes} minutes</strong> and can only be used once.</td></tr>
         <tr><td style="padding:14px 28px 26px;font-size:14px;line-height:1.6;color:#4c6070;">If you did not request this password reset, you can safely ignore this email. Your password will not change.</td></tr>
         <tr><td style="padding:18px 28px 20px;background-color:#f5f8fa;border-top:1px solid #e7edf1;font-size:12px;line-height:1.7;color:#637785;">
-          Need help? <a href="mailto:driftheal-help@outlook.com" style="color:#087d8d;text-decoration:underline;font-weight:700;">Contact DriftHeal support</a>.<br>
+          ${supportHtml}<br>
           DriftHeal Proxy · Secure webhook operations
         </td></tr>
       </table>

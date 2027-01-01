@@ -214,7 +214,7 @@ async function run(): Promise<void> {
   } else if (group === 'rules') {
     if (action === 'list') path = '/rules'
     else if (action === 'test') { method = 'POST'; path = `/rules/${requireId(rest[0], 'rule_id')}/test`; body = data }
-    else if (action === 'approve' || action === 'reject') { method = 'POST'; path = `/rules/${requireId(rest[0], 'rule_id')}/${action}`; body = {} }
+    else if (action === 'approve' || action === 'reject' || action === 'revoke') { method = 'POST'; path = `/rules/${requireId(rest[0], 'rule_id')}/${action}`; body = {} }
     else throw new Error('unknown_command')
   } else if (group === 'schema' && action === 'infer') {
     method = 'POST'; path = `/endpoints/${requireId(rest[0], 'endpoint_id')}/schema/infer`; body = data

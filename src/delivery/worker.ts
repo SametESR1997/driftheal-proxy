@@ -37,6 +37,7 @@ export interface WorkerOptions {
   leaseMs?: number
   leaseOwner?: string
   skipSingleHeartbeat?: boolean
+  maxConcurrentEndpoints?: number
   deliver?: DeliverFn
   urlPolicy?: TargetUrlPolicy
   suggestRule?: RuleSuggester
@@ -51,6 +52,7 @@ const DEFAULT_MAX_ATTEMPTS = 5
 const DEFAULT_BASE_RETRY_DELAY_MS = 1000
 const MAX_RETRY_DELAY_MS = 3_600_000
 const DEFAULT_LEASE_MS = 60_000
+const DEFAULT_MAX_CONCURRENT_ENDPOINTS = 4
 
 export function computeBackoffMs(attempt: number, baseMs = DEFAULT_BASE_RETRY_DELAY_MS): number {
   return Math.min(baseMs * Math.pow(2, Math.max(attempt - 1, 0)), MAX_RETRY_DELAY_MS)
@@ -157,7 +159,7 @@ export async function processSingleEvent(
     let appliedRuleId: string | null = event.ruleId
     let transformedBody: unknown | null = event.transformedBody
     let healDecision: HealDecision | null = event.healDecision
-    let fingerprint = schemaFingerprint(parsedPayload)
+    let fingerprint = schemaFingerprint(parsedPayload, endpoint.goldenSchema)
 
     if (endpoint.goldenSchema) {
       let check
@@ -289,7 +291,8 @@ export async function processSingleEvent(
 
         if (!approvedRule) {
           const pending = await store.findPendingRuleByFingerprint(endpoint.id, fingerprint)
-          if (!pending) {
+          const rejected = pending ? null : await store.findRejectedRuleByFingerprint(endpoint.id, fingerprint)
+          if (!pending && !rejected) {
             const aiSuggestion = options.suggestRule
               ? await options.suggestRule({
                   goldenSchema: endpoint.goldenSchema,
@@ -340,7 +343,17 @@ export async function processSingleEvent(
                 })
               }
             }
-          } else if (endpoint.mode === 'auto_heal' && pending.source === 'ai') {
+          } else if (rejected) {
+            healDecision = {
+              mode: endpoint.mode,
+              applied: false,
+              origin: 'none',
+              ruleId: rejected.id,
+              reason: 'matching_rule_was_rejected',
+              checks: [],
+              decidedAtIso: nowIso,
+            }
+          } else if (endpoint.mode === 'auto_heal' && pending?.source === 'ai') {
             healDecision = {
               mode: 'auto_heal',
               applied: false,
@@ -641,84 +654,87 @@ export async function processDueEvents(
   batchHeartbeat.unref()
 
   let retrying = 0
-  try {
-    for (const event of due) {
-      try {
-        const outcome = await processSingleEvent(event, {
-          ...options,
-          leaseOwner,
-          skipSingleHeartbeat: true,
-        })
-        if (outcome === 'retrying') retrying += 1
-      } catch (err) {
-        // Isolate poison events so one unexpected error never stalls other events or tenants.
-        const transformBusy = err instanceof Error && err.message === 'jsonata_pool_saturated'
-        const errCode = transformBusy ? 'transform_busy' : sanitizeErrorCode(err)
-        const logEntry = {
-          component: 'worker',
-          operation: 'process_event',
-          eventId: event.id,
-          outcome: transformBusy ? 'retrying' : 'error',
-          errorCode: errCode,
-          meta: { provider: event.provider },
-        }
-        if (transformBusy) logger.warn(logEntry)
-        else logger.error(logEntry)
-        if (!transformBusy) {
-          metrics.incCounter('driftheal_deliveries_failed_total', {
-            provider: event.provider,
-            error_code: 'worker_exception',
-          })
-        }
-        const errNowMs = getNowMs()
-        const attemptNumber = event.attemptCount + (transformBusy ? 0 : 1)
-        try {
-          if (!transformBusy && attemptNumber >= maxAttempts) {
-            await options.store.updateEvent(event.id, {
-              status: 'dlq',
-              attemptCount: attemptNumber,
-              nextAttemptAtIso: null,
-              leaseExpiresAtIso: null,
-              leaseOwner: null,
-              expectedLeaseGeneration: event.leaseGeneration,
-              expectedLeaseOwner: leaseOwner,
-              expectedLeaseAtIso: new Date(errNowMs).toISOString(),
-              lastError: `worker_error:${errCode}`,
-            })
-            metrics.incCounter('driftheal_dlq_total', {
-              provider: event.provider,
-              error_code: 'worker_exception',
-            })
-          } else {
-            const nextAttemptAtIso = new Date(
-              errNowMs + computeBackoffMs(Math.max(1, attemptNumber), baseDelay),
-            ).toISOString()
-            await options.store.updateEvent(event.id, {
-              status: 'retrying',
-              attemptCount: attemptNumber,
-              nextAttemptAtIso,
-              leaseExpiresAtIso: null,
-              leaseOwner: null,
-              expectedLeaseGeneration: event.leaseGeneration,
-              expectedLeaseOwner: leaseOwner,
-              expectedLeaseAtIso: new Date(errNowMs).toISOString(),
-              lastError: transformBusy ? errCode : `worker_error:${errCode}`,
-            })
-            retrying += 1
-          }
-        } catch (updateErr) {
-          logger.error({
-            component: 'worker',
-            operation: 'release_failed_event',
-            eventId: event.id,
-            outcome: 'error',
-            errorCode: sanitizeErrorCode(updateErr),
-          })
-        }
-      } finally {
-        remainingIds.delete(event.id)
+  const processEventSafely = async (event: WebhookEventRecord) => {
+    try {
+      const outcome = await processSingleEvent(event, {
+        ...options,
+        leaseOwner,
+        skipSingleHeartbeat: true,
+      })
+      if (outcome === 'retrying') retrying += 1
+    } catch (err) {
+      // Isolate poison events so one unexpected error never stalls other events or tenants.
+      const transformBusy = err instanceof Error && err.message === 'jsonata_pool_saturated'
+      const errCode = transformBusy ? 'transform_busy' : sanitizeErrorCode(err)
+      const logEntry = {
+        component: 'worker', operation: 'process_event', eventId: event.id,
+        outcome: transformBusy ? 'retrying' : 'error', errorCode: errCode,
+        meta: { provider: event.provider },
       }
+      if (transformBusy) logger.warn(logEntry)
+      else logger.error(logEntry)
+      if (!transformBusy) {
+        metrics.incCounter('driftheal_deliveries_failed_total', {
+          provider: event.provider, error_code: 'worker_exception',
+        })
+      }
+      const errNowMs = getNowMs()
+      const attemptNumber = event.attemptCount + (transformBusy ? 0 : 1)
+      try {
+        if (!transformBusy && attemptNumber >= maxAttempts) {
+          await options.store.updateEvent(event.id, {
+            status: 'dlq', attemptCount: attemptNumber, nextAttemptAtIso: null,
+            leaseExpiresAtIso: null, leaseOwner: null,
+            expectedLeaseGeneration: event.leaseGeneration, expectedLeaseOwner: leaseOwner,
+            expectedLeaseAtIso: new Date(errNowMs).toISOString(), lastError: `worker_error:${errCode}`,
+          })
+          metrics.incCounter('driftheal_dlq_total', { provider: event.provider, error_code: 'worker_exception' })
+        } else {
+          const nextAttemptAtIso = new Date(
+            errNowMs + computeBackoffMs(Math.max(1, attemptNumber), baseDelay),
+          ).toISOString()
+          await options.store.updateEvent(event.id, {
+            status: 'retrying', attemptCount: attemptNumber, nextAttemptAtIso,
+            leaseExpiresAtIso: null, leaseOwner: null,
+            expectedLeaseGeneration: event.leaseGeneration, expectedLeaseOwner: leaseOwner,
+            expectedLeaseAtIso: new Date(errNowMs).toISOString(),
+            lastError: transformBusy ? errCode : `worker_error:${errCode}`,
+          })
+          retrying += 1
+        }
+      } catch (updateErr) {
+        logger.error({
+          component: 'worker', operation: 'release_failed_event', eventId: event.id,
+          outcome: 'error', errorCode: sanitizeErrorCode(updateErr),
+        })
+      }
+    } finally {
+      remainingIds.delete(event.id)
     }
+  }
+
+  const groupsByEndpoint = new Map<string, WebhookEventRecord[]>()
+  for (const event of due) {
+    const group = groupsByEndpoint.get(event.endpointId) ?? []
+    group.push(event)
+    groupsByEndpoint.set(event.endpointId, group)
+  }
+  const endpointGroups = [...groupsByEndpoint.values()]
+  const configuredConcurrency = options.maxConcurrentEndpoints ?? DEFAULT_MAX_CONCURRENT_ENDPOINTS
+  const workerCount = Math.min(
+    Math.max(1, Number.isFinite(configuredConcurrency) ? Math.floor(configuredConcurrency) : DEFAULT_MAX_CONCURRENT_ENDPOINTS),
+    endpointGroups.length,
+  )
+  let nextGroup = 0
+  try {
+    await Promise.all(Array.from({ length: workerCount }, async () => {
+      while (nextGroup < endpointGroups.length) {
+        const groupIndex = nextGroup
+        nextGroup += 1
+        // Keep a single endpoint ordered while different endpoints progress concurrently.
+        for (const event of endpointGroups[groupIndex]) await processEventSafely(event)
+      }
+    }))
   } finally {
     clearInterval(batchHeartbeat)
   }
@@ -745,6 +761,49 @@ export async function replayEvent(
   if (claim.outcome !== 'claimed') {
     return { ok: false, reason: claim.outcome }
   }
-  const outcome = await processSingleEvent(claim.event, options)
-  return { ok: true, outcome }
+  try {
+    const outcome = await processSingleEvent(claim.event, options)
+    return { ok: true, outcome }
+  } catch (err) {
+    const getNowMs = options.nowMs ?? Date.now
+    const failedAtMs = getNowMs()
+    const transformBusy = err instanceof Error && err.message === 'jsonata_pool_saturated'
+    const attemptCount = claim.event.attemptCount + (transformBusy ? 0 : 1)
+    const shouldDeadLetter = !transformBusy && attemptCount >= (options.maxAttempts ?? DEFAULT_MAX_ATTEMPTS)
+    const errorCode = transformBusy ? 'transform_busy' : sanitizeErrorCode(err)
+    const nextAttemptAtIso = shouldDeadLetter
+      ? null
+      : new Date(failedAtMs + computeBackoffMs(Math.max(1, attemptCount), options.baseRetryDelayMs)).toISOString()
+    try {
+      await options.store.updateEvent(claim.event.id, {
+        status: shouldDeadLetter ? 'dlq' : 'retrying',
+        attemptCount,
+        nextAttemptAtIso,
+        leaseExpiresAtIso: null,
+        leaseOwner: null,
+        expectedLeaseGeneration: claim.event.leaseGeneration,
+        expectedLeaseOwner: claim.event.leaseOwner ?? options.leaseOwner ?? '',
+        expectedLeaseAtIso: new Date(failedAtMs).toISOString(),
+        lastError: transformBusy ? errorCode : `worker_error:${errorCode}`,
+      })
+    } catch (releaseError) {
+      (options.logger ?? defaultLogger).error({
+        component: 'worker', operation: 'release_replay_lease', eventId: claim.event.id,
+        outcome: 'error', errorCode: sanitizeErrorCode(releaseError),
+      })
+    }
+    const logger = options.logger ?? defaultLogger
+    if (shouldDeadLetter) {
+      logger.error({
+        component: 'worker', operation: 'replay_event', eventId: claim.event.id,
+        outcome: 'dlq', errorCode,
+      })
+      return { ok: true, outcome: 'dlq' }
+    }
+    logger.warn({
+      component: 'worker', operation: 'replay_event', eventId: claim.event.id,
+      outcome: 'retrying', errorCode,
+    })
+    return { ok: true, outcome: 'retrying' }
+  }
 }

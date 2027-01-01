@@ -9,6 +9,7 @@ import {
   type PayloadKeyRing,
 } from '../crypto/payload.ts'
 import { defaultMetrics } from '../observability/metrics.ts'
+import { defaultLogger } from '../observability/logger.ts'
 import { safeEqual } from '../webhook/auth.ts'
 import type { NewWebhookEvent } from '../webhook/ingest.ts'
 import { MAX_ACTIVE_SESSIONS_PER_USER, MAX_ENDPOINTS_PER_OWNER } from './types.ts'
@@ -154,31 +155,38 @@ export class PostgresStore implements DriftHealStore {
     }
   }
 
-  private mapEvent(row: Record<string, unknown>): WebhookEventRecord {
+  private mapEvent(row: Record<string, unknown>, toleratePayloadFailure = false): WebhookEventRecord {
     const id = String(row.id)
     const ownerId = String(row.owner_id)
     let rawBody: Uint8Array
-    if (row.raw_body_encrypted) {
-      rawBody = decryptPayloadBytes(
-        String(row.raw_body_encrypted),
-        { eventId: id, ownerId, kind: 'raw_body' },
-        this.keyRing,
-      )
-    } else if (row.raw_body) {
-      rawBody = new Uint8Array(row.raw_body as Buffer)
-    } else {
-      rawBody = new Uint8Array()
-    }
-
+    let payloadDecryptFailed = false
     let transformedBody: unknown | null = null
-    if (row.transformed_body_encrypted) {
-      transformedBody = decryptPayloadJson(
-        String(row.transformed_body_encrypted),
-        { eventId: id, ownerId, kind: 'transformed_body' },
-        this.keyRing,
-      )
-    } else if (row.transformed_body !== null && row.transformed_body !== undefined) {
-      transformedBody = row.transformed_body
+    try {
+      if (row.raw_body_encrypted) {
+        rawBody = decryptPayloadBytes(
+          String(row.raw_body_encrypted),
+          { eventId: id, ownerId, kind: 'raw_body' },
+          this.keyRing,
+        )
+      } else if (row.raw_body) {
+        rawBody = new Uint8Array(row.raw_body as Buffer)
+      } else {
+        rawBody = new Uint8Array()
+      }
+      if (row.transformed_body_encrypted) {
+        transformedBody = decryptPayloadJson(
+          String(row.transformed_body_encrypted),
+          { eventId: id, ownerId, kind: 'transformed_body' },
+          this.keyRing,
+        )
+      } else if (row.transformed_body !== null && row.transformed_body !== undefined) {
+        transformedBody = row.transformed_body
+      }
+    } catch (err) {
+      if (!toleratePayloadFailure) throw err
+      payloadDecryptFailed = true
+      rawBody = new Uint8Array()
+      transformedBody = null
     }
 
     return {
@@ -197,20 +205,48 @@ export class PostgresStore implements DriftHealStore {
       ruleId: (row.rule_id as string | null) ?? null,
       healDecision: (row.heal_decision as WebhookEventRecord['healDecision']) ?? null,
       authMethod: row.auth_method as WebhookEventRecord['authMethod'],
-      status: row.status as EventStatus,
-      attemptCount: Number(row.attempt_count),
-      nextAttemptAtIso: row.next_attempt_at
+      status: payloadDecryptFailed ? 'dlq' : row.status as EventStatus,
+      attemptCount: Number(row.attempt_count) + (
+        payloadDecryptFailed && row.last_error !== 'payload_decryption_failed' ? 1 : 0
+      ),
+      nextAttemptAtIso: payloadDecryptFailed ? null : row.next_attempt_at
         ? new Date(row.next_attempt_at as string | Date).toISOString()
         : null,
-      leaseExpiresAtIso: row.lease_expires_at
+      leaseExpiresAtIso: payloadDecryptFailed ? null : row.lease_expires_at
         ? new Date(row.lease_expires_at as string | Date).toISOString()
         : null,
-      leaseOwner: (row.lease_owner as string | null) ?? null,
+      leaseOwner: payloadDecryptFailed ? null : (row.lease_owner as string | null) ?? null,
       leaseGeneration: Number(row.lease_generation ?? 0),
-      lastError: (row.last_error as string | null) ?? null,
+      lastError: payloadDecryptFailed ? 'payload_decryption_failed' : (row.last_error as string | null) ?? null,
       receivedAtIso: new Date(row.received_at as string | Date).toISOString(),
       expiresAtIso: new Date(row.expires_at as string | Date).toISOString(),
       erasedAtIso: row.erased_at ? new Date(row.erased_at as string | Date).toISOString() : null,
+    }
+  }
+
+  private async markEventPayloadFailure(row: Record<string, unknown>): Promise<void> {
+    await this.pool.query(
+      `UPDATE webhook_events
+       SET status = 'dlq', attempt_count = attempt_count + 1,
+           next_attempt_at = NULL, lease_expires_at = NULL, lease_owner = NULL,
+           last_error = 'payload_decryption_failed'
+       WHERE id = $1 AND lease_generation = $2
+         AND lease_owner IS NOT DISTINCT FROM $3 AND status <> 'erased'
+         AND (status <> 'dlq' OR last_error IS DISTINCT FROM 'payload_decryption_failed')`,
+      [String(row.id), Number(row.lease_generation ?? 0), (row.lease_owner as string | null) ?? null],
+    )
+    defaultLogger.error({
+      component: 'store', operation: 'decrypt_event_payload', eventId: String(row.id),
+      outcome: 'dlq', errorCode: 'payload_decryption_failed',
+    })
+  }
+
+  private async mapEventForRead(row: Record<string, unknown>): Promise<WebhookEventRecord> {
+    try {
+      return this.mapEvent(row)
+    } catch {
+      await this.markEventPayloadFailure(row)
+      return this.mapEvent(row, true)
     }
   }
 
@@ -851,7 +887,7 @@ export class PostgresStore implements DriftHealStore {
        LIMIT $${values.length}`,
       values,
     )
-    return rows.map((row) => this.mapEvent(row))
+    return Promise.all(rows.map((row) => this.mapEventForRead(row)))
   }
 
   async findEventForOwner(eventId: string, ownerId: string): Promise<WebhookEventRecord | null> {
@@ -860,13 +896,13 @@ export class PostgresStore implements DriftHealStore {
       `SELECT * FROM webhook_events WHERE id = $1 AND owner_id = $2 LIMIT 1`,
       [eventId, ownerId],
     )
-    return rows[0] ? this.mapEvent(rows[0]) : null
+    return rows[0] ? this.mapEventForRead(rows[0]) : null
   }
 
   async findEventById(eventId: string): Promise<WebhookEventRecord | null> {
     if (!isUuid(eventId)) return null
     const { rows } = await this.pool.query(`SELECT * FROM webhook_events WHERE id = $1 LIMIT 1`, [eventId])
-    return rows[0] ? this.mapEvent(rows[0]) : null
+    return rows[0] ? this.mapEventForRead(rows[0]) : null
   }
 
   async listDueEvents(
@@ -896,7 +932,15 @@ export class PostgresStore implements DriftHealStore {
        RETURNING w.*`,
       [nowIso, limit, leaseSeconds, leaseOwner],
     )
-    return rows.map((row) => this.mapEvent(row))
+    const events: WebhookEventRecord[] = []
+    for (const row of rows) {
+      try {
+        events.push(this.mapEvent(row))
+      } catch {
+        await this.markEventPayloadFailure(row)
+      }
+    }
+    return events
   }
 
   async claimEventForReplay(
@@ -1293,6 +1337,19 @@ export class PostgresStore implements DriftHealStore {
     return rows[0] ? mapRule(rows[0]) : null
   }
 
+  async findRejectedRuleByFingerprint(
+    endpointId: string,
+    schemaFingerprint: string,
+  ): Promise<HealingRuleRecord | null> {
+    const { rows } = await this.pool.query(
+      `SELECT * FROM healing_rules
+       WHERE endpoint_id = $1 AND schema_fingerprint = $2 AND status = 'rejected'
+       ORDER BY version DESC LIMIT 1`,
+      [endpointId, schemaFingerprint],
+    )
+    return rows[0] ? mapRule(rows[0]) : null
+  }
+
   async findHealingRuleForOwner(ruleId: string, ownerId: string): Promise<HealingRuleRecord | null> {
     if (!isUuid(ruleId) || !isUuid(ownerId)) return null
     const { rows } = await this.pool.query(
@@ -1309,6 +1366,23 @@ export class PostgresStore implements DriftHealStore {
       [ruleId],
     )
     return rows[0] ? mapRule(rows[0]) : null
+  }
+
+  async revokeHealingRule(ruleId: string, ownerId: string): Promise<HealingRuleRecord | null> {
+    if (!isUuid(ruleId) || !isUuid(ownerId)) return null
+    return this.withTransaction(async (client) => {
+      const current = await client.query(
+        `SELECT * FROM healing_rules WHERE id = $1 AND owner_id = $2 FOR UPDATE`,
+        [ruleId, ownerId],
+      )
+      if (!current.rows[0] || current.rows[0].status !== 'approved') return null
+      const { rows } = await client.query(
+        `UPDATE healing_rules SET status = 'revoked', updated_at = now()
+         WHERE id = $1 AND owner_id = $2 AND status = 'approved' RETURNING *`,
+        [ruleId, ownerId],
+      )
+      return rows[0] ? mapRule(rows[0]) : null
+    })
   }
 
   async setHealingRuleStatus(
@@ -1383,6 +1457,21 @@ export class PostgresStore implements DriftHealStore {
            erased_at = $1::timestamptz
        WHERE status <> 'erased' AND expires_at <= $1::timestamptz`,
       [nowIso],
+    )
+    return res.rowCount ?? 0
+  }
+
+  async purgeExpiredEventsForOwner(ownerId: string, nowIso: string): Promise<number> {
+    const res = await this.pool.query(
+      `UPDATE webhook_events
+       SET raw_body = NULL, raw_body_encrypted = NULL,
+           transformed_body = NULL, transformed_body_encrypted = NULL,
+           safe_headers = '{}'::jsonb, idempotency_key = NULL,
+           drift_summary = NULL, status = 'erased', next_attempt_at = NULL,
+           lease_expires_at = NULL, lease_owner = NULL,
+           erased_at = $2::timestamptz
+       WHERE owner_id = $1 AND status <> 'erased' AND expires_at <= $2::timestamptz`,
+      [ownerId, nowIso],
     )
     return res.rowCount ?? 0
   }

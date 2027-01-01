@@ -1,16 +1,17 @@
 # Security Controls and Operational Boundaries
 
-This document describes DriftHeal Proxy v0.7.0 as implemented in this repository and identifies controls that depend on the hosting provider or operator. It is evidence for the project ASVS self-assessment, not a product certification.
+This document describes DriftHeal Proxy v0.7.1 as implemented in this repository and identifies controls that depend on the hosting provider or operator. It is evidence for the project ASVS self-assessment, not a product certification.
 
 ## Authentication and account security
 
 - Accounts use an email address and an 8–256 character password. Passwords are not trimmed or case-folded and have no character-composition rule. A versioned local blocklist checks common and breach-derived passwords; submitted passwords are never sent to a password-checking service. Passwords are stored as salted Node.js scrypt hashes.
 - Registration returns the same generic accepted response for new, existing, and concurrently-created email addresses and does not start a session. Users sign in after registration; login uses the same generic credential failure for an unknown account and a bad password.
-- Login uses password plus TOTP after enrollment. TOTP seeds are 160-bit random values encrypted at rest. Codes use the RFC 6238 six-digit, 30-second format and the server's clock; the client does not supply a time value. A counter is consumed atomically to reject reuse. Ten single-use recovery codes contain 130 bits of random material and are stored as SHA-256 lookup digests.
+- Login uses password plus TOTP after enrollment. TOTP seeds are 160-bit random values encrypted at rest. Codes use the RFC 6238 six-digit, 30-second format and the server's clock; the current or immediately previous time step is accepted to allow small clock drift, and the accepted counter is consumed atomically to reject reuse. Ten single-use recovery codes contain 130 bits of random material and are stored as SHA-256 lookup digests.
 - Password reset is an account recovery path, not an interactive login factor. Six-digit reset codes are bound to one user, valid for ten minutes, limited to five guesses, consumed once, and stored as HMAC-SHA-256 under `DRIFTHEAL_MASTER_KEY`. A successful reset does not disable MFA and revokes active sessions. Reset email content is English.
 - Production session cookies use `__Host-dh_session`, `Secure`, `HttpOnly`, `SameSite=Lax`, `Path=/`, and no `Domain`. Local HTTP uses the separate `dh_session_dev` name. Session tokens are opaque 256-bit random values; the database stores SHA-256 digests.
 - Sessions expire after 60 minutes idle or seven days absolute. The service allows at most ten active sessions per user. Users can inspect and revoke sessions; sensitive session and MFA changes require password and MFA reauthentication. Login replaces the current browser's earlier session.
 - API tokens start with `dhp_`, contain 32 random bytes, are stored only as SHA-256 digests, and are shown once at issuance. Default lifetime is 90 days and maximum is 365 days. Scopes include endpoint read/write, event read/replay, rule read/write, and tunnel open. Revoked and expired tokens are checked against server-side state.
+- Creating API tokens and erasing an account require password and MFA step-up in addition to the active session. Approved healing rules can be explicitly revoked; rejected rules are not proposed again for the same schema and payload fingerprint.
 - Authentication, MFA, password-reset, webhook, replay, and Telegram limits are process-local. They are bounded in memory and do not permanently lock accounts. Multi-instance deployments need shared rate-limit storage before claiming cluster-wide enforcement.
 - The application has no OAuth/OIDC/SAML, SMS, biometric, push, WebAuthn, or administrator login path. It is currently a single-owner account model; workspace roles are a future v1.0 plan.
 
@@ -22,6 +23,7 @@ This document describes DriftHeal Proxy v0.7.0 as implemented in this repository
 - The CLI tunnel accepts a loopback URL explicitly supplied by the CLI operator. Webhook payloads cannot choose the target. The public server authenticates the tunnel with an API token that has `tunnels:open`; the connection is WSS and uses the existing event queue, lease, retry, and delivery-attempt flow.
 - User-authored JSONata transforms have input/expression/output limits, forbidden-function checks, a worker-thread pool of one to four workers, a queue of at most 32 jobs, and per-job timeouts. Worker threads limit process-level resource use; they are not an OS sandbox.
 - Webhook delivery is durable and asynchronous with at-least-once semantics. PostgreSQL row locks, `SKIP LOCKED`, conditional state updates, lease ownership, and fencing generations prevent stale workers from committing state.
+- Events are processed with bounded concurrency across endpoints and serially within each endpoint. A payload that cannot be decrypted is isolated from its batch and moved to the dead-letter queue; queue list/detail reads apply the same isolation.
 
 ## Browser and API response protections
 
@@ -52,7 +54,7 @@ The source inventory check (`pnpm run check:crypto`) enumerates direct Node cryp
 | TOTP | HMAC-SHA-1, RFC 6238 | Compatibility use only, 30-second time step |
 | Random secrets, salts, IDs, and nonces | Node.js `randomBytes` / `randomInt` | Operating-system-backed CSPRNG |
 
-The current master key must be 32 bytes. New ciphertext uses the active key; previous keys are read during rotation. Rotate a master key by provisioning the new key, keeping the old key in `DRIFTHEAL_PREVIOUS_MASTER_KEYS`, deploying, re-encrypting records with `pnpm run db:encrypt-payloads -- --rotate`, verifying no old-key records remain, and then removing the previous key. Store provider API keys and database credentials in the deployment secret store. The application does not use an HSM or isolated key-management service today.
+The current master key must be 32 bytes. New ciphertext uses the active key; previous keys are read during rotation. Rotation covers encrypted event payloads, endpoint secrets, and active or pending TOTP seeds. Provision the new key, keep the old key in `DRIFTHEAL_PREVIOUS_MASTER_KEYS`, deploy, run `pnpm run db:encrypt-payloads -- --rotate`, then run `pnpm run db:encrypt-payloads -- --verify-only` with the new key active. Verification checks that all present event payloads and stored secrets use the active key. Remove the previous key only after verification succeeds. Store provider API keys and database credentials in the deployment secret store. The application does not use an HSM or isolated key-management service today.
 
 Suggested operational rotation schedule: rotate the application master key annually and immediately after suspected exposure; rotate provider API keys and database credentials annually and after suspected exposure; rotate endpoint signing secrets when the sender supports an overlap window; expire API tokens at their configured deadline and revoke them when their owner/device is lost. This schedule is operator guidance. Automatic provider-secret expiry and forced rotation are not implemented.
 
@@ -62,7 +64,7 @@ Suggested operational rotation schedule: rotate the application master key annua
 | --- | --- | --- |
 | Runtime PostgreSQL pool | Maximum 10 connections per app process; 5-second connection timeout; idle clients are closed after 30 seconds | Requests fail and readiness reports unavailable; queued work remains durable |
 | Migration PostgreSQL pool | One checked-out migration client; migrations run in sorted, idempotent transactions | Container startup stops on a failed migration |
-| Webhook destination | Five-second total request/DNS deadline; response body capped at 16 KiB; no redirect follow | Delivery attempt is recorded and retry/DLQ rules apply |
+| Webhook destination | Five-second total request/DNS deadline; response body capped at 16 KiB; no redirect follow; endpoint groups run with a global limit of four concurrent endpoints by default | Delivery attempt is recorded and retry/DLQ rules apply; events for one endpoint remain serial |
 | JSONata | One to four workers; max 32 queued jobs; job deadline and worker memory cap | Saturated or timed-out work is rejected/retried; failed worker is replaced |
 | Turnstile | Five-second request timeout | Authentication fails closed |
 | Brevo password reset | Eight-second request timeout | Reset request remains enumeration-resistant; email failure does not change account state |

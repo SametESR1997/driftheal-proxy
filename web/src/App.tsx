@@ -17,7 +17,6 @@ import { validateMaskPathsInput } from './maskPaths.ts'
 import { formatDateTime, formatNumber, isSupportedLocale, LOCALE_NAMES, setActiveLocale, SUPPORTED_LOCALES, translate, translateEnum, translatePlural, translateProvider, type Locale } from './i18n.ts'
 
 const GITHUB_REPO_URL = 'https://github.com/SametESR1997/driftheal-proxy'
-const SUPPORT_EMAIL = 'driftheal-help@outlook.com'
 const LIQUID_GLASS_STORAGE_KEY = 'driftheal-liquid-glass-effects'
 const THEME_STORAGE_KEY = 'driftheal-theme'
 const LOCALE_STORAGE_KEY = 'driftheal-locale'
@@ -83,9 +82,10 @@ function GitHubIcon() {
   )
 }
 
-function SupportLink() {
+function SupportLink({ email }: { email: string | null }) {
+  if (!email) return null
   return (
-    <a className="github-link support-link" href={`mailto:${SUPPORT_EMAIL}?subject=DriftHeal%20Proxy%20Support`}>
+    <a className="github-link support-link" href={`mailto:${encodeURIComponent(email)}?subject=DriftHeal%20Proxy%20Support`}>
       {translate("ui.email_support")}</a>
   )
 }
@@ -266,9 +266,10 @@ function AuthView({
 }) {
   const [mode, setMode] = useState<AuthMode>('login')
   const [publicConfig, setPublicConfig] = useState<AppPublicConfig>({
-    appVersion: '0.7.0',
+    appVersion: '0.7.1',
     turnstileSiteKey: null,
     passwordResetEnabled: false,
+    supportEmail: null,
   })
   const [turnstileToken, setTurnstileToken] = useState('')
   const [turnstileResetKey, setTurnstileResetKey] = useState(0)
@@ -577,7 +578,7 @@ function AuthView({
       <div className="auth-footer">
         <LanguagePicker locale={locale} onChange={onLocaleChange} />
         <LiquidGlassPreference enabled={glassEnabled} onChange={onGlassEnabledChange} compact />
-        <SupportLink />
+        <SupportLink email={publicConfig.supportEmail} />
         <a className="github-link" href={GITHUB_REPO_URL} target="_blank" rel="noopener noreferrer">
           <GitHubIcon />
           {translate("ui.view_on_github")}</a>
@@ -1295,10 +1296,12 @@ function RuleCard({
   rule,
   onApprove,
   onReject,
+  onRevoke,
 }: {
   rule: HealingRule
   onApprove: (id: string) => Promise<void>
   onReject: (id: string) => Promise<void>
+  onRevoke: (id: string) => Promise<void>
 }) {
   const exprId = useId()
   const sampleId = useId()
@@ -1359,6 +1362,11 @@ function RuleCard({
               {translate("ui.reject")}</button>
           </>
         ) : null}
+        {rule.status === 'approved' ? (
+          <button type="button" className="danger" onClick={() => void onRevoke(rule.id)}>
+            {translate('ui.revoke')}
+          </button>
+        ) : null}
       </div>
       {testResult ? (
         <pre className={`code-block ${testError ? 'notice error' : ''}`}>{testResult}</pre>
@@ -1371,10 +1379,12 @@ function RulesTab({
   rules,
   onApprove,
   onReject,
+  onRevoke,
 }: {
   rules: HealingRule[]
   onApprove: (id: string) => Promise<void>
   onReject: (id: string) => Promise<void>
+  onRevoke: (id: string) => Promise<void>
 }) {
   if (rules.length === 0) {
     return (
@@ -1399,7 +1409,7 @@ function RulesTab({
       </header>
       <div className="card-grid">
         {rules.map((rule) => (
-          <RuleCard key={rule.id} rule={rule} onApprove={onApprove} onReject={onReject} />
+          <RuleCard key={rule.id} rule={rule} onApprove={onApprove} onReject={onReject} onRevoke={onRevoke} />
         ))}
       </div>
     </>
@@ -1413,9 +1423,26 @@ function PrivacyTab({
 }: {
   user: User
   onPurge: () => Promise<void>
-  onErase: () => Promise<void>
+  onErase: (input: { currentPassword: string; mfaCode: string }) => Promise<void>
 }) {
   const [confirmErase, setConfirmErase] = useState(false)
+  const [currentPassword, setCurrentPassword] = useState('')
+  const [mfaCode, setMfaCode] = useState('')
+  const [pending, setPending] = useState(false)
+  const [error, setError] = useState(false)
+  const passwordId = useId()
+  const mfaId = useId()
+  const erase = async () => {
+    setPending(true)
+    setError(false)
+    try {
+      await onErase({ currentPassword, mfaCode })
+    } catch {
+      setError(true)
+    } finally {
+      setPending(false)
+    }
+  }
   return (
     <section className="card">
       <h2>{translate("ui.privacy_and_data_erasure")}</h2>
@@ -1430,8 +1457,25 @@ function PrivacyTab({
           <button type="button" className="danger" onClick={() => setConfirmErase(true)}>
             {translate("ui.erase_account_and_data")}</button>
         ) : (
-          <button type="button" className="danger" onClick={() => void onErase()}>
-            {translate("ui.confirm_erasure_irreversible")}</button>
+          <div className="settings-password-row">
+            <div className="field">
+              <label htmlFor={passwordId}>{translate('ui.current_password_to_confirm')}</label>
+              <input id={passwordId} type="password" autoComplete="current-password" value={currentPassword} onChange={(event) => setCurrentPassword(event.target.value)} />
+            </div>
+            <div className="field">
+              <label htmlFor={mfaId}>{translate('ui.authenticator_or_recovery_code')}</label>
+              <input id={mfaId} value={mfaCode} autoComplete="one-time-code" onChange={(event) => setMfaCode(event.target.value)} />
+            </div>
+            {error ? <div className="notice error" role="alert">{translate('ui.sensitive_action_failed')}</div> : null}
+            <div className="row">
+              <button type="button" className="danger" disabled={pending || !currentPassword || !mfaCode} onClick={() => void erase()}>
+                {translate(pending ? 'ui.please_wait' : 'ui.confirm_erasure_irreversible')}
+              </button>
+              <button type="button" className="secondary" disabled={pending} onClick={() => setConfirmErase(false)}>
+                {translate('ui.cancel')}
+              </button>
+            </div>
+          </div>
         )}
       </div>
     </section>
@@ -1512,6 +1556,10 @@ function ApiTokensPanel() {
   const [newToken, setNewToken] = useState('')
   const [notice, setNotice] = useState<{ key: string; error?: boolean } | null>(null)
   const [pending, setPending] = useState(false)
+  const [currentPassword, setCurrentPassword] = useState('')
+  const [mfaCode, setMfaCode] = useState('')
+  const passwordId = useId()
+  const mfaId = useId()
 
   const refresh = async () => setTokens((await api.listApiTokens()).apiTokens)
   useEffect(() => { void refresh().catch(() => setNotice({ key: 'ui.api_token_failed', error: true })) }, [])
@@ -1520,8 +1568,10 @@ function ApiTokensPanel() {
     setPending(true)
     setNotice(null)
     try {
-      const result = await api.createApiToken({ scopes, expiresInDays })
+      const result = await api.createApiToken({ scopes, expiresInDays, currentPassword, mfaCode })
       setNewToken(result.token)
+      setCurrentPassword('')
+      setMfaCode('')
       setNotice({ key: 'ui.api_token_created' })
       await refresh()
     } catch {
@@ -1570,7 +1620,15 @@ function ApiTokensPanel() {
         <label htmlFor="api-token-expiry">{translate('ui.expires_in_days')}</label>
         <input id="api-token-expiry" type="number" min="1" max="365" value={expiresInDays} onChange={(event) => setExpiresInDays(Number(event.target.value))} />
       </div>
-      <button type="button" className="primary-action" disabled={pending || scopes.length === 0 || expiresInDays < 1 || expiresInDays > 365} onClick={() => void create()}>{translate('ui.create_api_token')}</button>
+      <div className="field">
+        <label htmlFor={passwordId}>{translate('ui.current_password_to_confirm')}</label>
+        <input id={passwordId} type="password" autoComplete="current-password" value={currentPassword} onChange={(event) => setCurrentPassword(event.target.value)} />
+      </div>
+      <div className="field">
+        <label htmlFor={mfaId}>{translate('ui.authenticator_or_recovery_code')}</label>
+        <input id={mfaId} value={mfaCode} autoComplete="one-time-code" onChange={(event) => setMfaCode(event.target.value)} />
+      </div>
+      <button type="button" className="primary-action" disabled={pending || scopes.length === 0 || expiresInDays < 1 || expiresInDays > 365 || !currentPassword || !mfaCode} onClick={() => void create()}>{translate('ui.create_api_token')}</button>
       {tokens.length ? (
         <div className="api-token-list">
           {tokens.map((token) => (
@@ -1779,6 +1837,11 @@ function SettingsTab({
   theme: 'dark' | 'light'
   onThemeChange: (theme: 'dark' | 'light') => void
 }) {
+  const [supportEmail, setSupportEmail] = useState<string | null>(null)
+  useEffect(() => {
+    void api.config().then((cfg) => setSupportEmail(cfg.supportEmail)).catch(() => {})
+  }, [])
+
   return (
     <section className="card settings-card">
       <div className="settings-heading">
@@ -1801,7 +1864,7 @@ function SettingsTab({
           <h3>{translate("ui.need_help")}</h3>
           <p className="muted">{translate("ui.contact_us_about_sign_in_password_reset_or_product_feedback")}</p>
         </div>
-        <SupportLink />
+        <SupportLink email={supportEmail} />
       </div>
     </section>
   )
@@ -1979,7 +2042,7 @@ export function App() {
           </div>
           <h1>{translate("ui.driftheal")}</h1>
           <p className="muted">{translate("ui.loading_your_workspace")}</p>
-          <span className="loading-version">{translate("ui.version")} {" "}{translate("ui.0_7_0")}</span>
+          <span className="loading-version">{translate("ui.version")} {" "}{translate("ui.0_7_1")}</span>
         </section>
       </main>
     )
@@ -2136,6 +2199,11 @@ export function App() {
               await refreshData()
               showMessage('ui.rule_rejected')
             }}
+            onRevoke={async (id) => {
+              await api.revokeRule(id)
+              await refreshData()
+              showMessage('ui.rule_revoked')
+            }}
           />
         ) : null}
         {tab === 'privacy' ? (
@@ -2146,8 +2214,8 @@ export function App() {
               await refreshData()
               showMessage(translatePlural('ui.purged_expired_events', res.purgedCount))
             }}
-            onErase={async () => {
-              await api.eraseAccount()
+            onErase={async (credentials) => {
+              await api.eraseAccount(credentials)
               setUser(null)
               setEndpoints([])
               setEvents([])

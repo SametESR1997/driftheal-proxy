@@ -6,6 +6,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.7.1] - 2027-01-01
+
+### Fixed
+
+- Isolated undecryptable webhook events during queue claims and event reads; affected events are marked for the dead-letter queue without blocking other rows.
+- Extended master-key rotation and `--verify-only` to endpoint secrets and active or pending TOTP seeds.
+- Caught tunnel heartbeat database errors per connection, released replay leases after unexpected delivery failures, and added bounded delivery concurrency across endpoints while keeping each endpoint ordered.
+- Bound rule fingerprints to the approved schema, prevented repeated proposals for rejected fingerprints, and added owner-controlled revocation for approved rules.
+- Required password and MFA step-up for API-token creation and account erasure; scoped expired-event purges to the requesting owner.
+- Applied endpoint target-secret and retention updates, allowed one previous TOTP time step, prevented invalid inferred JSON Schema types, and blocked 6to4 IPv6 SSRF destinations.
+- Logged unsuccessful password-reset email sends and made self-hosted email support/contact URLs configurable without demo-site or maintainer-contact fallbacks.
+- Added regression coverage for the fixes above, discovered all TypeScript tests by glob, expanded lint coverage, declared Node.js/pnpm versions, and built the Docker image in CI.
+
+### Changed
+
+- Set the app, API, CLI package, and PWA shell cache to v0.7.1/v15.
+- Added `pnpm run dev:web`; documented that `dev:api` alone serves no UI and preserved the browser Host header in Vite API/webhook proxies.
+- Kept product UI and Telegram translations in six locales; README, project documentation, and password-reset emails remain English.
+
 ## [0.7.0] - 2027-01-01
 
 ### Added

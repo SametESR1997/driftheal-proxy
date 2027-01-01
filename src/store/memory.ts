@@ -778,6 +778,18 @@ export class MemoryStore implements DriftHealStore {
     )
   }
 
+  async findRejectedRuleByFingerprint(
+    endpointId: string,
+    schemaFingerprint: string,
+  ): Promise<HealingRuleRecord | null> {
+    return (
+      Array.from(this.rules.values()).find(
+        (r) => r.endpointId === endpointId &&
+          r.schemaFingerprint === schemaFingerprint && r.status === 'rejected',
+      ) ?? null
+    )
+  }
+
   async findHealingRuleForOwner(ruleId: string, ownerId: string): Promise<HealingRuleRecord | null> {
     const rule = this.rules.get(ruleId)
     return rule && rule.ownerId === ownerId ? rule : null
@@ -785,6 +797,18 @@ export class MemoryStore implements DriftHealStore {
 
   async findHealingRuleById(ruleId: string): Promise<HealingRuleRecord | null> {
     return this.rules.get(ruleId) ?? null
+  }
+
+  async revokeHealingRule(ruleId: string, ownerId: string): Promise<HealingRuleRecord | null> {
+    const existing = this.rules.get(ruleId)
+    if (!existing || existing.ownerId !== ownerId || existing.status !== 'approved') return null
+    const updated: HealingRuleRecord = {
+      ...existing,
+      status: 'revoked',
+      updatedAtIso: new Date().toISOString(),
+    }
+    this.rules.set(ruleId, updated)
+    return updated
   }
 
   async setHealingRuleStatus(
@@ -856,6 +880,28 @@ export class MemoryStore implements DriftHealStore {
         })
         erased += 1
       }
+    }
+    return erased
+  }
+
+  async purgeExpiredEventsForOwner(ownerId: string, nowIso: string): Promise<number> {
+    let erased = 0
+    for (const [id, event] of this.events.entries()) {
+      if (event.ownerId !== ownerId || event.status === 'erased' || event.expiresAtIso > nowIso) continue
+      this.events.set(id, {
+        ...event,
+        rawBody: new Uint8Array(),
+        idempotencyKey: null,
+        transformedBody: null,
+        safeHeaders: {},
+        driftSummary: null,
+        status: 'erased',
+        nextAttemptAtIso: null,
+        leaseExpiresAtIso: null,
+        leaseOwner: null,
+        erasedAtIso: nowIso,
+      })
+      erased += 1
     }
     return erased
   }

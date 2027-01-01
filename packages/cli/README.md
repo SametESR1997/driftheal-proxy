@@ -33,6 +33,7 @@ driftheal rules list
 
 driftheal rules test <id> --data <json>
 driftheal rules approve|reject <id>
+driftheal rules revoke <id>
 driftheal schema infer <endpoint-id> --data '{"samples":[...]}'
 driftheal schema validate --data '{"schema":{},"payload":{}}'
 driftheal tunnel open <endpoint-id> --target http://127.0.0.1:8080/path
