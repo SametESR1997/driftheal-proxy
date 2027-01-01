@@ -2,10 +2,13 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import {
   __getCompiledSchemaCacheSizeForTest,
+  MAX_SCHEMA_BYTES,
+  MAX_SCHEMA_DEPTH,
   inferGoldenSchema,
   isValidJsonSchema,
   suggestSimpleRenameRule,
   validateAgainstGoldenSchema,
+  validateGoldenSchema,
 } from '../schema/drift.ts'
 import { runSafeJsonataTransform } from '../transform/jsonata.ts'
 
@@ -72,6 +75,33 @@ describe('schema drift & golden schema', () => {
       assert.equal(validateAgainstGoldenSchema(makeSchema(i), { id: 'x' }).valid, true)
     }
     assert.ok(__getCompiledSchemaCacheSizeForTest() <= 200)
+  })
+
+  it('enforces JSON Schema byte-size, nesting-depth, and cycle limits', () => {
+    const oversized = { type: 'object', description: 'a'.repeat(MAX_SCHEMA_BYTES + 1) }
+    assert.deepEqual(validateGoldenSchema(oversized), { ok: false, reason: 'schema_too_large' })
+
+    // Build a schema deeper than MAX_SCHEMA_DEPTH.
+    let deep: Record<string, unknown> = { type: 'string' }
+    for (let i = 0; i <= MAX_SCHEMA_DEPTH + 2; i += 1) {
+      deep = { type: 'object', properties: { child: deep } }
+    }
+    assert.deepEqual(validateGoldenSchema(deep), { ok: false, reason: 'schema_too_deep' })
+
+    // Circular schema must not recurse infinitely or crash.
+    const circular: Record<string, unknown> = { type: 'object' }
+    circular.self = circular
+    assert.equal(validateGoldenSchema(circular).ok, false)
+
+    // Regex keyword gives explicit reason.
+    assert.deepEqual(validateGoldenSchema({ type: 'string', pattern: '^a+$' }), {
+      ok: false,
+      reason: 'schema_regex_keywords_not_supported',
+    })
+
+    // Valid schema within limits passes.
+    const valid = { type: 'object', required: ['id'], properties: { id: { type: 'string' } } }
+    assert.equal(validateGoldenSchema(valid).ok, true)
   })
 })
 

@@ -101,6 +101,8 @@ Generate a 32-byte master key for production or persistent local development:
 node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
 ```
 
+> **Master key loss warning:** Losing `DRIFTHEAL_MASTER_KEY` (without keeping the matching key in a secure backup or `DRIFTHEAL_PREVIOUS_MASTER_KEYS`) makes all encrypted webhook payloads, endpoint signing/target secrets, and active or pending TOTP seeds permanently undecryptable, and invalidates HMAC-hashed password reset codes. Back up keys securely outside source control.
+
 Production requires `NODE_ENV=production`, `DATABASE_URL`, and `DRIFTHEAL_MASTER_KEY`. Set `MAINTENANCE_MODE=0` to serve the application. Keep database and application secrets in the deployment secret store, not in source control. Docker runs the idempotent SQL migrations before the server starts.
 
 ## CLI
@@ -139,7 +141,7 @@ Copy `.env.example` and configure only the integrations you use.
 | `NODE_ENV`, `PORT`, `MAINTENANCE_MODE` | Runtime mode, listen port, and maintenance switch. Production defaults to maintenance unless set to `0`. |
 | `DRIFTHEAL_MASTER_KEY`, `DRIFTHEAL_PREVIOUS_MASTER_KEYS` | Current 32-byte encryption key and optional comma-separated previous keys during rotation. |
 | `DATABASE_URL`, `DATABASE_URL_UNPOOLED` | Runtime PostgreSQL URL and optional direct migration URL. Leave `DATABASE_URL` empty only for in-memory development. |
-| `TRUST_PROXY`, `TRUSTED_PROXY_HOPS` | Enable trusted reverse-proxy client IP parsing and set the number of trusted hops. |
+| `TRUST_PROXY`, `TRUSTED_PROXY_HOPS`, `TRUST_REAL_IP_HEADER` | Enable trusted reverse-proxy `X-Forwarded-For` parsing, set trusted hop count, and optionally opt in to `X-Real-IP` only when the proxy guarantees it overwrites that header. |
 | `WORKER_LEASE_MS`, `WORKER_IDLE_RECOVERY_INTERVAL_MS`, `JSONATA_WORKER_POOL_SIZE` | Delivery lease, optional idle queue recovery, and bounded JSONata worker pool settings. |
 | `METRICS_TOKEN` | Enables authenticated `GET /metrics`; unset means the route returns 404. |
 | `ALLOW_HTTP_TARGETS` | Local development override for non-private HTTP webhook destinations. Production does not enable this override. |
@@ -170,6 +172,7 @@ CI uses Node.js 26, pnpm 12, and PostgreSQL 18. It applies migrations twice to v
 ## Documentation
 
 - [Architecture and security boundaries](docs/architecture.md)
+- [OpenAPI specification](docs/openapi.json)
 - [Provider setup and verification](docs/providers-guide.md)
 - [Security controls and operational boundaries](docs/security/security-controls.md)
 - [Browser security requirements](docs/security/browser-requirements.md)
@@ -177,6 +180,9 @@ CI uses Node.js 26, pnpm 12, and PostgreSQL 18. It applies migrations twice to v
 - [ASVS L3 self-assessment](docs/security/asvs-5.0.0-l3-self-assessment.csv)
 - [Local load testing](docs/load-testing.md)
 - [Security policy](SECURITY.md)
+- [Terms of Service](TERMS.md)
+- [Privacy Policy](PRIVACY.md)
+- [Disclaimer](DISCLAIMER.md)
 - [Contributing](CONTRIBUTING.md)
 - [Changelog](CHANGELOG.md)
 

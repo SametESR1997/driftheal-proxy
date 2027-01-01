@@ -1,6 +1,6 @@
 {
   "name": "driftheal-proxy",
-  "version": "0.7.1",
+  "version": "0.7.2",
   "description": "Webhook proxy and reliability dashboard with schema drift detection, durable delivery, scoped CLI access, and owner-operated WSS tunnels.",
   "repository": {
     "type": "git",
@@ -28,7 +28,7 @@
     "db:migrate": "node --env-file-if-exists=.env.local src/db/migrate.ts",
     "db:encrypt-payloads": "node --env-file-if-exists=.env.local src/db/encrypt-payloads.ts",
     "test:load": "node scripts/load-test.ts --smoke",
-    "typecheck": "tsc --noEmit && tsc -p tsconfig.web.json --noEmit",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.web.json --noEmit && tsc -p tsconfig.tools.json --noEmit && tsc -p packages/cli/tsconfig.json --noEmit",
     "lint": "eslint src web packages/cli scripts",
     "check:i18n": "node --experimental-strip-types scripts/check-i18n.ts",
     "check:crypto": "node scripts/check-crypto-inventory.mjs",

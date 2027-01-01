@@ -85,7 +85,7 @@ function extractIdempotencyKey(
 export async function ingestWebhook(input: IngestInput): Promise<IngestResult> {
   const { endpoint, headers, rawBody, store } = input
   const nowMs = input.nowMs ?? Date.now()
-  const maxBodyBytes = endpoint.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES
+  const maxBodyBytes = Math.min(endpoint.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_BODY_BYTES)
 
   if (!endpoint.active) {
     return { status: 404, body: { status: 'error', reason: 'not_found' } }

@@ -1,0 +1,459 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "DriftHeal Proxy API",
+    "version": "0.7.2",
+    "description": "HTTP API for DriftHeal Proxy webhook ingestion, schema drift review, healing rules, durable delivery, replay, account security, scoped API tokens, and privacy controls. Note: WebSocket tunnel upgrades are served at wss://<host>/api/tunnels/{endpointId} using an API token with the tunnels:open scope."
+  },
+  "servers": [
+    { "url": "/", "description": "Current DriftHeal Proxy instance" }
+  ],
+  "components": {
+    "securitySchemes": {
+      "sessionCookie": {
+        "type": "apiKey",
+        "in": "cookie",
+        "name": "__Host-dh_session",
+        "description": "Production opaque HttpOnly session cookie (local HTTP uses dh_session_dev)."
+      },
+      "apiToken": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "dhp_*",
+        "description": "Scoped opaque API token. Tokens are restricted to route-specific scopes."
+      },
+      "metricsToken": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Deployment METRICS_TOKEN required for GET /metrics."
+      }
+    },
+    "schemas": {
+      "Error": {
+        "type": "object",
+        "properties": {
+          "error": { "type": "string" },
+          "reason": { "type": "string" }
+        }
+      },
+      "EventStatus": {
+        "type": "string",
+        "enum": ["accepted", "drift_detected", "delivered", "retrying", "dlq", "erased"]
+      },
+      "Provider": {
+        "type": "string",
+        "enum": ["custom", "n8n", "make", "zapier", "shopify", "stripe", "standard_webhooks"]
+      },
+      "ApiTokenScope": {
+        "type": "string",
+        "enum": [
+          "endpoints:read",
+          "endpoints:write",
+          "events:read",
+          "events:replay",
+          "rules:read",
+          "rules:write",
+          "tunnels:open"
+        ]
+      }
+    }
+  },
+  "paths": {
+    "/health": {
+      "get": {
+        "summary": "Liveness check",
+        "responses": {
+          "200": { "description": "Service is running with app version" }
+        }
+      }
+    },
+    "/ready": {
+      "get": {
+        "summary": "Readiness check",
+        "responses": {
+          "200": { "description": "Service and database are ready" },
+          "503": { "description": "Not ready" }
+        }
+      }
+    },
+    "/csp-report": {
+      "post": {
+        "summary": "Browser CSP violation telemetry endpoint (8 KiB max, rate limited)",
+        "responses": {
+          "204": { "description": "Accepted and normalized directive logged" },
+          "413": { "description": "Report exceeds 8 KiB" },
+          "429": { "description": "Rate limited" }
+        }
+      }
+    },
+    "/metrics": {
+      "get": {
+        "summary": "Prometheus metrics (disabled with 404 unless METRICS_TOKEN is configured)",
+        "security": [{ "metricsToken": [] }],
+        "responses": {
+          "200": { "description": "Prometheus text exposition" },
+          "401": { "description": "Unauthorized" },
+          "404": { "description": "Metrics disabled" }
+        }
+      }
+    },
+    "/w/{endpointId}": {
+      "post": {
+        "summary": "Provider webhook ingress (raw-byte auth, 1 MiB max body, per-endpoint lower limit allowed)",
+        "parameters": [{ "name": "endpointId", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": {
+          "200": { "description": "Duplicate idempotency key with matching payload" },
+          "202": { "description": "Event accepted and queued" },
+          "400": { "description": "Invalid JSON" },
+          "401": { "description": "Invalid provider signature/credentials" },
+          "404": { "description": "Endpoint not found or inactive" },
+          "409": { "description": "Idempotency key conflict with different body" },
+          "413": { "description": "Payload exceeds endpoint or global 1 MiB limit" },
+          "429": { "description": "Rate limited (auth failure limit applies regardless of TRUST_PROXY)" },
+          "500": { "description": "Auth not configured" },
+          "503": { "description": "Storage unavailable" }
+        }
+      }
+    },
+    "/webhooks/telegram": {
+      "post": {
+        "summary": "Telegram inline approval callback endpoint (64 KiB max, rate limited)",
+        "responses": {
+          "200": { "description": "Callback processed or ignored" },
+          "401": { "description": "Invalid webhook secret" },
+          "413": { "description": "Body exceeds 64 KiB" },
+          "429": { "description": "Rate limited" },
+          "500": { "description": "Telegram not configured" }
+        }
+      }
+    },
+    "/api/config": {
+      "get": {
+        "summary": "Public runtime configuration",
+        "responses": {
+          "200": { "description": "appVersion, legalVersion, turnstileSiteKey, passwordResetEnabled, supportEmail" }
+        }
+      }
+    },
+    "/api/auth/register": {
+      "post": {
+        "summary": "Register account (enumeration-resistant; requires legalAccepted=true)",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["name", "email", "password", "confirmPassword", "legalAccepted"],
+                "properties": {
+                  "name": { "type": "string" },
+                  "email": { "type": "string", "format": "email" },
+                  "password": { "type": "string", "minLength": 8, "maxLength": 256 },
+                  "confirmPassword": { "type": "string" },
+                  "legalAccepted": { "type": "boolean", "const": true },
+                  "locale": { "type": "string", "enum": ["en", "de", "pt-BR", "ja", "fr", "es"] },
+                  "turnstileToken": { "type": "string" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": { "description": "Request accepted (uniform response for new/existing/raced accounts)" },
+          "400": { "description": "legal_acceptance_required, invalid_registration, passwords_do_not_match, or common_password" },
+          "403": { "description": "captcha_failed or csrf_blocked" },
+          "429": { "description": "rate_limited" }
+        }
+      }
+    },
+    "/api/auth/login": {
+      "post": {
+        "summary": "Sign in with email, password, and TOTP/recovery code if enabled",
+        "responses": {
+          "200": { "description": "Authenticated user and rotated session cookie" },
+          "401": { "description": "invalid_credentials, mfa_required, or invalid_mfa_code" },
+          "403": { "description": "captcha_failed or csrf_blocked" },
+          "429": { "description": "rate_limited" }
+        }
+      }
+    },
+    "/api/auth/forgot-password": {
+      "post": {
+        "summary": "Request a 6-digit password reset email (anti-enumeration)",
+        "responses": {
+          "200": { "description": "Accepted" },
+          "400": { "description": "invalid_email" },
+          "403": { "description": "captcha_failed" },
+          "429": { "description": "rate_limited" },
+          "503": { "description": "email_not_configured" }
+        }
+      }
+    },
+    "/api/auth/reset-password": {
+      "post": {
+        "summary": "Complete password reset and revoke sessions (does not disable MFA)",
+        "responses": {
+          "200": { "description": "Password updated" },
+          "400": { "description": "invalid_or_expired_code, invalid_password, common_password, or passwords_do_not_match" }
+        }
+      }
+    },
+    "/api/auth/logout": {
+      "post": {
+        "summary": "Revoke current browser session and clear cookie",
+        "responses": { "200": { "description": "Signed out" } }
+      }
+    },
+    "/api/auth/me": {
+      "get": {
+        "summary": "Return current authenticated user profile",
+        "security": [{ "sessionCookie": [] }, { "apiToken": [] }],
+        "responses": {
+          "200": { "description": "Current user" },
+          "401": { "description": "unauthorized" }
+        }
+      }
+    },
+    "/api/auth/tokens": {
+      "get": {
+        "summary": "List API tokens (session auth only; digests/raw secrets omitted)",
+        "security": [{ "sessionCookie": [] }],
+        "responses": { "200": { "description": "API token summaries" }, "401": { "description": "unauthorized" }, "403": { "description": "session_auth_required" } }
+      },
+      "post": {
+        "summary": "Issue scoped API token (requires password + MFA step-up)",
+        "security": [{ "sessionCookie": [] }],
+        "responses": {
+          "201": { "description": "Token created (raw value shown once)" },
+          "400": { "description": "invalid_scopes or invalid_expiry" },
+          "401": { "description": "invalid_current_password, mfa_required, or invalid_mfa_code" },
+          "403": { "description": "session_auth_required" },
+          "429": { "description": "rate_limited" }
+        }
+      }
+    },
+    "/api/auth/tokens/{id}": {
+      "delete": {
+        "summary": "Revoke an API token (session auth only)",
+        "security": [{ "sessionCookie": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": { "200": { "description": "revoked" }, "403": { "description": "session_auth_required" }, "404": { "description": "not_found" } }
+      }
+    },
+    "/api/auth/mfa/totp/setup": {
+      "post": {
+        "summary": "Begin TOTP enrollment (session auth + password)",
+        "security": [{ "sessionCookie": [] }],
+        "responses": { "200": { "description": "secret and otpauthUri" }, "401": { "description": "unauthorized or invalid_current_password" }, "409": { "description": "mfa_already_enabled or mfa_setup_unavailable" }, "429": { "description": "rate_limited" } }
+      }
+    },
+    "/api/auth/mfa/totp/enable": {
+      "post": {
+        "summary": "Confirm TOTP enrollment and issue single-use recovery codes",
+        "security": [{ "sessionCookie": [] }],
+        "responses": { "200": { "description": "mfaEnabled and recoveryCodes" }, "401": { "description": "invalid_current_password or invalid_mfa_code" }, "409": { "description": "mfa_already_enabled, mfa_setup_required, or mfa_setup_unavailable" }, "429": { "description": "rate_limited" } }
+      }
+    },
+    "/api/auth/mfa/totp/recovery-codes/rotate": {
+      "post": {
+        "summary": "Rotate single-use recovery codes (password + current TOTP required)",
+        "security": [{ "sessionCookie": [] }],
+        "responses": { "200": { "description": "New recoveryCodes" }, "401": { "description": "invalid_current_password or invalid_mfa_code" }, "403": { "description": "mfa_required or session_auth_required" }, "429": { "description": "rate_limited" } }
+      }
+    },
+    "/api/auth/sessions": {
+      "get": {
+        "summary": "List active sessions",
+        "security": [{ "sessionCookie": [] }],
+        "responses": { "200": { "description": "Active sessions" }, "401": { "description": "unauthorized" } }
+      }
+    },
+    "/api/auth/sessions/{id}": {
+      "delete": {
+        "summary": "Revoke another active session (password + MFA step-up)",
+        "security": [{ "sessionCookie": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": { "200": { "description": "revoked" }, "401": { "description": "invalid_current_password or invalid_mfa_code" }, "404": { "description": "not_found" }, "409": { "description": "current_session" }, "429": { "description": "rate_limited" } }
+      }
+    },
+    "/api/auth/sessions/revoke-others": {
+      "post": {
+        "summary": "Revoke all other sessions (password + MFA step-up)",
+        "security": [{ "sessionCookie": [] }],
+        "responses": { "200": { "description": "revokedCount" }, "401": { "description": "invalid_current_password or invalid_mfa_code" }, "429": { "description": "rate_limited" } }
+      }
+    },
+    "/api/auth/change-password": {
+      "post": {
+        "summary": "Change password, rotate current session, and revoke other sessions/API tokens",
+        "security": [{ "sessionCookie": [] }],
+        "responses": { "200": { "description": "Password changed" }, "400": { "description": "invalid_password, common_password, or passwords_do_not_match" }, "401": { "description": "invalid_current_password" } }
+      }
+    },
+    "/api/settings/fail-open": {
+      "patch": {
+        "summary": "Toggle account-level fail-open drift delivery setting",
+        "security": [{ "sessionCookie": [] }],
+        "responses": { "200": { "description": "failOpenEnabled" }, "400": { "description": "invalid_enabled" }, "404": { "description": "not_found" } }
+      }
+    },
+    "/api/settings/locale": {
+      "patch": {
+        "summary": "Set account UI and Telegram locale preference",
+        "security": [{ "sessionCookie": [] }],
+        "responses": { "200": { "description": "Updated user" }, "400": { "description": "invalid_locale" }, "404": { "description": "not_found" } }
+      }
+    },
+    "/api/privacy/account": {
+      "delete": {
+        "summary": "Irreversibly erase account and personal data (session + password + MFA step-up)",
+        "security": [{ "sessionCookie": [] }],
+        "responses": { "200": { "description": "erased" }, "401": { "description": "invalid_current_password, mfa_required, or invalid_mfa_code" }, "403": { "description": "session_auth_required" }, "404": { "description": "not_found" }, "429": { "description": "rate_limited" } }
+      }
+    },
+    "/api/privacy/purge-expired": {
+      "post": {
+        "summary": "Purge expired webhook events owned by the authenticated user",
+        "security": [{ "sessionCookie": [] }],
+        "responses": { "200": { "description": "purgedCount" } }
+      }
+    },
+    "/api/endpoints": {
+      "get": {
+        "summary": "List endpoints (scope: endpoints:read)",
+        "security": [{ "sessionCookie": [] }, { "apiToken": [] }],
+        "responses": { "200": { "description": "Sanitized endpoints" } }
+      },
+      "post": {
+        "summary": "Create endpoint (scope: endpoints:write; maxBodyBytes 1024..1048576; goldenSchema <= 64 KiB, depth <= 32)",
+        "security": [{ "sessionCookie": [] }, { "apiToken": [] }],
+        "responses": {
+          "201": { "description": "Created endpoint" },
+          "400": { "description": "invalid_endpoint, invalid_max_body_bytes, invalid_golden_schema, schema_too_large, schema_too_deep, schema_regex_keywords_not_supported, or invalid mask path" },
+          "429": { "description": "endpoint_limit_reached" }
+        }
+      }
+    },
+    "/api/endpoints/{id}": {
+      "get": {
+        "summary": "Get endpoint by ID (scope: endpoints:read)",
+        "security": [{ "sessionCookie": [] }, { "apiToken": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": { "200": { "description": "Endpoint" }, "404": { "description": "not_found" } }
+      },
+      "patch": {
+        "summary": "Update endpoint (scope: endpoints:write; maxBodyBytes 1024..1048576; goldenSchema <= 64 KiB, depth <= 32)",
+        "security": [{ "sessionCookie": [] }, { "apiToken": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": { "200": { "description": "Updated endpoint" }, "400": { "description": "Validation error" }, "404": { "description": "not_found" } }
+      },
+      "delete": {
+        "summary": "Delete endpoint and related events/rules (scope: endpoints:write)",
+        "security": [{ "sessionCookie": [] }, { "apiToken": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": { "200": { "description": "deleted" }, "404": { "description": "not_found" } }
+      }
+    },
+    "/api/endpoints/{id}/schema/infer": {
+      "post": {
+        "summary": "Infer Draft 2020-12 Golden Schema from up to 20 sample payloads (scope: endpoints:write)",
+        "security": [{ "sessionCookie": [] }, { "apiToken": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": { "200": { "description": "suggestedSchema" }, "400": { "description": "samples_required" }, "404": { "description": "not_found" } }
+      }
+    },
+    "/api/events": {
+      "get": {
+        "summary": "List masked webhook events with signed cursor pagination (scope: events:read)",
+        "security": [{ "sessionCookie": [] }, { "apiToken": [] }],
+        "parameters": [
+          { "name": "endpointId", "in": "query", "schema": { "type": "string" } },
+          { "name": "status", "in": "query", "schema": { "$ref": "#/components/schemas/EventStatus" } },
+          { "name": "provider", "in": "query", "schema": { "$ref": "#/components/schemas/Provider" } },
+          { "name": "q", "in": "query", "schema": { "type": "string", "maxLength": 255 } },
+          { "name": "from", "in": "query", "schema": { "type": "string", "format": "date-time" } },
+          { "name": "to", "in": "query", "schema": { "type": "string", "format": "date-time" } },
+          { "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 50 } },
+          { "name": "cursor", "in": "query", "schema": { "type": "string", "maxLength": 2048 } }
+        ],
+        "responses": { "200": { "description": "events and nextCursor" }, "400": { "description": "invalid_status, invalid_provider, query_too_long, invalid_date, invalid_limit, or invalid_cursor" } }
+      }
+    },
+    "/api/events/{id}": {
+      "get": {
+        "summary": "Get masked event detail and delivery attempts (scope: events:read)",
+        "security": [{ "sessionCookie": [] }, { "apiToken": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": { "200": { "description": "event and attempts" }, "404": { "description": "not_found" } }
+      }
+    },
+    "/api/events/{id}/attempts": {
+      "get": {
+        "summary": "List delivery attempts for an event (scope: events:read)",
+        "security": [{ "sessionCookie": [] }, { "apiToken": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": { "200": { "description": "attempts" }, "404": { "description": "not_found" } }
+      }
+    },
+    "/api/events/replay-batch": {
+      "post": {
+        "summary": "Preview or queue batch replay for up to 25 dlq/drift_detected events (scope: events:replay)",
+        "security": [{ "sessionCookie": [] }, { "apiToken": [] }],
+        "responses": { "200": { "description": "dryRun preview or queued results" }, "400": { "description": "invalid_replay_batch" }, "429": { "description": "rate_limited" } }
+      }
+    },
+    "/api/events/{id}/replay": {
+      "post": {
+        "summary": "Replay a single dlq or drift_detected event (scope: events:replay, rate limited)",
+        "security": [{ "sessionCookie": [] }, { "apiToken": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": {
+          "200": { "description": "Replay outcome" },
+          "404": { "description": "not_found" },
+          "409": { "description": "erased, busy, or not_replayable" },
+          "429": { "description": "rate_limited" }
+        }
+      }
+    },
+    "/api/rules": {
+      "get": {
+        "summary": "List sanitized healing rules without internal ownerId/approvedBy fields (scope: rules:read)",
+        "security": [{ "sessionCookie": [] }, { "apiToken": [] }],
+        "parameters": [{ "name": "endpointId", "in": "query", "schema": { "type": "string" } }],
+        "responses": { "200": { "description": "Sanitized rules" } }
+      }
+    },
+    "/api/rules/{id}/test": {
+      "post": {
+        "summary": "Test JSONata rule expression in bounded worker pool (scope: rules:write)",
+        "security": [{ "sessionCookie": [] }, { "apiToken": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": { "200": { "description": "maskedOutput" }, "400": { "description": "golden_schema_missing or sample_required" }, "404": { "description": "not_found" }, "422": { "description": "Transform or schema validation failed" }, "503": { "description": "transform_busy" } }
+      }
+    },
+    "/api/rules/{id}/approve": {
+      "post": {
+        "summary": "Approve proposed rule and requeue matching drifted events (scope: rules:write)",
+        "security": [{ "sessionCookie": [] }, { "apiToken": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": { "200": { "description": "Sanitized rule and requeuedEvents" }, "404": { "description": "not_found" }, "409": { "description": "rule_not_proposed" } }
+      }
+    },
+    "/api/rules/{id}/reject": {
+      "post": {
+        "summary": "Reject proposed rule (scope: rules:write)",
+        "security": [{ "sessionCookie": [] }, { "apiToken": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": { "200": { "description": "Sanitized rule" }, "404": { "description": "not_found" }, "409": { "description": "rule_not_proposed" } }
+      }
+    },
+    "/api/rules/{id}/revoke": {
+      "post": {
+        "summary": "Revoke approved rule (scope: rules:write)",
+        "security": [{ "sessionCookie": [] }, { "apiToken": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": { "200": { "description": "Sanitized rule" }, "404": { "description": "not_found" }, "409": { "description": "rule_not_approved" } }
+      }
+    }
+  }
+}

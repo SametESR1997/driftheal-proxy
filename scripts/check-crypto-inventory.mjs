@@ -3,7 +3,8 @@ import { join, relative } from 'node:path'
 
 const roots = ['src', 'packages/cli/src', 'web/src']
 const inventory = new Map([
-  ['src/app.ts', 'master-key keyed login and reset-code digests; CSPRNG for recovery codes'],
+  ['src/app-helpers.ts', 'HMAC-SHA256 cursor signatures; CSPRNG for recovery codes'],
+  ['src/app.ts', 'master-key keyed login and reset-code digests'],
   ['src/auth/totp.ts', 'CSPRNG TOTP seed; RFC 6238 HMAC-SHA1; constant-time code comparison'],
   ['src/crypto/payload.ts', 'AES-256-GCM payload encryption with random 96-bit IV and AAD'],
   ['src/crypto/secrets.ts', 'AES-256-GCM secret encryption; scrypt passwords; SHA-256; CSPRNG; constant-time compare'],

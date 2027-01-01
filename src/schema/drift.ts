@@ -17,6 +17,8 @@ export interface ValidationOutcome {
   errors: DriftFieldChange[]
 }
 
+export const MAX_SCHEMA_BYTES = 64 * 1024
+export const MAX_SCHEMA_DEPTH = 32
 const MAX_SCHEMA_CACHE_SIZE = 200
 const compiledSchemaCache = new Map<string, ValidateFunction>()
 
@@ -63,25 +65,81 @@ function containsUnsafeRegexKeyword(schema: unknown, seen = new WeakSet<object>(
   return false
 }
 
-function canonicalJson(value: unknown): string {
+function exceedsMaxDepth(value: unknown, maxDepth: number, depth = 0, seen = new WeakSet<object>()): boolean {
+  if (!value || typeof value !== 'object') return false
+  if (depth > maxDepth) return true
+  if (seen.has(value)) return true
+  seen.add(value)
+  try {
+    if (Array.isArray(value)) {
+      return value.some((item) => exceedsMaxDepth(item, maxDepth, depth + 1, seen))
+    }
+    return Object.values(value as Record<string, unknown>).some((child) =>
+      exceedsMaxDepth(child, maxDepth, depth + 1, seen),
+    )
+  } finally {
+    seen.delete(value)
+  }
+}
+
+export type SchemaValidationErrorCode =
+  | 'invalid_golden_schema'
+  | 'schema_too_large'
+  | 'schema_too_deep'
+  | 'schema_regex_keywords_not_supported'
+
+function canonicalJson(value: unknown, seen = new WeakSet<object>()): string {
   if (value === null || typeof value !== 'object') {
     return JSON.stringify(value)
   }
-  if (Array.isArray(value)) {
-    return `[${value.map((item) => canonicalJson(item)).join(',')}]`
+  if (seen.has(value)) {
+    throw new Error('invalid_golden_schema')
   }
-  const obj = value as Record<string, unknown>
-  const entries = Object.keys(obj)
-    .sort()
-    .map((key) => `${JSON.stringify(key)}:${canonicalJson(obj[key])}`)
-  return `{${entries.join(',')}}`
+  seen.add(value)
+  try {
+    if (Array.isArray(value)) {
+      return `[${value.map((item) => canonicalJson(item, seen)).join(',')}]`
+    }
+    const obj = value as Record<string, unknown>
+    const entries = Object.keys(obj)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${canonicalJson(obj[key], seen)}`)
+    return `{${entries.join(',')}}`
+  } finally {
+    seen.delete(value)
+  }
+}
+
+export function validateJsonSchemaInput(
+  schema: unknown,
+): { ok: true; key: string } | { ok: false; reason: SchemaValidationErrorCode } {
+  if (!schema || typeof schema !== 'object' || Array.isArray(schema)) {
+    return { ok: false, reason: 'invalid_golden_schema' }
+  }
+  if (exceedsMaxDepth(schema, MAX_SCHEMA_DEPTH)) {
+    return { ok: false, reason: 'schema_too_deep' }
+  }
+  let serialized: string
+  try {
+    serialized = canonicalJson(schema)
+  } catch {
+    return { ok: false, reason: 'invalid_golden_schema' }
+  }
+  if (Buffer.byteLength(serialized, 'utf8') > MAX_SCHEMA_BYTES) {
+    return { ok: false, reason: 'schema_too_large' }
+  }
+  if (containsUnsafeRegexKeyword(schema)) {
+    return { ok: false, reason: 'schema_regex_keywords_not_supported' }
+  }
+  return { ok: true, key: createHash('sha256').update(serialized).digest('hex') }
 }
 
 function getCompiledValidator(schema: JsonSchema): ValidateFunction {
-  if (containsUnsafeRegexKeyword(schema)) {
-    throw new Error('schema_regex_keywords_not_supported')
+  const checked = validateJsonSchemaInput(schema)
+  if (!checked.ok) {
+    throw new Error(checked.reason)
   }
-  const key = createHash('sha256').update(canonicalJson(schema)).digest('hex')
+  const key = checked.key
   const cached = compiledSchemaCache.get(key)
   if (cached) {
     // Refresh LRU order.
@@ -256,16 +314,29 @@ export function inferGoldenSchema(samples: unknown[]): JsonSchema {
   }
 }
 
-export function isValidJsonSchema(schema: unknown): schema is JsonSchema {
-  if (!schema || typeof schema !== 'object' || Array.isArray(schema)) {
-    return false
-  }
+export function validateGoldenSchema(
+  schema: unknown,
+): { ok: true; schema: JsonSchema } | { ok: false; reason: SchemaValidationErrorCode } {
+  const checked = validateJsonSchemaInput(schema)
+  if (!checked.ok) return checked
   try {
     getCompiledValidator(schema as JsonSchema)
-    return true
-  } catch {
-    return false
+    return { ok: true, schema: schema as JsonSchema }
+  } catch (err) {
+    const code = err instanceof Error ? err.message : ''
+    if (
+      code === 'schema_too_large' ||
+      code === 'schema_too_deep' ||
+      code === 'schema_regex_keywords_not_supported'
+    ) {
+      return { ok: false, reason: code }
+    }
+    return { ok: false, reason: 'invalid_golden_schema' }
   }
+}
+
+export function isValidJsonSchema(schema: unknown): schema is JsonSchema {
+  return validateGoldenSchema(schema).ok
 }
 
 function mapAjvErrors(errors: ErrorObject[] | null | undefined): DriftFieldChange[] {

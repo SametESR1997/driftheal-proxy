@@ -1,6 +1,6 @@
 # Security Controls and Operational Boundaries
 
-This document describes DriftHeal Proxy v0.7.1 as implemented in this repository and identifies controls that depend on the hosting provider or operator. It is evidence for the project ASVS self-assessment, not a product certification.
+This document describes DriftHeal Proxy v0.7.2 as implemented in this repository and identifies controls that depend on the hosting provider or operator. It is evidence for the project ASVS self-assessment, not a product certification.
 
 ## Authentication and account security
 
@@ -12,12 +12,13 @@ This document describes DriftHeal Proxy v0.7.1 as implemented in this repository
 - Sessions expire after 60 minutes idle or seven days absolute. The service allows at most ten active sessions per user. Users can inspect and revoke sessions; sensitive session and MFA changes require password and MFA reauthentication. Login replaces the current browser's earlier session.
 - API tokens start with `dhp_`, contain 32 random bytes, are stored only as SHA-256 digests, and are shown once at issuance. Default lifetime is 90 days and maximum is 365 days. Scopes include endpoint read/write, event read/replay, rule read/write, and tunnel open. Revoked and expired tokens are checked against server-side state.
 - Creating API tokens and erasing an account require password and MFA step-up in addition to the active session. Approved healing rules can be explicitly revoked; rejected rules are not proposed again for the same schema and payload fingerprint.
-- Authentication, MFA, password-reset, webhook, replay, and Telegram limits are process-local. They are bounded in memory and do not permanently lock accounts. Multi-instance deployments need shared rate-limit storage before claiming cluster-wide enforcement.
+- Authentication, MFA, password-reset, webhook (including auth-failure limits even when `TRUST_PROXY=0`), replay (both single and batch), and Telegram limits are process-local per instance. They are bounded in memory with LRU eviction and do not permanently lock accounts. In multi-instance deployments with `N` replicas, the effective aggregate limit can scale up to `N × configured limit`; shared rate-limit storage is required before claiming cluster-wide enforcement.
+- `X-Real-IP` is ignored unless `TRUST_PROXY=1` and `TRUST_REAL_IP_HEADER=1` are explicitly enabled for a proxy guaranteed to overwrite that header.
 - The application has no OAuth/OIDC/SAML, SMS, biometric, push, WebAuthn, or administrator login path. It is currently a single-owner account model; workspace roles are a future v1.0 plan.
 
 ## Request validation, authorization, and availability
 
-- The API applies a 1 MiB JSON body limit. User IDs scope management, events, rules, tokens, and tunnel sessions. PostgreSQL statements use bound parameters; user-controlled provider, URL, header, schema, mask, and retention fields receive server-side validation.
+- The API and webhook ingress enforce a global 1 MiB (`1048576` byte) body limit; endpoint `maxBodyBytes` accepts values between `1024` and `1048576` bytes only (higher values are rejected with `400`). User-supplied Golden Schemas are bounded to 64 KiB serialized size and nesting depth 32, and disallow `pattern`/`patternProperties` regex keywords. User IDs scope management, events, rules, tokens, and tunnel sessions. PostgreSQL statements use bound parameters; user-controlled provider, URL, header, schema, mask, and retention fields receive server-side validation.
 - The app accepts only `GET`, `HEAD`, `POST`, `PATCH`, `DELETE`, and `OPTIONS`; other methods receive `405` with an `Allow` header. Unknown API, webhook, tunnel, and missing asset paths do not fall back to the PWA shell.
 - Webhook destination URLs are stored in an owner-controlled endpoint record. Delivery validates schemes, resolves and pins public addresses, rejects private/loopback/link-local/metadata IPs and redirects, applies a five-second total deadline, bounds response bodies to 16 KiB, and strips source authorization headers.
 - The CLI tunnel accepts a loopback URL explicitly supplied by the CLI operator. Webhook payloads cannot choose the target. The public server authenticates the tunnel with an API token that has `tunnels:open`; the connection is WSS and uses the existing event queue, lease, retry, and delivery-attempt flow.
@@ -55,6 +56,8 @@ The source inventory check (`pnpm run check:crypto`) enumerates direct Node cryp
 | Random secrets, salts, IDs, and nonces | Node.js `randomBytes` / `randomInt` | Operating-system-backed CSPRNG |
 
 The current master key must be 32 bytes. New ciphertext uses the active key; previous keys are read during rotation. Rotation covers encrypted event payloads, endpoint secrets, and active or pending TOTP seeds. Provision the new key, keep the old key in `DRIFTHEAL_PREVIOUS_MASTER_KEYS`, deploy, run `pnpm run db:encrypt-payloads -- --rotate`, then run `pnpm run db:encrypt-payloads -- --verify-only` with the new key active. Verification checks that all present event payloads and stored secrets use the active key. Remove the previous key only after verification succeeds. Store provider API keys and database credentials in the deployment secret store. The application does not use an HSM or isolated key-management service today.
+
+> **Irrecoverable key-loss warning:** Losing `DRIFTHEAL_MASTER_KEY` without a secure backup (or the matching key in `DRIFTHEAL_PREVIOUS_MASTER_KEYS`) renders all encrypted webhook payloads, endpoint auth/target secrets, and active or pending TOTP seeds permanently undecryptable, and invalidates existing HMAC-hashed password-reset codes. There is no built-in escrow or key-recovery mechanism; operators must store encrypted offline/vault backups before deploying production data.
 
 Suggested operational rotation schedule: rotate the application master key annually and immediately after suspected exposure; rotate provider API keys and database credentials annually and after suspected exposure; rotate endpoint signing secrets when the sender supports an overlap window; expire API tokens at their configured deadline and revoke them when their owner/device is lost. This schedule is operator guidance. Automatic provider-secret expiry and forced rotation are not implemented.
 

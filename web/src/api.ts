@@ -91,7 +91,7 @@ export interface HealingRule {
   jsonataExpression: string
   explanation: string
   sampleDiffMasked: Array<{ path: string; kind: string; expected?: string; actual?: string }> | null
-  status: 'proposed' | 'approved' | 'rejected' | 'superseded'
+  status: 'proposed' | 'approved' | 'rejected' | 'superseded' | 'revoked'
   source?: 'manual' | 'deterministic' | 'ai'
   version: number
   usageCount: number
@@ -108,8 +108,9 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   })
   const data = (await res.json().catch(() => ({}))) as Record<string, unknown>
   if (!res.ok) {
-    if (res.status === 401 && typeof window !== 'undefined') {
-      window.dispatchEvent(new Event('driftheal:session-expired'))
+    const win = (globalThis as { window?: { dispatchEvent?: (event: Event) => boolean } }).window
+    if (res.status === 401 && typeof win?.dispatchEvent === 'function') {
+      win.dispatchEvent(new Event('driftheal:session-expired'))
     }
     throw new Error(String(data.error ?? data.reason ?? `HTTP ${res.status}`))
   }
@@ -118,6 +119,7 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 
 export interface AppPublicConfig {
   appVersion: string
+  legalVersion?: string
   turnstileSiteKey: string | null
   passwordResetEnabled: boolean
   supportEmail: string | null
@@ -131,6 +133,7 @@ export const api = {
     email: string
     password: string
     confirmPassword: string
+    legalAccepted: boolean
     locale?: User['locale']
     turnstileToken?: string
   }) =>

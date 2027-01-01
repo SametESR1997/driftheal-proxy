@@ -6,7 +6,7 @@ Do not post a vulnerability, customer payload, credential, or secret in a public
 
 ## Supported versions
 
-The current application version is v0.7.0. Security fixes are developed against the current `main` branch and its supported release line.
+The current application version is v0.7.2. Security fixes are developed against the current `main` branch and its supported release line.
 
 ## Security boundaries
 

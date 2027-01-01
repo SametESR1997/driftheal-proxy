@@ -8,13 +8,13 @@ export type EndpointTargetKind = 'http' | 'cli_tunnel'
 
 export type EventStatus =
   | 'accepted'
-  | 'valid'
-  | 'healed'
   | 'drift_detected'
   | 'delivered'
   | 'retrying'
   | 'dlq'
   | 'erased'
+
+export const REPLAYABLE_EVENT_STATUSES: EventStatus[] = ['dlq', 'drift_detected']
 
 export type HealingRuleStatus = 'proposed' | 'approved' | 'rejected' | 'superseded' | 'revoked'
 export type HealingRuleSource = 'manual' | 'deterministic' | 'ai'
@@ -44,6 +44,8 @@ export interface UserRecord {
   totpPendingSecretEncrypted: string | null
   totpEnabledAtIso: string | null
   totpLastCounter: number
+  legalAcceptedAtIso?: string | null
+  legalVersion?: string | null
 }
 
 export interface SessionRecord {
@@ -220,7 +222,14 @@ export type ClaimEventResult =
 export type QueueEventReplayResult = 'queued' | 'not_found' | 'erased' | 'busy' | 'not_replayable'
 
 export interface DriftHealStore extends WebhookStore {
-  createUser(input: { email: string; name: string; passwordHash: string; locale?: Locale }): Promise<UserRecord>
+  createUser(input: {
+    email: string
+    name: string
+    passwordHash: string
+    locale?: Locale
+    legalAcceptedAtIso?: string | null
+    legalVersion?: string | null
+  }): Promise<UserRecord>
   findUserByEmail(email: string): Promise<UserRecord | null>
   findUserById(userId: string): Promise<UserRecord | null>
   updateUserPassword(userId: string, passwordHash: string): Promise<void>
@@ -282,6 +291,7 @@ export interface DriftHealStore extends WebhookStore {
       authConfigEncrypted: string
       targetSecretEncrypted: string | null
       retentionDays: number
+      maxBodyBytes: number
       driftPolicy: 'hold' | 'deliver_original'
     }>,
   ): Promise<EndpointRecord | null>
