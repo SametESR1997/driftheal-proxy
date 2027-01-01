@@ -4,7 +4,7 @@ import { describe, it } from 'node:test'
 import type { HttpBindings } from '@hono/node-server'
 import Stripe from 'stripe'
 import { createApp } from './app.ts'
-import { encryptSecret, generateMasterKey, sha256Hex } from './crypto/secrets.ts'
+import { decryptSecret, encryptSecret, generateMasterKey, sha256Hex } from './crypto/secrets.ts'
 import { normalizeDatabaseUrl } from './db/config.ts'
 import { MemoryStore } from './store/memory.ts'
 import { verifyShopifyHmac, verifyStripeSignature } from './webhook/auth.ts'
@@ -34,6 +34,26 @@ async function registerAndLogin(
   })
   assert.equal(login.status, 200)
   return { registration, login, cookie: extractSessionCookie(login) }
+}
+
+async function enableTotpForSession(
+  app: ReturnType<typeof createApp>,
+  cookie: string,
+  password: string,
+  nowMs: number,
+): Promise<string> {
+  const setup = await app.request('/api/auth/mfa/totp/setup', {
+    method: 'POST', headers: { cookie, 'content-type': 'application/json' },
+    body: JSON.stringify({ currentPassword: password }),
+  })
+  assert.equal(setup.status, 200, await setup.clone().text())
+  const { secret } = await setup.json() as { secret: string }
+  const enabled = await app.request('/api/auth/mfa/totp/enable', {
+    method: 'POST', headers: { cookie, 'content-type': 'application/json' },
+    body: JSON.stringify({ currentPassword: password, code: totpCodeForTest(secret, nowMs) }),
+  })
+  assert.equal(enabled.status, 200, await enabled.clone().text())
+  return secret
 }
 
 describe('Hono app integration', () => {
@@ -276,7 +296,8 @@ describe('Hono app integration', () => {
 
   it('issues one-time scoped API tokens, enforces scopes, and revokes tokens', async () => {
     const store = new MemoryStore()
-    const app = createApp({ store, masterKey: generateMasterKey() })
+    let nowMs = 1_800_000_000_000
+    const app = createApp({ store, masterKey: generateMasterKey(), nowMs: () => nowMs })
     const { cookie } = await registerAndLogin(app, {
       name: 'CLI user', email: 'cli@example.com', password: 'Maple-Quartz!47', confirmPassword: 'Maple-Quartz!47',
     })
@@ -292,10 +313,42 @@ describe('Hono app integration', () => {
     const tunnelEndpoint = (await tunnel.json() as { endpoint: { targetKind: string; targetUrl: string } }).endpoint
     assert.equal(tunnelEndpoint.targetKind, 'cli_tunnel')
     assert.equal(tunnelEndpoint.targetUrl, 'tunnel://cli')
+    const deniedWithoutStepUp = await app.request('/api/auth/tokens', {
+      method: 'POST', headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ scopes: ['endpoints:read'], expiresInDays: 90 }),
+    })
+    assert.equal(deniedWithoutStepUp.status, 401)
+    assert.equal((await deniedWithoutStepUp.json() as { error: string }).error, 'invalid_current_password')
+    const deniedWithoutMfa = await app.request('/api/auth/tokens', {
+      method: 'POST', headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        scopes: ['endpoints:read'], expiresInDays: 90, currentPassword: 'Maple-Quartz!47',
+      }),
+    })
+    assert.equal(deniedWithoutMfa.status, 401)
+    assert.equal((await deniedWithoutMfa.json() as { error: string }).error, 'mfa_required')
+    const deniedErase = await app.request('/api/privacy/account', {
+      method: 'DELETE', headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ currentPassword: 'Maple-Quartz!47' }),
+    })
+    assert.equal(deniedErase.status, 401)
+    assert.equal((await deniedErase.json() as { error: string }).error, 'mfa_required')
+    const secret = await enableTotpForSession(app, cookie, 'Maple-Quartz!47', nowMs)
+    nowMs += 30_000
+    const stepUpCode = totpCodeForTest(secret, nowMs)
+    const invalidTokenRequest = await app.request('/api/auth/tokens', {
+      method: 'POST', headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ scopes: ['endpoints:read'], expiresInDays: 366,
+        currentPassword: 'Maple-Quartz!47', mfaCode: stepUpCode }),
+    })
+    assert.equal(invalidTokenRequest.status, 400)
     const created = await app.request('/api/auth/tokens', {
       method: 'POST',
       headers: { cookie, 'content-type': 'application/json' },
-      body: JSON.stringify({ scopes: ['endpoints:read', 'events:read'], expiresInDays: 90 }),
+      body: JSON.stringify({
+        scopes: ['endpoints:read', 'events:read'], expiresInDays: 90,
+        currentPassword: 'Maple-Quartz!47', mfaCode: stepUpCode,
+      }),
     })
     assert.equal(created.status, 201)
     const createdBody = await created.json() as { token: string; apiToken: { id: string; prefix: string } }
@@ -361,14 +414,15 @@ describe('Hono app integration', () => {
       passwordHash: 'salt:hash',
     })
     let sendCalls = 0
+    let warnings = 0
     const app = createApp({
       store,
       masterKey: generateMasterKey(),
       sendPasswordResetEmail: async () => {
         sendCalls += 1
-        throw new Error('mail_down')
+        return false
       },
-      logger: { debug() {}, info() {}, warn() {}, error() {} },
+      logger: { debug() {}, info() {}, warn() { warnings += 1 }, error() {} },
     })
     const reset = (email: string) => app.request('/api/auth/forgot-password', {
       method: 'POST',
@@ -383,6 +437,7 @@ describe('Hono app integration', () => {
     assert.deepEqual(await registered.json(), await unknown.json())
     await new Promise((resolve) => setTimeout(resolve, 0))
     assert.equal(sendCalls, 1)
+    assert.equal(warnings, 1)
   })
 
   it('limits password reset code requests and returns a retry delay', async () => {
@@ -435,6 +490,43 @@ describe('Hono app integration', () => {
     assert.ok(await store.findSession(sha256Hex('live-session'), '2026-12-30T01:01:00.000Z'))
   })
 
+  it('purges only the requesting owner’s expired webhook events', async () => {
+    const store = new MemoryStore()
+    const nowMs = Date.parse('2027-01-01T00:00:00.000Z')
+    const app = createApp({ store, masterKey: generateMasterKey(), nowMs: () => nowMs })
+    const ownerA = await registerAndLogin(app, {
+      name: 'Purge A', email: 'purge-a@example.com', password: 'Maple-Quartz!47', confirmPassword: 'Maple-Quartz!47',
+    })
+    await registerAndLogin(app, {
+      name: 'Purge B', email: 'purge-b@example.com', password: 'Maple-Quartz!47', confirmPassword: 'Maple-Quartz!47',
+    })
+    const userA = await store.findUserByEmail('purge-a@example.com')
+    const userB = await store.findUserByEmail('purge-b@example.com')
+    assert.ok(userA && userB)
+    const createEndpoint = (ownerId: string, name: string) => store.createEndpoint({
+      ownerId, name, provider: 'custom', targetUrl: 'https://hooks.example.com/purge',
+      authType: 'shared_secret', authConfigEncrypted: 'encrypted', targetSecretEncrypted: null,
+      mode: 'safe', goldenSchema: null, retentionDays: 1, maxBodyBytes: 1024,
+    })
+    const endpointA = await createEndpoint(userA.id, 'Purge A')
+    const endpointB = await createEndpoint(userB.id, 'Purge B')
+    const receivedAtIso = '2026-12-01T00:00:00.000Z'
+    const save = (endpointId: string, ownerId: string, idempotencyKey: string) => {
+      const rawBody = new TextEncoder().encode('{"event":"expired"}')
+      return store.saveEvent({
+        endpointId, ownerId, provider: 'custom', idempotencyKey, contentType: 'application/json',
+        safeHeaders: {}, rawBody, rawBodySha256: sha256Hex(rawBody), authMethod: 'shared_secret', receivedAtIso,
+      })
+    }
+    const eventA = await save(endpointA.id, userA.id, 'purge-a')
+    const eventB = await save(endpointB.id, userB.id, 'purge-b')
+
+    const purged = await app.request('/api/privacy/purge-expired', { method: 'POST', headers: { cookie: ownerA.cookie } })
+    assert.deepEqual(await purged.json(), { purgedCount: 1 })
+    assert.equal((await store.findEventById(eventA.eventId))?.status, 'erased')
+    assert.equal((await store.findEventById(eventB.eventId))?.status, 'accepted')
+  })
+
   it('keeps at most ten active sessions and revokes the oldest on the next login', async () => {
     const store = new MemoryStore()
     const user = await store.createUser({ email: 'session-cap@example.com', name: 'Session Cap', passwordHash: 'x:y' })
@@ -455,7 +547,7 @@ describe('Hono app integration', () => {
     const store = new MemoryStore()
     const masterKey = generateMasterKey()
     const deliveredPayloads: Array<{ targetUrl: string; body: string; secret?: string }> = []
-    const nowValue = 1_700_000_000_000
+    let nowValue = 1_700_000_000_000
 
     const app = createApp({
       store,
@@ -515,6 +607,20 @@ describe('Hono app integration', () => {
     assert.ok(!JSON.stringify(createdJson).includes('source-secret'))
     assert.ok(!JSON.stringify(createdJson).includes('downstream-secret'))
     const endpointId = String(createdJson.endpoint.id)
+    const updateDestinationSettings = await app.request(`/api/endpoints/${endpointId}`, {
+      method: 'PATCH',
+      headers: { cookie: cookieA, 'content-type': 'application/json' },
+      body: JSON.stringify({ targetSecret: 'rotated-downstream-secret', retentionDays: 90 }),
+    })
+    assert.equal(updateDestinationSettings.status, 200)
+    const updatedEndpoint = await store.findEndpointById(endpointId)
+    assert.equal(updatedEndpoint?.retentionDays, 90)
+    assert.equal(decryptSecret(String(updatedEndpoint?.targetSecretEncrypted), masterKey), 'rotated-downstream-secret')
+    const invalidRetention = await app.request(`/api/endpoints/${endpointId}`, {
+      method: 'PATCH', headers: { cookie: cookieA, 'content-type': 'application/json' },
+      body: JSON.stringify({ retentionDays: 366 }),
+    })
+    assert.equal(invalidRetention.status, 400)
     const mismatchedStandardAuth = await app.request(`/api/endpoints/${endpointId}`, {
       method: 'PATCH',
       headers: { cookie: cookieA, 'content-type': 'application/json' },
@@ -567,7 +673,7 @@ describe('Hono app integration', () => {
     })
     assert.equal(validRes.status, 202)
     assert.equal(deliveredPayloads.length, 1)
-    assert.equal(deliveredPayloads[0].secret, 'downstream-secret')
+    assert.equal(deliveredPayloads[0].secret, 'rotated-downstream-secret')
 
     // 2. Drifted payload is stored safely, NOT delivered, and generates a proposed rule.
     const driftedRes = await app.request(`/w/${endpointId}`, {
@@ -614,9 +720,12 @@ describe('Hono app integration', () => {
     // 3. GDPR erasure removes PII, sessions, raw event payloads, and writes pseudonymized audit log.
     const userA = await store.findUserByEmail('alice@example.com')
     assert.ok(userA)
+    const erasureSecret = await enableTotpForSession(app, cookieA, 'Maple-Quartz!47', nowValue)
+    nowValue += 30_000
     const eraseRes = await app.request('/api/privacy/account', {
       method: 'DELETE',
-      headers: { cookie: cookieA },
+      headers: { cookie: cookieA, 'content-type': 'application/json' },
+      body: JSON.stringify({ currentPassword: 'Maple-Quartz!47', mfaCode: totpCodeForTest(erasureSecret, nowValue) }),
     })
     assert.equal(eraseRes.status, 200)
 
@@ -746,16 +855,41 @@ describe('Hono app integration', () => {
     })
     assert.equal(approve.status, 409)
     assert.equal((await store.findHealingRuleForOwner(rule.id, user.id))?.status, 'rejected')
+
+    const approvedRule = await store.createHealingRule({
+      endpointId: endpoint.id, ownerId: user.id, schemaFingerprint: 'fingerprint-approved',
+      jsonataExpression: '{ "id": id }', explanation: 'approved rule', sampleDiffMasked: [], status: 'proposed',
+    })
+    const approveActive = await app.request(`/api/rules/${approvedRule.id}/approve`, {
+      method: 'POST', headers: { cookie },
+    })
+    assert.equal(approveActive.status, 200)
+    const revoke = await app.request(`/api/rules/${approvedRule.id}/revoke`, {
+      method: 'POST', headers: { cookie },
+    })
+    assert.equal(revoke.status, 200)
+    assert.equal((await store.findHealingRuleForOwner(approvedRule.id, user.id))?.status, 'revoked')
+    const revokeAgain = await app.request(`/api/rules/${approvedRule.id}/revoke`, {
+      method: 'POST', headers: { cookie },
+    })
+    assert.equal(revokeAgain.status, 409)
   })
 
   it('wakes the delivery worker after manual replay failure', async () => {
     const store = new MemoryStore()
     const masterKey = generateMasterKey()
     let kicks = 0
+    let throwOnNextDelivery = false
     const app = createApp({
       store,
       masterKey,
-      deliver: async () => ({ ok: false, statusCode: 503, errorCode: 'http_503', durationMs: 1 }),
+      deliver: async () => {
+        if (throwOnNextDelivery) {
+          throwOnNextDelivery = false
+          throw new Error('temporary_delivery_error')
+        }
+        return { ok: false, statusCode: 503, errorCode: 'http_503', durationMs: 1 }
+      },
       onEventAccepted: () => { kicks += 1 },
     })
     const { cookie } = await registerAndLogin(app, {
@@ -791,6 +925,24 @@ describe('Hono app integration', () => {
     assert.equal(replay.status, 200)
     assert.equal((await replay.json() as { outcome: string }).outcome, 'retrying')
     assert.equal(kicks, 1)
+
+    const acceptedAfterThrow = await app.request(`/w/${endpoint.id}`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-webhook-secret': 'source-secret' },
+      body: JSON.stringify({ id: 'evt_replay_wake_throw' }),
+    })
+    const secondEventId = (await acceptedAfterThrow.json() as { eventId: string }).eventId
+    kicks = 0
+    throwOnNextDelivery = true
+    const replayAfterThrow = await app.request(`/api/events/${secondEventId}/replay`, {
+      method: 'POST', headers: { cookie },
+    })
+    assert.equal(replayAfterThrow.status, 200)
+    assert.equal((await replayAfterThrow.json() as { outcome: string }).outcome, 'retrying')
+    assert.equal(kicks, 1)
+    const released = await store.findEventById(secondEventId)
+    assert.equal(released?.status, 'retrying')
+    assert.equal(released?.leaseOwner, null)
+    assert.equal(released?.attemptCount, 1)
   })
 
   it('limits fail-open to Golden Schema drift and supports signed cursor plus race-safe batch replay', async () => {
@@ -808,7 +960,7 @@ describe('Hono app integration', () => {
       },
     })
     const publicConfig = await app.request('/api/config')
-    assert.equal((await publicConfig.json() as { appVersion: string }).appVersion, '0.7.0')
+    assert.equal((await publicConfig.json() as { appVersion: string }).appVersion, '0.7.1')
     const unauthenticatedToggle = await app.request('/api/settings/fail-open', {
       method: 'PATCH',
       headers: { 'content-type': 'application/json' },

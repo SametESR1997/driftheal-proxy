@@ -77,6 +77,14 @@ For an in-memory development instance, leave `DATABASE_URL` empty and run:
 pnpm run dev:api
 ```
 
+`dev:api` starts the API only and does not serve the web interface. For browser development, keep `pnpm run dev:api` running in one terminal and start the Vite UI in another:
+
+```bash
+pnpm run dev:web
+```
+
+Open `http://127.0.0.1:5173`; Vite proxies `/api` and `/w` to the API on port 3000 while preserving the browser Host header required by CSRF checks.
+
 For PostgreSQL, set `DATABASE_URL` in `.env.local`. Use `DATABASE_URL_UNPOOLED` for direct DDL connections when the provider supplies a pooled URL. Apply migrations, build the PWA, then start the service:
 
 ```bash
@@ -136,7 +144,7 @@ Copy `.env.example` and configure only the integrations you use.
 | `METRICS_TOKEN` | Enables authenticated `GET /metrics`; unset means the route returns 404. |
 | `ALLOW_HTTP_TARGETS` | Local development override for non-private HTTP webhook destinations. Production does not enable this override. |
 | `TURNSTILE_SITE_KEY`, `TURNSTILE_SECRET_KEY` | Optional Cloudflare Turnstile protection on registration, login, and password reset. |
-| `BREVO_API_KEY`, `BREVO_TEMPLATE_ID`, `MAIL_FROM_EMAIL`, `MAIL_FROM_NAME`, `PUBLIC_BASE_URL` | Optional English password-reset email delivery through Brevo. |
+| `BREVO_API_KEY`, `BREVO_TEMPLATE_ID`, `MAIL_FROM_EMAIL`, `MAIL_FROM_NAME`, `MAIL_SUPPORT_EMAIL`, `PUBLIC_BASE_URL` | Optional English password-reset email delivery through Brevo. Leave `BREVO_TEMPLATE_ID` blank to use the built-in English email; set it only when the matching Brevo template exists. The support address and public URL are operator-configured, with no demo-site or maintainer-address fallback. |
 | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `TELEGRAM_WEBHOOK_SECRET`, `TELEGRAM_OWNER_ID`, `PUBLIC_BASE_URL` | Optional owner-bound Telegram drift alerts and approval callbacks. |
 | `AI_API_URL`, `AI_API_KEY`, `AI_MODEL` | Optional OpenAI-compatible masked drift-suggestion service. |
 | `LOG_LEVEL`, `LOG_FORMAT` | Structured log level and output format. |

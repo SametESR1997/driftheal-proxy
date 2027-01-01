@@ -113,6 +113,7 @@ describe('SSRF protection', () => {
       'fc00::1',
       'fe80::1',
       '::ffff:127.0.0.1',
+      '2002:7f00:1::',
       '::ffff:7f00:1',
       '::ffff:a9fe:a9fe',
       '::7f00:1',

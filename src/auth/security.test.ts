@@ -85,10 +85,11 @@ describe('Brevo password reset email sender', () => {
     assert.match(String(payload.htmlContent), /<table role="presentation"/)
     assert.match(String(payload.htmlContent), /482913/)
     assert.match(String(payload.htmlContent), /10 minutes/)
-    assert.match(String(payload.htmlContent), /logo\.png\?email=1/)
+    assert.doesNotMatch(String(payload.htmlContent), /logo\.png\?email=1/)
     assert.match(String(payload.htmlContent), /tap and hold the code to copy it/i)
     assert.doesNotMatch(String(payload.htmlContent), /<script\b/i)
-    assert.match(String(payload.htmlContent), /driftheal-help@outlook.com/)
+    assert.match(String(payload.htmlContent), /Contact your DriftHeal service operator for help\./)
+    assert.doesNotMatch(String(payload.textContent), /driftheal-help@outlook\.com|driftheal-proxy\.onrender\.com/)
     assert.match(String(payload.textContent), /Your verification code: 482913/)
     assert.match(String(payload.textContent), /tap and hold the code to copy it/i)
     assert.match(String(payload.textContent), /expires in 10 minutes/)
@@ -106,6 +107,8 @@ describe('Brevo password reset email sender', () => {
       fromEmail: 'drifthealproxy@outlook.com',
       fromName: 'DriftHeal Proxy',
       templateId: 1,
+      publicBaseUrl: 'https://tenant.example',
+      supportEmail: 'help@tenant.example',
       fetchImpl: async (url, init) => {
         captured.url = String(url)
         captured.apiKey = new Headers(init?.headers).get('api-key')
@@ -119,7 +122,10 @@ describe('Brevo password reset email sender', () => {
     assert.equal(captured.url, 'https://api.brevo.com/v3/smtp/email')
     assert.equal(captured.apiKey, 'xkeysib-test-key')
     assert.equal(captured.body.templateId, 1)
-    assert.deepEqual(captured.body.params, { CODE: '482913', EXPIRES_MIN: 10 })
+    assert.deepEqual(captured.body.params, {
+      CODE: '482913', EXPIRES_MIN: 10,
+      SUPPORT_EMAIL: 'help@tenant.example', PUBLIC_BASE_URL: 'https://tenant.example',
+    })
     assert.deepEqual(captured.body.sender, {
       name: 'DriftHeal Proxy',
       email: 'drifthealproxy@outlook.com',
@@ -149,6 +155,7 @@ describe('Confirm password, Turnstile, and password reset flow', () => {
           )
         },
       },
+      supportEmail: 'helpdesk@example.com',
       sendPasswordResetEmail: async (input) => {
         sentCodes.push({ toEmail: input.toEmail, code: input.code })
         return true
@@ -166,11 +173,13 @@ describe('Confirm password, Turnstile, and password reset flow', () => {
       appVersion: string
       turnstileSiteKey: string | null
       passwordResetEnabled: boolean
+      supportEmail: string | null
     }
     assert.deepEqual(cfg, {
-      appVersion: '0.7.0',
+      appVersion: '0.7.1',
       turnstileSiteKey: 'public-site-key',
       passwordResetEnabled: true,
+      supportEmail: 'helpdesk@example.com',
     })
 
     // Captcha fails closed when missing or invalid

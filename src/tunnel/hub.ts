@@ -3,6 +3,7 @@ import type { IncomingMessage } from 'node:http'
 import type { Duplex } from 'node:stream'
 import { WebSocket, WebSocketServer } from 'ws'
 import { sha256Hex } from '../crypto/secrets.ts'
+import { defaultLogger, sanitizeErrorCode } from '../observability/logger.ts'
 import { buildDeliveryHeaders, deliverWebhookSafely, type DeliveryResponse } from '../delivery/ssrf.ts'
 import type { DriftHealStore, EndpointTargetKind } from '../store/types.ts'
 
@@ -78,7 +79,14 @@ export class TunnelHub {
   constructor(store: DriftHealStore, nowMs: () => number = Date.now) {
     this.store = store
     this.nowMs = nowMs
-    this.heartbeatTimer = setInterval(() => this.heartbeat(), 30_000)
+    this.heartbeatTimer = setInterval(() => {
+      void this.heartbeat().catch((err: unknown) => {
+        defaultLogger.error({
+          component: 'tunnel', operation: 'heartbeat', outcome: 'error',
+          errorCode: sanitizeErrorCode(err),
+        })
+      })
+    }, 30_000)
     this.heartbeatTimer.unref()
   }
 
@@ -294,16 +302,23 @@ export class TunnelHub {
         connection.socket.terminate()
         continue
       }
-      const [token, endpoint] = await Promise.all([
-        this.store.findApiToken(connection.tokenHash, new Date(this.nowMs()).toISOString()),
-        this.store.findEndpointForOwner(connection.endpointId, connection.ownerId),
-      ])
-      if (!token || !token.scopes.includes('tunnels:open') || !endpoint || !endpoint.active || endpoint.targetKind !== 'cli_tunnel') {
-        connection.socket.close(1008, 'Tunnel authorization expired')
-        continue
+      try {
+        const [token, endpoint] = await Promise.all([
+          this.store.findApiToken(connection.tokenHash, new Date(this.nowMs()).toISOString()),
+          this.store.findEndpointForOwner(connection.endpointId, connection.ownerId),
+        ])
+        if (!token || !token.scopes.includes('tunnels:open') || !endpoint || !endpoint.active || endpoint.targetKind !== 'cli_tunnel') {
+          connection.socket.close(1008, 'Tunnel authorization expired')
+          continue
+        }
+        connection.alive = false
+        if (connection.socket.readyState === WebSocket.OPEN) connection.socket.ping()
+      } catch (err) {
+        defaultLogger.warn({
+          component: 'tunnel', operation: 'heartbeat_connection', outcome: 'error',
+          errorCode: sanitizeErrorCode(err), meta: { endpointId: connection.endpointId },
+        })
       }
-      connection.alive = false
-      if (connection.socket.readyState === WebSocket.OPEN) connection.socket.ping()
     }
   }
 }

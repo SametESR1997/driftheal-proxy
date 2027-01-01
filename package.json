@@ -1,6 +1,6 @@
 {
   "name": "driftheal-proxy",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Webhook proxy and reliability dashboard with schema drift detection, durable delivery, scoped CLI access, and owner-operated WSS tunnels.",
   "repository": {
     "type": "git",
@@ -12,10 +12,16 @@
   },
   "keywords": ["webhooks", "webhook-proxy", "json-schema", "schema-drift", "typescript", "postgresql"],
   "private": true,
+  "packageManager": "pnpm@12.31.0",
+  "engines": {
+    "node": ">=26",
+    "pnpm": ">=12 <13"
+  },
   "license": "Apache-2.0",
   "type": "module",
   "scripts": {
     "dev:api": "node --env-file-if-exists=.env.local --watch src/server.ts",
+    "dev:web": "vite --host 127.0.0.1",
     "start": "node --env-file-if-exists=.env.local src/server.ts",
     "build:web": "vite build",
     "build:cli": "pnpm exec tsc -p packages/cli/tsconfig.json",
@@ -23,11 +29,11 @@
     "db:encrypt-payloads": "node --env-file-if-exists=.env.local src/db/encrypt-payloads.ts",
     "test:load": "node scripts/load-test.ts --smoke",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.web.json --noEmit",
-    "lint": "eslint src web",
+    "lint": "eslint src web packages/cli scripts",
     "check:i18n": "node --experimental-strip-types scripts/check-i18n.ts",
     "check:crypto": "node scripts/check-crypto-inventory.mjs",
     "check:asvs": "node scripts/check-asvs.mjs",
-    "test": "pnpm run build:cli && node --test src/web/http-transport.test.ts src/web/static.test.ts src/webhook/ingest.test.ts src/webhook/providers.test.ts src/webhook/standard-webhooks.test.ts src/webhook/mask.test.ts src/webhook/mask-path-input.test.ts src/crypto/secrets.test.ts src/crypto/payload.test.ts src/auth/security.test.ts src/auth/totp.test.ts src/schema/transform.test.ts src/transform/jsonata-pool.test.ts src/ai/suggest.test.ts src/notify/telegram.test.ts src/delivery/ssrf.test.ts src/delivery/worker.test.ts src/delivery/auto-heal.test.ts src/observability/observability.test.ts src/maintenance.test.ts src/store/postgres.test.ts src/store/postgres.live.test.ts src/tunnel/hub.test.ts packages/cli/src/tunnel.test.ts src/app.test.ts"
+    "test": "pnpm run build:cli && node --experimental-strip-types --test 'src/**/*.test.ts' 'packages/**/*.test.ts'"
   },
   "dependencies": {
     "@hono/node-server": "^2.2.0",

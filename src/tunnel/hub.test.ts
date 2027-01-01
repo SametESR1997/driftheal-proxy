@@ -129,4 +129,47 @@ describe('CLI WSS tunnel', () => {
     server.close()
     await serverClosed
   })
+
+  it('keeps a tunnel alive when its heartbeat query fails temporarily', async () => {
+    const store = new MemoryStore()
+    const user = await store.createUser({
+      email: 'heartbeat@example.com', name: 'Heartbeat', passwordHash: 'salt:hash',
+    })
+    const token = 'dhp_' + randomBytes(32).toString('base64url')
+    await store.createApiToken({
+      ownerId: user.id, tokenHash: sha256Hex(token), prefix: token.slice(0, 12),
+      scopes: ['tunnels:open'], expiresAtIso: new Date(Date.now() + 86_400_000).toISOString(),
+    })
+    const endpoint = await store.createEndpoint({
+      ownerId: user.id, name: 'Heartbeat tunnel', provider: 'custom', targetKind: 'cli_tunnel',
+      targetUrl: 'tunnel://cli', authType: 'shared_secret', authConfigEncrypted: 'encrypted',
+      targetSecretEncrypted: null, mode: 'safe', goldenSchema: null, retentionDays: 30,
+      maxBodyBytes: 1024 * 1024,
+    })
+    const hub = new TunnelHub(store)
+    const server = createServer()
+    server.on('upgrade', (request, socket, head) => { void hub.handleUpgrade(request, socket, head) })
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    const address = server.address()
+    assert.ok(address && typeof address === 'object')
+    const client = new WebSocket(`ws://127.0.0.1:${address.port}/api/tunnels/${endpoint.id}`, {
+      headers: { authorization: `Bearer ${token}` },
+    })
+    const readyMessage = once(client, 'message')
+    await once(client, 'open')
+    await readyMessage
+
+    store.findApiToken = async () => { throw new Error('temporary_database_error') }
+    await assert.doesNotReject(() => (hub as unknown as { heartbeat(): Promise<void> }).heartbeat())
+    assert.equal(client.readyState, WebSocket.OPEN)
+
+    const closed = once(client, 'close')
+    client.close()
+    await closed
+    hub.close()
+    const serverClosed = once(server, 'close')
+    server.close()
+    await serverClosed
+  })
 })

@@ -16,7 +16,7 @@ export type EventStatus =
   | 'dlq'
   | 'erased'
 
-export type HealingRuleStatus = 'proposed' | 'approved' | 'rejected' | 'superseded'
+export type HealingRuleStatus = 'proposed' | 'approved' | 'rejected' | 'superseded' | 'revoked'
 export type HealingRuleSource = 'manual' | 'deterministic' | 'ai'
 export const MAX_ENDPOINTS_PER_OWNER = 20
 export const MAX_ACTIVE_SESSIONS_PER_USER = 10
@@ -360,8 +360,10 @@ export interface DriftHealStore extends WebhookStore {
   listHealingRulesForOwner(ownerId: string, endpointId?: string): Promise<HealingRuleRecord[]>
   findApprovedRule(endpointId: string, schemaFingerprint: string): Promise<HealingRuleRecord | null>
   findPendingRuleByFingerprint(endpointId: string, schemaFingerprint: string): Promise<HealingRuleRecord | null>
+  findRejectedRuleByFingerprint(endpointId: string, schemaFingerprint: string): Promise<HealingRuleRecord | null>
   findHealingRuleForOwner(ruleId: string, ownerId: string): Promise<HealingRuleRecord | null>
   findHealingRuleById(ruleId: string): Promise<HealingRuleRecord | null>
+  revokeHealingRule(ruleId: string, ownerId: string): Promise<HealingRuleRecord | null>
   setHealingRuleStatus(
     ruleId: string,
     ownerId: string,
@@ -374,6 +376,7 @@ export interface DriftHealStore extends WebhookStore {
   listAuditLogs(): Promise<AuditLogRecord[]>
 
   purgeExpiredEvents(nowIso: string): Promise<number>
+  purgeExpiredEventsForOwner(ownerId: string, nowIso: string): Promise<number>
   purgeExpiredSessions(nowIso: string): Promise<number>
   eraseUserAccount(userId: string, userRefHash: string, nowIso: string): Promise<boolean>
 }

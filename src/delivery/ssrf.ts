@@ -160,6 +160,8 @@ export function isBlockedIp(address: string): boolean {
     if (!groups) return true
     const allZeroPrefix6 = groups.slice(0, 6).every((g) => g === 0)
     const allZeroPrefix5 = groups.slice(0, 5).every((g) => g === 0)
+    // Reject deprecated 6to4 addresses; their embedded IPv4 can route to local targets.
+    if (groups[0] === 0x2002) return true
     // Unspecified (::) and loopback (::1)
     if (allZeroPrefix6 && groups[6] === 0 && (groups[7] === 0 || groups[7] === 1)) return true
     // IPv4-mapped (::ffff:0:0/96) in both dotted-quad and URL-normalized hex form

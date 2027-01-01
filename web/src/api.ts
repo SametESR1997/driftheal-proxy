@@ -120,6 +120,7 @@ export interface AppPublicConfig {
   appVersion: string
   turnstileSiteKey: string | null
   passwordResetEnabled: boolean
+  supportEmail: string | null
 }
 
 export const api = {
@@ -157,7 +158,7 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   listApiTokens: () => request<{ apiTokens: ApiTokenSummary[] }>('/api/auth/tokens'),
-  createApiToken: (payload: { scopes: ApiTokenScope[]; expiresInDays: number }) =>
+  createApiToken: (payload: { scopes: ApiTokenScope[]; expiresInDays: number; currentPassword: string; mfaCode: string }) =>
     request<{ token: string; apiToken: Omit<ApiTokenSummary, 'lastUsedAtIso' | 'revokedAtIso'> }>('/api/auth/tokens', { method: 'POST', body: JSON.stringify(payload) }),
   revokeApiToken: (id: string) => request<{ status: string }>(`/api/auth/tokens/${id}`, { method: 'DELETE' }),
   startTotpSetup: (currentPassword: string) =>
@@ -256,7 +257,10 @@ export const api = {
     }),
   rejectRule: (ruleId: string) =>
     request<{ rule: HealingRule }>(`/api/rules/${ruleId}/reject`, { method: 'POST' }),
+  revokeRule: (ruleId: string) =>
+    request<{ rule: HealingRule }>(`/api/rules/${ruleId}/revoke`, { method: 'POST' }),
 
   purgeExpired: () => request<{ purgedCount: number }>('/api/privacy/purge-expired', { method: 'POST' }),
-  eraseAccount: () => request<{ status: string }>('/api/privacy/account', { method: 'DELETE' }),
+  eraseAccount: (payload: { currentPassword: string; mfaCode: string }) =>
+    request<{ status: string }>('/api/privacy/account', { method: 'DELETE', body: JSON.stringify(payload) }),
 }

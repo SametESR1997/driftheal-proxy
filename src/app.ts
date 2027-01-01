@@ -131,6 +131,7 @@ export interface AppConfig {
   notifyDrift?: DriftNotifier
   telegram?: TelegramConfig
   turnstile?: TurnstileConfig
+  supportEmail?: string
   sendPasswordResetEmail?: PasswordResetEmailSender
   nowMs?: () => number
   processImmediately?: boolean
@@ -194,6 +195,11 @@ function sanitizeEndpoint(ep: EndpointRecord, masterKey?: Buffer, previousMaster
     createdAtIso: ep.createdAtIso,
     updatedAtIso: ep.updatedAtIso,
   }
+}
+
+function normalizeSupportEmail(value?: string): string | null {
+  const email = value?.trim() ?? ''
+  return email.length <= 254 && /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(email) ? email : null
 }
 
 function sanitizeEvent(ev: WebhookEventRecord, customMaskPaths: string[] = []) {
@@ -389,6 +395,29 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
     nowMs,
   })
   const mfaRateLimit = createRateLimiter({ windowMs: 15 * 60_000, maxRequests: 10, nowMs })
+  const verifySensitiveAction = async (
+    userId: string,
+    currentPassword: string,
+    mfaCode: string,
+    action: string,
+  ) => {
+    const user = await store.findUserById(userId)
+    if (!user || user.erasedAtIso || !user.passwordHash) {
+      return { ok: false as const, error: 'unauthorized', status: 401 as const }
+    }
+    if (!currentPassword || currentPassword.length > 256 || !(await verifyPassword(currentPassword, user.passwordHash))) {
+      return { ok: false as const, error: 'invalid_current_password', status: 401 as const }
+    }
+    const limit = mfaRateLimit(action, user.id)
+    if (!limit.allowed) {
+      return { ok: false as const, error: 'rate_limited', status: 429 as const, retryAfterSec: limit.retryAfterSec }
+    }
+    if (!mfaCode) return { ok: false as const, error: 'mfa_required', status: 401 as const }
+    if (!user.totpEnabledAtIso || !await verifyUserMfa(user, mfaCode, true)) {
+      return { ok: false as const, error: 'invalid_mfa_code', status: 401 as const }
+    }
+    return { ok: true as const, user }
+  }
   const mfaSetupRateLimit = createRateLimiter({ windowMs: 15 * 60_000, maxRequests: 10, nowMs })
   const passwordResetRequestLimit = createRateLimiter({
     windowMs: 15 * 60_000,
@@ -885,6 +914,7 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
       appVersion: APP_VERSION,
       turnstileSiteKey: config.turnstile?.siteKey ?? null,
       passwordResetEnabled: Boolean(config.sendPasswordResetEmail),
+      supportEmail: normalizeSupportEmail(config.supportEmail),
     }),
   )
 
@@ -1035,6 +1065,14 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
             code,
             expiresMinutes: Math.floor(RESET_CODE_TTL_MS / 60_000),
           }))
+          .then((sent) => {
+            if (sent === false) {
+              logger.warn({
+                component: 'auth', operation: 'password_reset_email',
+                outcome: 'failure', errorCode: 'email_send_failed',
+              })
+            }
+          })
           .catch((err: unknown) => {
             logger.warn({
               component: 'auth',
@@ -1181,6 +1219,8 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
   api.post('/auth/tokens', async (c) => {
     if (c.var.authKind !== 'session') return c.json({ error: 'session_auth_required' }, 403)
     const body = await readJsonBody(c)
+    const currentPassword = typeof body?.currentPassword === 'string' ? body.currentPassword : ''
+    const mfaCode = typeof body?.mfaCode === 'string' ? body.mfaCode.trim() : ''
     const rawScopes = body?.scopes
     if (!Array.isArray(rawScopes) || rawScopes.length < 1 || rawScopes.length > API_TOKEN_SCOPES.length ||
       rawScopes.some((scope: unknown) => typeof scope !== 'string' || !API_TOKEN_SCOPES.includes(scope as ApiTokenScope)) ||
@@ -1190,6 +1230,11 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
     const requestedDays = body?.expiresInDays === undefined ? 90 : body.expiresInDays
     if (typeof requestedDays !== 'number' || !Number.isInteger(requestedDays) || requestedDays < 1 || requestedDays > 365) {
       return c.json({ error: 'invalid_expiry' }, 400)
+    }
+    const stepUp = await verifySensitiveAction(c.var.userId, currentPassword, mfaCode, 'api_token_create')
+    if (!stepUp.ok) {
+      if ('retryAfterSec' in stepUp) c.header('Retry-After', String(stepUp.retryAfterSec))
+      return c.json({ error: stepUp.error }, stepUp.status)
     }
     const secret = `dhp_${randomBytes(32).toString('base64url')}`
     const record = await store.createApiToken({
@@ -1485,6 +1530,15 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
   })
 
   api.delete('/privacy/account', async (c) => {
+    if (c.var.authKind !== 'session') return c.json({ error: 'session_auth_required' }, 403)
+    const body = await readJsonBody(c)
+    const currentPassword = typeof body?.currentPassword === 'string' ? body.currentPassword : ''
+    const mfaCode = typeof body?.mfaCode === 'string' ? body.mfaCode.trim() : ''
+    const stepUp = await verifySensitiveAction(c.var.userId, currentPassword, mfaCode, 'account_erasure')
+    if (!stepUp.ok) {
+      if ('retryAfterSec' in stepUp) c.header('Retry-After', String(stepUp.retryAfterSec))
+      return c.json({ error: stepUp.error }, stepUp.status)
+    }
     const userId = c.var.userId
     const erased = await store.eraseUserAccount(
       userId,
@@ -1496,7 +1550,7 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
   })
 
   api.post('/privacy/purge-expired', async (c) => {
-    const count = await store.purgeExpiredEvents(new Date(nowMs()).toISOString())
+    const count = await store.purgeExpiredEventsForOwner(c.var.userId, new Date(nowMs()).toISOString())
     return c.json({ purgedCount: count })
   })
 
@@ -1605,6 +1659,24 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
       const check = validateTargetUrlSyntax(body.targetUrl.trim(), config.urlPolicy)
       if (!check.ok) return c.json({ error: check.reason }, 400)
       patch.targetUrl = body.targetUrl.trim()
+    }
+    if (body.targetSecret !== undefined) {
+      if (body.targetSecret !== null && typeof body.targetSecret !== 'string') {
+        return c.json({ error: 'invalid_target_secret' }, 400)
+      }
+      if (typeof body.targetSecret === 'string' && body.targetSecret.length > 4096) {
+        return c.json({ error: 'invalid_target_secret' }, 400)
+      }
+      patch.targetSecretEncrypted = typeof body.targetSecret === 'string' && body.targetSecret
+        ? encryptSecret(body.targetSecret, masterKey)
+        : null
+    }
+    if (body.retentionDays !== undefined) {
+      if (typeof body.retentionDays !== 'number' || !Number.isInteger(body.retentionDays) ||
+          body.retentionDays < 1 || body.retentionDays > 365) {
+        return c.json({ error: 'invalid_retention_days' }, 400)
+      }
+      patch.retentionDays = body.retentionDays
     }
     if (body.goldenSchema !== undefined) {
       if (body.goldenSchema === null) {
@@ -1915,6 +1987,21 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
       resourceId: updated.id,
     })
     return c.json({ rule: updated })
+  })
+
+  api.post('/rules/:id/revoke', async (c) => {
+    const rule = await store.findHealingRuleForOwner(c.req.param('id'), c.var.userId)
+    if (!rule) return c.json({ error: 'not_found' }, 404)
+    if (rule.status !== 'approved') return c.json({ error: 'rule_not_approved' }, 409)
+    const revoked = await store.revokeHealingRule(rule.id, c.var.userId)
+    if (!revoked) return c.json({ error: 'rule_not_approved' }, 409)
+    await store.recordAudit({
+      userRef: sha256Hex(c.var.userId),
+      action: 'rule.revoked',
+      resourceType: 'healing_rule',
+      resourceId: revoked.id,
+    })
+    return c.json({ rule: revoked })
   })
 
   app.route('/api', api)

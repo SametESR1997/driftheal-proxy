@@ -1,6 +1,6 @@
 # Architecture and Security Boundaries
 
-This document describes the code in v0.7.0. It does not describe roadmap items as implemented features. Future workspace, role, backup/restore, and config-as-code work remains outside this release.
+This document describes the code in v0.7.1. It does not describe roadmap items as implemented features. Future workspace, role, backup/restore, and config-as-code work remains outside this release.
 
 ## System overview
 
@@ -40,7 +40,7 @@ The same-origin API is under `/api`. Main route families are:
 | API tokens | Create, list, revoke scoped `dhp_` tokens |
 | Endpoints | List/read/create/update/delete; infer Golden Schema |
 | Events | Filter/search/list/detail/attempts; single and batch replay |
-| Rules | List, test, approve, reject |
+| Rules | List, test, approve, reject, revoke approved rules |
 | Webhooks | `/w/:endpointId` provider ingress and `/webhooks/telegram` callbacks |
 | Health/ops | `/health`, `/ready`, optional authenticated `/metrics` |
 
@@ -50,7 +50,7 @@ The product UI and Telegram drift messages support `en`, `de`, `pt-BR`, `ja`, `f
 
 ## CLI and tunnel boundaries
 
-The repository contains a private server/web app and a separately buildable `packages/cli` package named `driftheal-cli`. The CLI supports account token login/logout/whoami, endpoints, events, rules, schema inference/validation, and tunnel open.
+The repository contains a private server/web app and a separately buildable `packages/cli` package named `driftheal-cli`. The CLI supports account token login/logout/whoami, endpoints, events, rules (including revocation of approved rules), schema inference/validation, and tunnel open.
 
 A tunnel requires a token with `tunnels:open` and a WSS connection to the user's own public DriftHeal service. The public API never opens a direct connection to a private network destination. The CLI only accepts an explicitly supplied loopback host (`localhost`, `127.0.0.1`, or `::1`) and does not accept a target URL from an event payload. Tunnel messages are bounded, authenticated, tied to the endpoint owner, and use the normal durable queue, lease, retry, and attempt log.
 
@@ -72,13 +72,14 @@ Migrations are ordered and idempotent. Docker runs them before starting the API;
 | `010_api_tokens.sql` | Scoped token digests, expiry, last use, and revocation |
 | `011_totp_sessions.sql` | Encrypted TOTP state, single-use recovery codes, session IDs/device labels/last-seen |
 | `012_cli_tunnels.sql` | HTTP vs CLI tunnel target kind and tunnel index |
+| `013_revoked_healing_rules.sql` | Allows the owner to revoke an approved healing rule |
 
-The application data model is currently single-owner per account. The workspace, membership, role, environment, and config-as-code model is a v1.0 roadmap item and is not part of v0.7.0.
+The application data model is currently single-owner per account. The workspace, membership, role, environment, and config-as-code model is a v1.0 roadmap item and is not part of v0.7.1.
 
 ## Resource and failure model
 
 - PostgreSQL owns durable queue state; transient worker ownership uses expiring leases and fencing generations.
-- Worker event failures are isolated per event. Expired leases are recovered at startup and on an optional idle interval.
+- Worker event failures are isolated per event. Endpoint groups are bounded to four concurrent destinations by default, with ordered single-event processing within each endpoint. Expired leases are recovered at startup and on an optional idle interval. Event decryption failures are dead-lettered independently so one corrupt payload cannot stall the claimed batch.
 - Database pool limits, worker counts, body limits, timeouts, queue depth, and response caps constrain normal resource use. See [Security Controls](security/security-controls.md) for current numeric defaults and limits.
 - A request error is handled by Hono's request-level error handler and logged with a request ID and sanitized code. Process-level crash recovery depends on Node.js and the deployment supervisor; a complete last-resort process handler is not claimed in the ASVS matrix.
 - Rate limits are local to a process. If multiple app instances are deployed, rate-limit state is not shared.
@@ -87,7 +88,7 @@ The application data model is currently single-owner per account. The workspace,
 
 - Provider signatures are checked before JSON parsing. Incoming provider credentials are never forwarded.
 - SSRF filtering and DNS pinning apply to outbound webhook delivery. Redirects are disabled.
-- Payload and endpoint-secret encryption uses AES-256-GCM; key rotation uses the current and previous master-key variables.
+- Payload, endpoint-secret, and TOTP-seed encryption uses AES-256-GCM; the rotation command re-encrypts all three with the active key and verify-only checks every stored encrypted field before the previous key can be removed.
 - Event views, logs, Telegram messages, and optional AI prompts use masked data. Raw payloads and credentials are not intentionally logged.
 - Static serving is limited to files beneath the built public root and to an extension allowlist. Missing asset paths, hidden paths, and API/webhook/tunnel paths never return the PWA index.
 - Production browser security headers, CSP reporting, same-origin response policy, and no-store API responses are covered by `src/app.test.ts` and `src/web/static.test.ts`.

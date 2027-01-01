@@ -9,13 +9,8 @@ import {
   isEncryptedWithActiveKey,
   parsePreviousMasterKeys,
 } from '../crypto/payload.ts'
-import {
-  decryptSecret,
-  decryptSecretWithKeyRing,
-  encryptSecret,
-  parseMasterKey,
-  sha256Hex,
-} from '../crypto/secrets.ts'
+import { parseMasterKey, sha256Hex } from '../crypto/secrets.ts'
+import { rotateStoredSecrets, verifyStoredSecrets } from './secret-rotation.ts'
 import { normalizeDatabaseUrl } from './config.ts'
 
 const args = new Set(process.argv.slice(2))
@@ -61,6 +56,9 @@ async function main() {
         }
         try {
           if (row.raw_body_encrypted) {
+            if (!isEncryptedWithActiveKey(String(row.raw_body_encrypted), keyRing)) {
+              throw new Error('payload_not_encrypted_with_active_key')
+            }
             const bytes = decryptPayloadBytes(
               String(row.raw_body_encrypted),
               { eventId, ownerId, kind: 'raw_body' },
@@ -71,6 +69,9 @@ async function main() {
             }
           }
           if (row.transformed_body_encrypted) {
+            if (!isEncryptedWithActiveKey(String(row.transformed_body_encrypted), keyRing)) {
+              throw new Error('payload_not_encrypted_with_active_key')
+            }
             decryptPayloadJson(
               String(row.transformed_body_encrypted),
               { eventId, ownerId, kind: 'transformed_body' },
@@ -84,6 +85,12 @@ async function main() {
             `Verification failed for event ${eventId}: ${err instanceof Error ? err.message : 'decrypt_error'}`,
           )
         }
+      }
+      const secretVerification = await verifyStoredSecrets(client, activeKey)
+      verified += secretVerification.verified
+      failed += secretVerification.failures.length
+      for (const item of secretVerification.failures) {
+        console.error(`Verification failed for ${item.table} record ${item.id} field ${item.column}: not encrypted with active key`)
       }
       console.log(`Verification complete: verified=${verified} failed=${failed}`)
       if (failed > 0) process.exitCode = 1
@@ -244,81 +251,32 @@ async function main() {
       client.release()
     }
 
-    // Re-encrypt endpoint auth configs and target secrets under the active master key.
+    // Re-encrypt endpoint credentials and both active/pending TOTP seeds.
     if (failed === 0) {
-      const epClient = await pool.connect()
+      const secretClient = await pool.connect()
       try {
-        await epClient.query('BEGIN')
-        const { rows: epRows } = await epClient.query(
-          `SELECT id, auth_config_encrypted, target_secret_encrypted
-           FROM endpoints
-           WHERE auth_config_encrypted IS NOT NULL OR target_secret_encrypted IS NOT NULL
-           FOR UPDATE SKIP LOCKED`,
-        )
-        for (const ep of epRows) {
-          const epId = String(ep.id)
-          let changed = false
-          let nextAuth = ep.auth_config_encrypted as string | null
-          let nextTarget = ep.target_secret_encrypted as string | null
-
-          if (nextAuth) {
-            let readableWithActive = true
-            try {
-              decryptSecret(nextAuth, activeKey)
-            } catch {
-              readableWithActive = false
-            }
-            if (!readableWithActive) {
-              const plain = decryptSecretWithKeyRing(nextAuth, activeKey, previousKeys)
-              const reEnc = encryptSecret(plain, activeKey)
-              assert.equal(decryptSecret(reEnc, activeKey), plain)
-              nextAuth = reEnc
-              changed = true
-            }
+        await secretClient.query('BEGIN')
+        const secretResult = await rotateStoredSecrets(secretClient, activeKey, previousKeys, dryRun)
+        rotated += secretResult.rotated
+        if (secretResult.failures.length > 0) {
+          failed += secretResult.failures.length
+          for (const item of secretResult.failures) {
+            console.error(`Secret rotation failed for ${item.table} record ${item.id} field ${item.column}`)
           }
-          if (nextTarget) {
-            let readableWithActive = true
-            try {
-              decryptSecret(nextTarget, activeKey)
-            } catch {
-              readableWithActive = false
-            }
-            if (!readableWithActive) {
-              const plain = decryptSecretWithKeyRing(nextTarget, activeKey, previousKeys)
-              const reEnc = encryptSecret(plain, activeKey)
-              assert.equal(decryptSecret(reEnc, activeKey), plain)
-              nextTarget = reEnc
-              changed = true
-            }
-          }
-          if (changed) {
-            if (!dryRun) {
-              await epClient.query(
-                `UPDATE endpoints
-                 SET auth_config_encrypted = $2,
-                     target_secret_encrypted = $3,
-                     updated_at = now()
-                 WHERE id = $1`,
-                [epId, nextAuth, nextTarget],
-              )
-            }
-            rotated += 1
-          }
+          throw new Error('stored_secret_rotation_failed')
         }
         if (dryRun) {
-          await epClient.query('ROLLBACK')
+          await secretClient.query('ROLLBACK')
         } else {
-          await epClient.query('COMMIT')
+          await secretClient.query('COMMIT')
         }
       } catch (err) {
-        await epClient.query('ROLLBACK')
-        failed += 1
-        console.error(
-          `Endpoint secret rotation failed: ${err instanceof Error ? err.message : 'rotate_error'}`,
-        )
+        await secretClient.query('ROLLBACK')
+        if (failed === 0) failed += 1
+        console.error(`Stored secret rotation failed: ${err instanceof Error ? err.message : 'rotate_error'}`)
         process.exitCode = 1
       } finally {
-        epClient.release()
+        secretClient.release()
       }
     }
   }

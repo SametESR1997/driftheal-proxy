@@ -34,6 +34,7 @@ if (maintenanceMode) {
     masterKey: generateMasterKey(),
     secureCookies: isProd,
     trustProxy: process.env.TRUST_PROXY === '1',
+    supportEmail: process.env.MAIL_SUPPORT_EMAIL?.trim() || undefined,
     logger,
     maintenanceMode: true,
   })
@@ -239,6 +240,7 @@ if (maintenanceMode) {
     telegram,
     turnstile,
     sendPasswordResetEmail,
+    supportEmail: process.env.MAIL_SUPPORT_EMAIL?.trim() || undefined,
     metricsToken,
     metrics: defaultMetrics,
     logger,

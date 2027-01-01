@@ -80,6 +80,15 @@ export function decryptSecretWithKeyRing(
   throw lastError instanceof Error ? lastError : new Error('Secret decryption failed')
 }
 
+export function isSecretEncryptedWithKey(encoded: string, key: Buffer): boolean {
+  try {
+    decryptSecret(encoded, key)
+    return true
+  } catch {
+    return false
+  }
+}
+
 export function sha256Hex(value: string | Uint8Array): string {
   return createHash('sha256').update(value).digest('hex')
 }

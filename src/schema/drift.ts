@@ -142,13 +142,32 @@ function shapeOf(value: unknown, depth = 0): unknown {
   return type === 'integer' ? 'number' : type
 }
 
-export function schemaFingerprint(payload: unknown): string {
-  return createHash('sha256').update(JSON.stringify(shapeOf(payload))).digest('hex').slice(0, 24)
+function stableSchemaValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(stableSchemaValue)
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([key, child]) => [key, stableSchemaValue(child)]),
+    )
+  }
+  return value
+}
+
+export function schemaFingerprint(payload: unknown, goldenSchema?: JsonSchema | null): string {
+  const payloadShape = shapeOf(payload)
+  const fingerprintInput = goldenSchema
+    ? { schema: stableSchemaValue(goldenSchema), payloadShape }
+    : payloadShape
+  return createHash('sha256').update(JSON.stringify(fingerprintInput)).digest('hex').slice(0, 24)
 }
 
 function mergeSchemas(schemas: JsonSchema[]): JsonSchema {
   if (schemas.length === 0) return { type: 'object' }
   if (schemas.length === 1) return schemas[0]
+  // A depth-truncated schema is unconstrained. Keep it as `{}` instead of
+  // turning its missing `type` into the invalid JSON Schema type "undefined".
+  if (schemas.some((schema) => Object.keys(schema).length === 0)) return {}
 
   const allObjects = schemas.every((s) => s.type === 'object')
   if (allObjects) {
@@ -290,7 +309,7 @@ export function validateAgainstGoldenSchema(
   schema: JsonSchema,
   payload: unknown,
 ): ValidationOutcome {
-  const fingerprint = schemaFingerprint(payload)
+  const fingerprint = schemaFingerprint(payload, schema)
   const validate = getCompiledValidator(schema)
   const valid = Boolean(validate(payload))
   return {
