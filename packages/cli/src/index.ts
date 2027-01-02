@@ -17,6 +17,8 @@ function resolveLocale(explicit?: string): Locale {
   return localeAliases[normalized] || localeAliases[normalized.slice(0, 2)] || 'en'
 }
 
+const EVENT_FILTER_OPTIONS = new Set(['--status', '--endpointId', '--limit', '--provider', '--q', '--from', '--to', '--cursor'])
+
 function parseOptions(args: string[]): Options {
   const params: string[] = []
   let apiUrl: string | undefined
@@ -35,10 +37,27 @@ function parseOptions(args: string[]): Options {
       else if (arg === '--data') data = value
       else if (arg === '--target') target = value
       else langArg = value
+    } else if (EVENT_FILTER_OPTIONS.has(arg)) {
+      const value = args[++i]
+      if (!value) throw new Error(`missing_value:${arg}`)
+      params.push(arg, value)
     } else if (arg.startsWith('--')) throw new Error(`unknown_option:${arg}`)
     else params.push(arg)
   }
   return { json, lang: resolveLocale(langArg), apiUrl, data, target, params }
+}
+
+function resolveOverrideApiUrl(config: Config, override?: string): Config {
+  if (!override) return config
+  const nextUrl = validateApiUrl(override)
+  const storedOrigin = new URL(config.apiUrl).origin
+  const nextOrigin = new URL(nextUrl).origin
+  if (nextOrigin !== storedOrigin) {
+    const envToken = process.env.DRIFTHEAL_API_TOKEN?.trim()
+    if (!envToken) throw new Error('api_url_origin_mismatch')
+    return { apiUrl: nextUrl, token: envToken }
+  }
+  return { ...config, apiUrl: nextUrl }
 }
 
 async function loadConfig(): Promise<Config | null> {
@@ -163,9 +182,9 @@ async function run(): Promise<void> {
     return
   }
   if (group === 'tunnel' && action === 'open') {
-    const config = await loadConfig()
-    if (!config) throw new Error('not_logged_in')
-    if (options.apiUrl) config.apiUrl = validateApiUrl(options.apiUrl)
+    const loaded = await loadConfig()
+    if (!loaded) throw new Error('not_logged_in')
+    const config = resolveOverrideApiUrl(loaded, options.apiUrl)
     if (!options.target) throw new Error('tunnel_target_required')
     await runTunnel(config, rest[0] || '', options.target, {
       connected: message(locale, 'tunnelConnected'),
@@ -184,9 +203,9 @@ async function run(): Promise<void> {
     if (!valid) process.exitCode = 1
     return
   }
-  const config = await loadConfig()
-  if (!config) throw new Error('not_logged_in')
-  if (options.apiUrl) config.apiUrl = validateApiUrl(options.apiUrl)
+  const loaded = await loadConfig()
+  if (!loaded) throw new Error('not_logged_in')
+  const config = resolveOverrideApiUrl(loaded, options.apiUrl)
   if (group === 'auth' && action === 'whoami') {
     output(await api(config, 'GET', '/auth/me'), options.json)
     return

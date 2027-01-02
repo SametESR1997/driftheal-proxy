@@ -1477,11 +1477,34 @@ export class PostgresStore implements DriftHealStore {
        SET raw_body = NULL, raw_body_encrypted = NULL,
            transformed_body = NULL, transformed_body_encrypted = NULL,
            safe_headers = '{}'::jsonb, idempotency_key = NULL,
+           content_type = NULL, heal_decision = NULL,
            drift_summary = NULL, status = 'erased', next_attempt_at = NULL,
            lease_expires_at = NULL, lease_owner = NULL,
            erased_at = $1::timestamptz
        WHERE status <> 'erased' AND expires_at <= $1::timestamptz`,
       [nowIso],
+    )
+    // Hard-delete rows that have remained erased past the 30-day grace window, plus expired reset codes and old audit logs.
+    const graceCutoff = new Date(Date.parse(nowIso) - 30 * 86_400_000).toISOString()
+    const auditCutoff = new Date(Date.parse(nowIso) - 365 * 86_400_000).toISOString()
+    await this.pool.query(
+      `DELETE FROM delivery_attempts
+       WHERE event_id IN (
+         SELECT id FROM webhook_events WHERE status = 'erased' AND erased_at <= $1::timestamptz
+       )`,
+      [graceCutoff],
+    )
+    await this.pool.query(
+      `DELETE FROM webhook_events WHERE status = 'erased' AND erased_at <= $1::timestamptz`,
+      [graceCutoff],
+    )
+    await this.pool.query(
+      `DELETE FROM password_reset_codes WHERE expires_at <= $1::timestamptz`,
+      [nowIso],
+    )
+    await this.pool.query(
+      `DELETE FROM audit_logs WHERE created_at <= $1::timestamptz`,
+      [auditCutoff],
     )
     return res.rowCount ?? 0
   }
@@ -1492,6 +1515,7 @@ export class PostgresStore implements DriftHealStore {
        SET raw_body = NULL, raw_body_encrypted = NULL,
            transformed_body = NULL, transformed_body_encrypted = NULL,
            safe_headers = '{}'::jsonb, idempotency_key = NULL,
+           content_type = NULL, heal_decision = NULL,
            drift_summary = NULL, status = 'erased', next_attempt_at = NULL,
            lease_expires_at = NULL, lease_owner = NULL,
            erased_at = $2::timestamptz
@@ -1546,6 +1570,7 @@ export class PostgresStore implements DriftHealStore {
          SET raw_body = NULL, raw_body_encrypted = NULL,
              transformed_body = NULL, transformed_body_encrypted = NULL,
              safe_headers = '{}'::jsonb, idempotency_key = NULL,
+             content_type = NULL, heal_decision = NULL,
              drift_summary = NULL, status = 'erased', next_attempt_at = NULL,
              lease_expires_at = NULL, lease_owner = NULL,
              erased_at = $2::timestamptz

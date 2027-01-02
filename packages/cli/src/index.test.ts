@@ -113,6 +113,19 @@ describe('driftheal CLI commands and exit codes', () => {
       assert.equal(list.code, 0, list.stderr)
       assert.equal((await stat(configPath)).mode & 0o777, 0o600)
 
+      // Documented events list filters must be forwarded in query string.
+      const filteredEvents = await runCli(['events', 'list', '--status', 'dlq', '--limit', '10', '--json'], baseEnv)
+      assert.equal(filteredEvents.code, 0, filteredEvents.stderr)
+      const eventsReq = requests.find((req) => req.url.startsWith('/api/events?'))
+      assert.ok(eventsReq, 'expected filtered /api/events query request')
+      assert.match(eventsReq.url, /status=dlq/)
+      assert.match(eventsReq.url, /limit=10/)
+
+      // Reject sending stored token to a different origin via --api-url override.
+      const mismatch = await runCli(['auth', 'whoami', '--api-url', 'https://attacker.example'], baseEnv)
+      assert.equal(mismatch.code, 2)
+      assert.match(mismatch.stderr, /api_url_origin_mismatch/)
+
       // requireId rejects missing or invalid IDs -> exit 2
       const missingId = await runCli(['endpoints', 'get'], baseEnv)
       assert.equal(missingId.code, 2)

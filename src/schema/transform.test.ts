@@ -2,8 +2,10 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import {
   __getCompiledSchemaCacheSizeForTest,
+  MAX_DRIFT_ERRORS,
   MAX_SCHEMA_BYTES,
   MAX_SCHEMA_DEPTH,
+  MAX_SCHEMA_REFS,
   inferGoldenSchema,
   isValidJsonSchema,
   suggestSimpleRenameRule,
@@ -146,5 +148,44 @@ describe('safe JSONata runner', () => {
     })
     assert.equal(tooLong.ok, false)
     if (!tooLong.ok) assert.equal(tooLong.reason, 'expression_too_long')
+
+    for (const bypassed of [
+      '$eval/*c*/("1+1")',
+      '$map /*c*/ ([1], $string)',
+      '"1+1" ~> $eval',
+      '"$map([1,2], $string)" ~> $eval',
+    ]) {
+      const res = await runSafeJsonataTransform({
+        expression: bypassed,
+        payload: { id: '1' },
+        goldenSchema: schema,
+      })
+      assert.equal(res.ok, false, `expected ${bypassed} to be rejected`)
+      if (!res.ok) assert.equal(res.reason, 'forbidden_expression')
+    }
+  })
+
+  it('caps drift error summaries and rejects schemas exceeding $ref limit', () => {
+    const strictSchema = {
+      type: 'object',
+      additionalProperties: false,
+      properties: { id: { type: 'string' } },
+      required: ['id'],
+    }
+    const manyExtras: Record<string, number> = { id: 1 as unknown as number }
+    for (let i = 0; i < 120; i += 1) manyExtras[`extra_${i}`] = i
+    const outcome = validateAgainstGoldenSchema(strictSchema, manyExtras)
+    assert.equal(outcome.valid, false)
+    assert.equal(outcome.errors.length, MAX_DRIFT_ERRORS + 1)
+    assert.match(String(outcome.errors.at(-1)?.expected ?? ''), /more$/)
+
+    const refDefs: Record<string, unknown> = {}
+    const refs = Array.from({ length: MAX_SCHEMA_REFS + 2 }, (_, i) => {
+      refDefs[`d${i}`] = { type: 'string' }
+      return { $ref: `#/$defs/d${i}` }
+    })
+    const refCheck = validateGoldenSchema({ $defs: refDefs, anyOf: refs })
+    assert.equal(refCheck.ok, false)
+    if (!refCheck.ok) assert.equal(refCheck.reason, 'schema_too_many_refs')
   })
 })

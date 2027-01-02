@@ -19,6 +19,8 @@ export interface ValidationOutcome {
 
 export const MAX_SCHEMA_BYTES = 64 * 1024
 export const MAX_SCHEMA_DEPTH = 32
+export const MAX_SCHEMA_REFS = 32
+export const MAX_DRIFT_ERRORS = 50
 const MAX_SCHEMA_CACHE_SIZE = 200
 const compiledSchemaCache = new Map<string, ValidateFunction>()
 
@@ -82,10 +84,36 @@ function exceedsMaxDepth(value: unknown, maxDepth: number, depth = 0, seen = new
   }
 }
 
+function countSchemaRefs(value: unknown, maxRefs: number, seen = new WeakSet<object>()): number {
+  if (!value || typeof value !== 'object' || seen.has(value)) return 0
+  seen.add(value)
+  try {
+    if (Array.isArray(value)) {
+      let total = 0
+      for (const item of value) {
+        total += countSchemaRefs(item, maxRefs - total, seen)
+        if (total > maxRefs) return total
+      }
+      return total
+    }
+    const record = value as Record<string, unknown>
+    let total = Object.hasOwn(record, '$ref') ? 1 : 0
+    if (total > maxRefs) return total
+    for (const child of Object.values(record)) {
+      total += countSchemaRefs(child, maxRefs - total, seen)
+      if (total > maxRefs) return total
+    }
+    return total
+  } finally {
+    seen.delete(value)
+  }
+}
+
 export type SchemaValidationErrorCode =
   | 'invalid_golden_schema'
   | 'schema_too_large'
   | 'schema_too_deep'
+  | 'schema_too_many_refs'
   | 'schema_regex_keywords_not_supported'
 
 function canonicalJson(value: unknown, seen = new WeakSet<object>()): string {
@@ -127,6 +155,9 @@ export function validateJsonSchemaInput(
   }
   if (Buffer.byteLength(serialized, 'utf8') > MAX_SCHEMA_BYTES) {
     return { ok: false, reason: 'schema_too_large' }
+  }
+  if (countSchemaRefs(schema, MAX_SCHEMA_REFS) > MAX_SCHEMA_REFS) {
+    return { ok: false, reason: 'schema_too_many_refs' }
   }
   if (containsUnsafeRegexKeyword(schema)) {
     return { ok: false, reason: 'schema_regex_keywords_not_supported' }
@@ -327,6 +358,7 @@ export function validateGoldenSchema(
     if (
       code === 'schema_too_large' ||
       code === 'schema_too_deep' ||
+      code === 'schema_too_many_refs' ||
       code === 'schema_regex_keywords_not_supported'
     ) {
       return { ok: false, reason: code }
@@ -339,12 +371,17 @@ export function isValidJsonSchema(schema: unknown): schema is JsonSchema {
   return validateGoldenSchema(schema).ok
 }
 
+function escapeJsonPointer(segment: string): string {
+  return segment.replace(/~/g, '~0').replace(/\//g, '~1')
+}
+
 function mapAjvErrors(errors: ErrorObject[] | null | undefined): DriftFieldChange[] {
   if (!errors || errors.length === 0) return []
-  return errors.map((err) => {
+  const slice = errors.slice(0, MAX_DRIFT_ERRORS)
+  const mapped: DriftFieldChange[] = slice.map((err) => {
     const basePath = err.instancePath || '/'
     if (err.keyword === 'required') {
-      const missingProp = String((err.params as { missingProperty?: string }).missingProperty ?? '')
+      const missingProp = escapeJsonPointer(String((err.params as { missingProperty?: string }).missingProperty ?? ''))
       return {
         path: basePath === '/' ? `/${missingProp}` : `${basePath}/${missingProp}`,
         kind: 'missing_required',
@@ -353,7 +390,7 @@ function mapAjvErrors(errors: ErrorObject[] | null | undefined): DriftFieldChang
       }
     }
     if (err.keyword === 'additionalProperties') {
-      const extraProp = String((err.params as { additionalProperty?: string }).additionalProperty ?? '')
+      const extraProp = escapeJsonPointer(String((err.params as { additionalProperty?: string }).additionalProperty ?? ''))
       return {
         path: basePath === '/' ? `/${extraProp}` : `${basePath}/${extraProp}`,
         kind: 'additional_property',
@@ -362,10 +399,13 @@ function mapAjvErrors(errors: ErrorObject[] | null | undefined): DriftFieldChang
       }
     }
     if (err.keyword === 'type') {
+      const expectedType = (err.params as { type?: string | string[] }).type
       return {
         path: basePath,
         kind: 'type_mismatch',
-        expected: String((err.params as { type?: string }).type ?? 'unknown'),
+        expected: Array.isArray(expectedType)
+          ? expectedType.join('|')
+          : String(expectedType ?? 'unknown'),
       }
     }
     return {
@@ -374,6 +414,15 @@ function mapAjvErrors(errors: ErrorObject[] | null | undefined): DriftFieldChang
       expected: err.keyword,
     }
   })
+  const remaining = errors.length - slice.length
+  if (remaining > 0) {
+    mapped.push({
+      path: '/',
+      kind: 'schema_error',
+      expected: `${remaining} more`,
+    })
+  }
+  return mapped
 }
 
 export function validateAgainstGoldenSchema(
@@ -404,8 +453,8 @@ export function suggestSimpleRenameRule(
   const incoming = payload as Record<string, unknown>
   const expectedKeys = Object.keys(properties)
   const incomingKeys = Object.keys(incoming)
-  const missing = required.filter((k) => !(k in incoming))
-  const extra = incomingKeys.filter((k) => !(k in properties))
+  const missing = required.filter((k) => !Object.hasOwn(incoming, k))
+  const extra = incomingKeys.filter((k) => !Object.hasOwn(properties, k))
 
   if (missing.length === 0 && extra.length === 0) return null
 
@@ -414,7 +463,7 @@ export function suggestSimpleRenameRule(
   const usedExtras = new Set<string>()
 
   for (const key of expectedKeys) {
-    if (key in incoming) {
+    if (Object.hasOwn(incoming, key)) {
       mapping[key] = safeFieldRef(key)
       continue
     }
@@ -484,8 +533,8 @@ export function evaluateDeterministicAutoHeal(
   const expectedKeys = Object.keys(properties)
   const incomingKeys = Object.keys(incoming)
   const required = (schema.required as string[] | undefined) ?? []
-  const extra = incomingKeys.filter((k) => !(k in properties))
-  const missingExpected = expectedKeys.filter((k) => !(k in incoming))
+  const extra = incomingKeys.filter((k) => !Object.hasOwn(properties, k))
+  const missingExpected = expectedKeys.filter((k) => !Object.hasOwn(incoming, k))
 
   if (extra.length === 0 && missingExpected.length === 0) {
     return { eligible: false, reason: 'not_a_field_rename', checks }
@@ -513,7 +562,7 @@ export function evaluateDeterministicAutoHeal(
   const matchedExtras = new Set<string>()
 
   for (const expectedKey of expectedKeys) {
-    if (expectedKey in incoming) {
+    if (Object.hasOwn(incoming, expectedKey)) {
       if (!schemaAllowsValueType(properties[expectedKey], incoming[expectedKey])) {
         return {
           eligible: false,

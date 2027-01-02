@@ -14,13 +14,7 @@
   </head>
   <body>
     <div id="root"></div>
-    <script>
-      try {
-        const theme = localStorage.getItem('driftheal-theme') === 'light' ? 'light' : 'dark';
-        document.documentElement.dataset.theme = theme;
-        if (theme === 'light') document.querySelector('meta[name="theme-color"]').content = '#eef5fa';
-      } catch {}
-    </script>
+    <script src="/theme-init.js"></script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

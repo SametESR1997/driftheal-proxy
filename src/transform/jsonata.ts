@@ -1,3 +1,4 @@
+import jsonata from 'jsonata'
 import { validateAgainstGoldenSchema, type JsonSchema } from '../schema/drift.ts'
 import { JsonataWorkerPool, getConfiguredJsonataWorkerPoolSize } from './jsonata-pool.ts'
 
@@ -5,8 +6,52 @@ export const MAX_JSONATA_EXPRESSION_LENGTH = 2048
 export const MAX_JSONATA_INPUT_BYTES = 512 * 1024
 export const DEFAULT_JSONATA_TIMEOUT_MS = 150
 export const DEFAULT_JSONATA_MEMORY_MB = 32
+const MAX_JSONATA_AST_NODES = 1024
 
-const FORBIDDEN_TOKEN_RE = /\$(?:eval|function|sift|reduce|map|each|single|assert|error)\s*\(/i
+const FORBIDDEN_FUNCTIONS = new Set([
+  'eval',
+  'function',
+  'sift',
+  'reduce',
+  'map',
+  'each',
+  'single',
+  'assert',
+  'error',
+])
+
+function containsForbiddenAstReference(expression: string): boolean {
+  let ast: unknown
+  try {
+    ast = jsonata(expression).ast()
+  } catch {
+    // Syntax errors are handled safely during worker evaluation.
+    return false
+  }
+  const stack: unknown[] = [ast]
+  let visited = 0
+  while (stack.length > 0) {
+    if (++visited > MAX_JSONATA_AST_NODES) return true
+    const node = stack.pop()
+    if (!node || typeof node !== 'object') continue
+    if (Array.isArray(node)) {
+      for (const item of node) stack.push(item)
+      continue
+    }
+    const record = node as Record<string, unknown>
+    if (
+      record.type === 'variable' &&
+      typeof record.value === 'string' &&
+      FORBIDDEN_FUNCTIONS.has(record.value.toLowerCase())
+    ) {
+      return true
+    }
+    for (const value of Object.values(record)) {
+      if (value && typeof value === 'object') stack.push(value)
+    }
+  }
+  return false
+}
 
 let workerPool: JsonataWorkerPool | null = null
 
@@ -59,7 +104,7 @@ export async function runSafeJsonataTransform(
   if (!expression || expression.length > MAX_JSONATA_EXPRESSION_LENGTH) {
     return { ok: false, reason: 'expression_too_long' }
   }
-  if (FORBIDDEN_TOKEN_RE.test(expression)) {
+  if (containsForbiddenAstReference(expression)) {
     return { ok: false, reason: 'forbidden_expression' }
   }
 

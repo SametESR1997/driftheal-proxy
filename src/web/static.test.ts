@@ -19,6 +19,7 @@ describe('static web routes', () => {
       const asset = await app.request('/assets/app.js')
       assert.equal(asset.status, 200)
       assert.match(await asset.text(), /console\.log/)
+      assert.match(asset.headers.get('cache-control') ?? '', /immutable/)
 
       const navigation = await app.request('/settings/security', {
         headers: { accept: 'text/html' },
@@ -30,6 +31,8 @@ describe('static web routes', () => {
         const legalRes = await app.request(legalPath, { headers: { accept: 'text/html' } })
         assert.equal(legalRes.status, 200)
         assert.match(await legalRes.text(), /<title>shell<\/title>/)
+        const botRes = await app.request(legalPath)
+        assert.equal(botRes.status, 200)
       }
 
       const missingAsset = await app.request('/assets/missing.js', {

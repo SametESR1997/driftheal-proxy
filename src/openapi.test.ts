@@ -13,7 +13,7 @@ describe('OpenAPI specification parity', () => {
       paths: Record<string, Record<string, unknown>>
     }
     assert.equal(spec.openapi, '3.1.0')
-    assert.equal(spec.info.version, '0.7.2')
+    assert.equal(spec.info.version, '0.7.3')
 
     const app = createApp({ store: new MemoryStore(), masterKey: generateMasterKey() })
     const normalize = (path: string) => path.replace(/:([A-Za-z0-9_]+)/g, '{$1}')

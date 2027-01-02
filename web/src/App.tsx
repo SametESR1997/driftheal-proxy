@@ -1,4 +1,4 @@
-import { useActionState, useEffect, useId, useState, type FormEvent, type ReactNode } from 'react'
+import { useActionState, useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { GlassButton } from '@/components/liquid-glass/glass-button'
 import { GlassCard } from '@/components/liquid-glass/glass-card'
 import { Switch as LiquidGlassSwitch } from '@/components/liquid-glass/controls/Switch'
@@ -295,16 +295,23 @@ function AuthView({
 }) {
   const [mode, setMode] = useState<AuthMode>('login')
   const [publicConfig, setPublicConfig] = useState<AppPublicConfig>({
-    appVersion: '0.7.2',
+    appVersion: '0.7.3',
     legalVersion: LEGAL_VERSION,
     turnstileSiteKey: null,
     passwordResetEnabled: false,
     supportEmail: null,
   })
   const [turnstileToken, setTurnstileToken] = useState('')
+  const [turnstileFailed, setTurnstileFailed] = useState(false)
   const [turnstileResetKey, setTurnstileResetKey] = useState(0)
   const [resetEmail, setResetEmail] = useState('')
   const [loginEmail, setLoginEmail] = useState('')
+  const [authEmail, setAuthEmail] = useState('')
+  const [authName, setAuthName] = useState('')
+  const [authPassword, setAuthPassword] = useState('')
+  const [authConfirmPassword, setAuthConfirmPassword] = useState('')
+  const [authCode, setAuthCode] = useState('')
+  const [authMfaCode, setAuthMfaCode] = useState('')
   const [legalAccepted, setLegalAccepted] = useState(false)
   const [info, setInfo] = useState<string | null>(null)
   const [resendCount, setResendCount] = useState(0)
@@ -339,7 +346,12 @@ function AuthView({
     setResendError(null)
     setResendVerificationRequired(false)
     setLegalAccepted(false)
+    setAuthPassword('')
+    setAuthConfirmPassword('')
+    setAuthCode('')
+    setAuthMfaCode('')
     setTurnstileToken('')
+    setTurnstileFailed(false)
     setTurnstileResetKey((k) => k + 1)
   }
 
@@ -374,6 +386,7 @@ function AuthView({
           })
           if (res.status !== 'accepted') return 'ui.request_failed'
           setLoginEmail(email)
+          setAuthEmail(email)
           setInfo('ui.registration_accepted_sign_in_to_continue')
           switchMode('login', true)
           return null
@@ -394,6 +407,7 @@ function AuthView({
             turnstileToken: turnstileToken || undefined,
           })
           setResetEmail(email)
+          setAuthEmail(email)
           setResendCount(1)
           setInfo("ui.if_an_account_exists_for_that_email_a_6_digit_reset_code_has_been_sent")
           switchMode('reset', true)
@@ -486,7 +500,7 @@ function AuthView({
         {mode === 'register' ? (
           <div className="field">
             <label htmlFor={nameId}>{translate("ui.name")}</label>
-            <input id={nameId} name="name" required autoComplete="name" />
+            <input id={nameId} name="name" required autoComplete="name" value={authName} onChange={(e) => setAuthName(e.target.value)} />
           </div>
         ) : null}
 
@@ -498,8 +512,8 @@ function AuthView({
             type="email"
             required
             autoComplete="email"
-            defaultValue={mode === 'reset' ? resetEmail : mode === 'login' ? loginEmail : undefined}
-            key={mode === 'reset' ? `reset-${resetEmail}` : mode === 'login' ? `login-${loginEmail}` : mode}
+            value={authEmail || (mode === 'reset' ? resetEmail : mode === 'login' ? loginEmail : '')}
+            onChange={(e) => setAuthEmail(e.target.value)}
           />
         </div>
 
@@ -515,6 +529,8 @@ function AuthView({
               required
               autoComplete="one-time-code"
               placeholder={translate("ui.sample_verification_code")}
+              value={authCode}
+              onChange={(e) => setAuthCode(e.target.value)}
             />
           </div>
         ) : null}
@@ -532,6 +548,8 @@ function AuthView({
               maxLength={256}
               required
               autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
+              value={authPassword}
+              onChange={(e) => setAuthPassword(e.target.value)}
             />
             {mode !== 'login' ? <p className="muted">{translate("ui.password_requirements_hint")}</p> : null}
           </div>
@@ -540,7 +558,7 @@ function AuthView({
         {mode === 'login' ? (
           <div className="field">
             <label htmlFor={mfaCodeId}>{translate('ui.authenticator_or_recovery_code')}</label>
-            <input id={mfaCodeId} name="mfaCode" autoComplete="one-time-code" maxLength={28} />
+            <input id={mfaCodeId} name="mfaCode" autoComplete="one-time-code" maxLength={28} value={authMfaCode} onChange={(e) => setAuthMfaCode(e.target.value)} />
           </div>
         ) : null}
 
@@ -564,6 +582,8 @@ function AuthView({
               maxLength={256}
               required
               autoComplete="new-password"
+              value={authConfirmPassword}
+              onChange={(e) => setAuthConfirmPassword(e.target.value)}
             />
           </div>
         ) : null}
@@ -594,12 +614,30 @@ function AuthView({
         ) : null}
 
         {showTurnstile && publicConfig.turnstileSiteKey ? (
-          <TurnstileWidget
-            siteKey={publicConfig.turnstileSiteKey}
-            onToken={setTurnstileToken}
-            resetKey={turnstileResetKey}
-            theme={theme}
-          />
+          <>
+            <TurnstileWidget
+              siteKey={publicConfig.turnstileSiteKey}
+              onToken={setTurnstileToken}
+              onError={setTurnstileFailed}
+              resetKey={turnstileResetKey}
+              theme={theme}
+            />
+            {turnstileFailed ? (
+              <div className="notice error" role="alert">
+                <span>{translate('ui.turnstile_load_failed')}</span>{' '}
+                <button
+                  type="button"
+                  className="link-button"
+                  onClick={() => {
+                    setTurnstileFailed(false)
+                    setTurnstileResetKey((k) => k + 1)
+                  }}
+                >
+                  {translate('ui.retry_verification')}
+                </button>
+              </div>
+            ) : null}
+          </>
         ) : null}
 
         <div className="row">
@@ -801,7 +839,12 @@ function EndpointCard({
                 return
               }
               try {
-                await api.updateEndpointSettings(ep.id, targetUrlDraft, maskPathsDraft, driftPolicyDraft)
+                await api.updateEndpointSettings(
+                  ep.id,
+                  ep.targetKind === 'http' ? targetUrlDraft : undefined,
+                  maskPathsDraft,
+                  driftPolicyDraft,
+                )
                 setEditing(false)
                 await onChanged()
                 onMessage('ui.endpoint_settings_updated')
@@ -1103,7 +1146,10 @@ function EndpointsTab({
               <select
                 id="schema-ep"
                 value={selectedEndpointId || endpoints[0].id}
-                onChange={(e) => setSelectedEndpointId(e.target.value)}
+                onChange={(e) => {
+                  setSelectedEndpointId(e.target.value)
+                  setSuggestedSchema(null)
+                }}
               >
                 {endpoints.map((ep) => (
                   <option key={ep.id} value={ep.id}>
@@ -1205,7 +1251,7 @@ function EventCard({
         </details>
       ) : null}
       <div className="row" style={{ marginTop: 8 }}>
-        {ev.status !== 'erased' ? (
+        {ev.status === 'dlq' || ev.status === 'drift_detected' ? (
           <button type="button" className="secondary" onClick={() => void onReplay(ev.id)}>
             {translate("ui.replay")}</button>
         ) : null}
@@ -1853,7 +1899,7 @@ function SessionSecurityPanel() {
       <p className="muted">{translate('ui.totp_mfa_enabled')}</p>
       {notice ? <div className="notice" role="status">{notice.startsWith('ui.') ? translate(notice) : notice}</div> : null}
       {recoveryCodes ? <RecoveryCodes codes={recoveryCodes} /> : null}
-      <button type="button" className="secondary" disabled={pending} onClick={rotateCodes}>{translate('ui.rotate_recovery_codes')}</button>
+      <button type="button" className="secondary" disabled={pending || !password || !mfaCode} onClick={rotateCodes}>{translate('ui.rotate_recovery_codes')}</button>
       <h4>{translate('ui.active_sessions')}</h4>
       <p className="muted">{translate('ui.session_limit_note', { count: 10 })}</p>
       <div className="session-list">
@@ -1865,7 +1911,7 @@ function SessionSecurityPanel() {
               <small>{translate('ui.session_last_seen')} {formatDateTime(session.lastSeenAtIso)}</small>
               <small>{translate('ui.session_expires')} {formatDateTime(session.absoluteExpiryIso)}</small>
             </div>
-            {!session.current ? <button type="button" className="danger" disabled={pending} onClick={() => void runSensitive(async () => {
+            {!session.current ? <button type="button" className="danger" disabled={pending || !password || !mfaCode} onClick={() => void runSensitive(async () => {
               await api.revokeSession(session.id, { currentPassword: password, mfaCode })
               await refresh()
               setNotice('ui.session_revoked')
@@ -2087,39 +2133,52 @@ export function App() {
     }
   }, [user])
 
+  const loadingMoreRef = useRef(false)
+
   const refreshData = async (filterStatus = statusFilter, query = eventQuery) => {
-    const [epRes, evRes, ruleRes] = await Promise.all([
-      api.listEndpoints(),
-      api.listEvents({ status: filterStatus || undefined, query: query || undefined, limit: 50 }),
-      api.listRules(),
-    ])
-    setEndpoints(epRes.endpoints)
-    setEvents(evRes.events)
-    setEventsNextCursor(evRes.nextCursor)
-    setRules(ruleRes.rules)
+    try {
+      const [epRes, evRes, ruleRes] = await Promise.all([
+        api.listEndpoints(),
+        api.listEvents({ status: filterStatus || undefined, query: query || undefined, limit: 50 }),
+        api.listRules(),
+      ])
+      setEndpoints(epRes.endpoints)
+      setEvents(evRes.events)
+      setEventsNextCursor(evRes.nextCursor)
+      setRules(ruleRes.rules)
+    } catch {
+      setNotice({ text: translate('ui.request_failed'), isError: true })
+    }
   }
 
   const loadMoreEvents = async () => {
-    if (!eventsNextCursor) return
-    const page = await api.listEvents({
-      status: statusFilter || undefined,
-      query: eventQuery || undefined,
-      cursor: eventsNextCursor,
-      limit: 50,
-    })
-    setEvents((current) => [...current, ...page.events])
-    setEventsNextCursor(page.nextCursor)
+    if (!eventsNextCursor || loadingMoreRef.current) return
+    loadingMoreRef.current = true
+    try {
+      const page = await api.listEvents({
+        status: statusFilter || undefined,
+        query: eventQuery || undefined,
+        cursor: eventsNextCursor,
+        limit: 50,
+      })
+      setEvents((current) => [...current, ...page.events])
+      setEventsNextCursor(page.nextCursor)
+    } catch {
+      setNotice({ text: translate('ui.request_failed'), isError: true })
+    } finally {
+      loadingMoreRef.current = false
+    }
   }
 
   useEffect(() => {
     let cancelled = false
     api
       .me()
-      .then(async (res) => {
+      .then((res) => {
         if (cancelled) return
         setUser(res.user)
         setLocale(res.user.locale ?? readLocalePreference())
-        if (res.user.mfaEnabled) await refreshData()
+        if (res.user.mfaEnabled) void refreshData()
       })
       .catch(() => {
         if (!cancelled) setUser(null)
@@ -2156,7 +2215,7 @@ export function App() {
           </div>
           <h1>{translate("ui.driftheal")}</h1>
           <p className="muted">{translate("ui.loading_your_workspace")}</p>
-          <span className="loading-version">{translate("ui.version")} {" "}{translate("ui.0_7_2")}</span>
+          <span className="loading-version">{translate("ui.version")} {" "}{translate("ui.0_7_3")}</span>
         </section>
       </main>
     )
@@ -2286,15 +2345,23 @@ export function App() {
               try {
                 const res = await api.replayEvent(eventId)
                 await refreshData()
-                showMessage(translate("ui.replay_outcome_outcome", { outcome: translateEnum('replay_outcome', res.outcome) }))
+                const outcomeLabel = ['queued', 'not_found', 'erased', 'busy', 'not_replayable'].includes(res.outcome)
+                  ? translateEnum('replay_outcome', res.outcome)
+                  : translateEnum('event_status', res.outcome)
+                showMessage(translate("ui.replay_outcome_outcome", { outcome: outcomeLabel }))
               } catch {
                 showMessage('ui.replay_failed', true)
               }
             }}
             onReplayBatch={async (eventIds, dryRun) => {
-              const result = await api.replayBatch(eventIds, dryRun)
-              if (!dryRun) await refreshData()
-              return result
+              try {
+                const result = await api.replayBatch(eventIds, dryRun)
+                if (!dryRun) await refreshData()
+                return result
+              } catch {
+                showMessage('ui.replay_failed', true)
+                throw new Error('replay_failed')
+              }
             }}
           />
         ) : null}
@@ -2302,22 +2369,34 @@ export function App() {
           <RulesTab
             rules={rules}
             onApprove={async (id) => {
-              const res = await api.approveRule(id)
-              await refreshData()
-              const requeued = res.requeuedEvents ?? 0
-              showMessage(requeued > 0
-                ? translatePlural('ui.rule_approved_waiting_events', requeued)
-                : 'ui.rule_approved')
+              try {
+                const res = await api.approveRule(id)
+                await refreshData()
+                const requeued = res.requeuedEvents ?? 0
+                showMessage(requeued > 0
+                  ? translatePlural('ui.rule_approved_waiting_events', requeued)
+                  : 'ui.rule_approved')
+              } catch {
+                showMessage('ui.request_failed', true)
+              }
             }}
             onReject={async (id) => {
-              await api.rejectRule(id)
-              await refreshData()
-              showMessage('ui.rule_rejected')
+              try {
+                await api.rejectRule(id)
+                await refreshData()
+                showMessage('ui.rule_rejected')
+              } catch {
+                showMessage('ui.request_failed', true)
+              }
             }}
             onRevoke={async (id) => {
-              await api.revokeRule(id)
-              await refreshData()
-              showMessage('ui.rule_revoked')
+              try {
+                await api.revokeRule(id)
+                await refreshData()
+                showMessage('ui.rule_revoked')
+              } catch {
+                showMessage('ui.request_failed', true)
+              }
             }}
           />
         ) : null}

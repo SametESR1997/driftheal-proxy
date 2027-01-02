@@ -24,7 +24,10 @@ const pool = new pg.Pool({
 })
 const client = await pool.connect()
 
+const MIGRATION_ADVISORY_LOCK_KEY = 42_073_001
+
 try {
+  await client.query('SELECT pg_advisory_lock($1)', [MIGRATION_ADVISORY_LOCK_KEY])
   for (const file of migrationFiles) {
     const sql = await readFile(new URL(file, migrationsDir), 'utf8')
     await client.query('BEGIN')
@@ -40,10 +43,11 @@ try {
     `Applied idempotent migrations (${migrationFiles.join(', ')}) successfully (${connectionMode} connection)`,
   )
 } catch (err) {
-  await client.query('ROLLBACK')
+  await client.query('ROLLBACK').catch(() => {})
   console.error('Migration failed:', err instanceof Error ? err.message : 'unknown_error')
   process.exitCode = 1
 } finally {
+  await client.query('SELECT pg_advisory_unlock($1)', [MIGRATION_ADVISORY_LOCK_KEY]).catch(() => {})
   client.release()
   await pool.end()
 }

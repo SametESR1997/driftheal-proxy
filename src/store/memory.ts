@@ -881,6 +881,7 @@ export class MemoryStore implements DriftHealStore {
           transformedBody: null,
           safeHeaders: {},
           driftSummary: null,
+          healDecision: null,
           status: 'erased',
           nextAttemptAtIso: null,
           leaseExpiresAtIso: null,
@@ -904,6 +905,7 @@ export class MemoryStore implements DriftHealStore {
         transformedBody: null,
         safeHeaders: {},
         driftSummary: null,
+        healDecision: null,
         status: 'erased',
         nextAttemptAtIso: null,
         leaseExpiresAtIso: null,
@@ -911,6 +913,22 @@ export class MemoryStore implements DriftHealStore {
         erasedAtIso: nowIso,
       })
       erased += 1
+    }
+    for (const [codeId, code] of this.resetCodes.entries()) {
+      if (code.expiresAtIso <= nowIso) this.resetCodes.delete(codeId)
+    }
+    const graceCutoff = Date.parse(nowIso) - 30 * 86_400_000
+    for (const [id, ev] of this.events.entries()) {
+      if (ev.status === 'erased' && ev.erasedAtIso && Date.parse(ev.erasedAtIso) <= graceCutoff) {
+        this.events.delete(id)
+        this.attempts.delete(id)
+      }
+    }
+    const auditCutoff = Date.parse(nowIso) - 365 * 86_400_000
+    for (let i = this.audits.length - 1; i >= 0; i -= 1) {
+      if (Date.parse(this.audits[i].createdAtIso) <= auditCutoff) {
+        this.audits.splice(i, 1)
+      }
     }
     return erased
   }
@@ -992,6 +1010,7 @@ export class MemoryStore implements DriftHealStore {
           ruleId: null,
           safeHeaders: {},
           driftSummary: null,
+          healDecision: null,
           status: 'erased',
           nextAttemptAtIso: null,
           leaseExpiresAtIso: null,

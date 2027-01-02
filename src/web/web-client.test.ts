@@ -93,6 +93,31 @@ describe('web client helpers and API integration', () => {
       assert.equal(me.user.email, 'web@example.com')
       assert.equal(expiredEvents, 1)
 
+      // Step-up 401 errors (e.g. invalid_current_password, invalid_mfa_code) must NOT expire the session.
+      const beforeStepUp = expiredEvents
+      globalThis.fetch = async () => new Response(JSON.stringify({ error: 'invalid_current_password' }), {
+        status: 401,
+        headers: { 'content-type': 'application/json' },
+      })
+      await assert.rejects(() => api.changePassword({
+        currentPassword: 'wrong',
+        password: 'Maple-Quartz!48',
+        confirmPassword: 'Maple-Quartz!48',
+      }), /invalid_current_password/)
+      assert.equal(expiredEvents, beforeStepUp)
+
+      // Tunnel endpoint settings omit targetUrl from the PATCH payload when undefined.
+      let capturedBody = ''
+      globalThis.fetch = async (_input, init) => {
+        capturedBody = String(init?.body ?? '')
+        return new Response(JSON.stringify({ endpoint: { id: 'ep1' } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      await api.updateEndpointSettings('ep1', undefined, ['/secret'], 'hold')
+      assert.equal(Object.hasOwn(JSON.parse(capturedBody) as Record<string, unknown>, 'targetUrl'), false)
+
       // Non-JSON 500 error falls back to HTTP status.
       globalThis.fetch = async () => new Response('Internal failure', { status: 500 })
       await assert.rejects(() => api.me(), /HTTP 500/)

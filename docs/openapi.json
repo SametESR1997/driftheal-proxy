@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "DriftHeal Proxy API",
-    "version": "0.7.2",
+    "version": "0.7.3",
     "description": "HTTP API for DriftHeal Proxy webhook ingestion, schema drift review, healing rules, durable delivery, replay, account security, scoped API tokens, and privacy controls. Note: WebSocket tunnel upgrades are served at wss://<host>/api/tunnels/{endpointId} using an API token with the tunnels:open scope."
   },
   "servers": [
@@ -206,7 +206,7 @@
     },
     "/api/auth/me": {
       "get": {
-        "summary": "Return current authenticated user profile",
+        "summary": "Return current authenticated user profile (accessible to any valid API token scope for CLI auth checks)",
         "security": [{ "sessionCookie": [] }, { "apiToken": [] }],
         "responses": {
           "200": { "description": "Current user" },
@@ -325,11 +325,36 @@
         "responses": { "200": { "description": "Sanitized endpoints" } }
       },
       "post": {
-        "summary": "Create endpoint (scope: endpoints:write; maxBodyBytes 1024..1048576; goldenSchema <= 64 KiB, depth <= 32)",
+        "summary": "Create endpoint (scope: endpoints:write; targetKind http or cli_tunnel; maxBodyBytes 1024..1048576; goldenSchema <= 64 KiB, depth <= 32, refs <= 32)",
         "security": [{ "sessionCookie": [] }, { "apiToken": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["name", "provider", "auth"],
+                "properties": {
+                  "name": { "type": "string", "maxLength": 120 },
+                  "provider": { "$ref": "#/components/schemas/Provider" },
+                  "targetKind": { "type": "string", "enum": ["http", "cli_tunnel"], "default": "http" },
+                  "targetUrl": { "type": "string", "maxLength": 2048 },
+                  "mode": { "type": "string", "enum": ["safe", "auto_heal"], "default": "safe" },
+                  "driftPolicy": { "type": "string", "enum": ["hold", "deliver_original"], "default": "hold" },
+                  "auth": { "type": "object" },
+                  "targetSecret": { "type": "string", "maxLength": 4096 },
+                  "retentionDays": { "type": "integer", "minimum": 1, "maximum": 365, "default": 30 },
+                  "maxBodyBytes": { "type": "integer", "minimum": 1024, "maximum": 1048576, "default": 1048576 },
+                  "maskPaths": { "type": "array", "items": { "type": "string", "maxLength": 200 }, "maxItems": 50 },
+                  "goldenSchema": { "type": "object", "nullable": true }
+                }
+              }
+            }
+          }
+        },
         "responses": {
           "201": { "description": "Created endpoint" },
-          "400": { "description": "invalid_endpoint, invalid_max_body_bytes, invalid_golden_schema, schema_too_large, schema_too_deep, schema_regex_keywords_not_supported, or invalid mask path" },
+          "400": { "description": "invalid_endpoint, invalid_max_body_bytes, invalid_golden_schema, schema_too_large, schema_too_deep, schema_too_many_refs, schema_regex_keywords_not_supported, or invalid mask path" },
           "429": { "description": "endpoint_limit_reached" }
         }
       }
@@ -342,9 +367,32 @@
         "responses": { "200": { "description": "Endpoint" }, "404": { "description": "not_found" } }
       },
       "patch": {
-        "summary": "Update endpoint (scope: endpoints:write; maxBodyBytes 1024..1048576; goldenSchema <= 64 KiB, depth <= 32)",
+        "summary": "Update endpoint (scope: endpoints:write; omit targetUrl for cli_tunnel; maxBodyBytes 1024..1048576; goldenSchema <= 64 KiB, depth <= 32, refs <= 32)",
         "security": [{ "sessionCookie": [] }, { "apiToken": [] }],
         "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": { "type": "string", "maxLength": 120 },
+                  "active": { "type": "boolean" },
+                  "mode": { "type": "string", "enum": ["safe", "auto_heal"] },
+                  "targetUrl": { "type": "string", "maxLength": 2048 },
+                  "targetSecret": { "type": "string", "nullable": true, "maxLength": 4096 },
+                  "retentionDays": { "type": "integer", "minimum": 1, "maximum": 365 },
+                  "maxBodyBytes": { "type": "integer", "minimum": 1024, "maximum": 1048576 },
+                  "driftPolicy": { "type": "string", "enum": ["hold", "deliver_original"] },
+                  "maskPaths": { "type": "array", "items": { "type": "string", "maxLength": 200 }, "maxItems": 50 },
+                  "goldenSchema": { "type": "object", "nullable": true },
+                  "auth": { "type": "object" }
+                }
+              }
+            }
+          }
+        },
         "responses": { "200": { "description": "Updated endpoint" }, "400": { "description": "Validation error" }, "404": { "description": "not_found" } }
       },
       "delete": {

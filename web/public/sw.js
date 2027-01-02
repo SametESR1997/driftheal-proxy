@@ -1,4 +1,4 @@
-const SHELL_CACHE = 'driftheal-shell-v16'
+const SHELL_CACHE = 'driftheal-shell-v17'
 const SHELL_ASSETS = [
   '/',
   '/manifest.webmanifest',
@@ -6,6 +6,7 @@ const SHELL_ASSETS = [
   '/logo.png',
   '/icon-192.png',
   '/icon-512.png',
+  '/theme-init.js',
   '/icons/endpoints.png',
   '/icons/events.png',
   '/icons/rules.png',
@@ -16,7 +17,17 @@ const SHELL_ASSETS = [
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(SHELL_CACHE).then((cache) => cache.addAll(SHELL_ASSETS)),
+    caches.open(SHELL_CACHE).then(async (cache) => {
+      await Promise.all(
+        SHELL_ASSETS.map(async (asset) => {
+          const req = asset === '/'
+            ? new Request(asset, { headers: { Accept: 'text/html' } })
+            : new Request(asset)
+          const res = await fetch(req)
+          if (res.ok) await cache.put(asset, res)
+        }),
+      )
+    }),
   )
 })
 
@@ -30,9 +41,10 @@ self.addEventListener('activate', (event) => {
 
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url)
-  // Never cache API, auth, or webhook payloads in the browser cache.
+  // Never intercept cross-origin, API, auth, or webhook requests.
   if (
     event.request.method !== 'GET' ||
+    url.origin !== self.location.origin ||
     url.pathname.startsWith('/api/') ||
     url.pathname.startsWith('/w/') ||
     url.pathname.startsWith('/webhooks/')
@@ -40,6 +52,10 @@ self.addEventListener('fetch', (event) => {
     return
   }
   event.respondWith(
-    fetch(event.request).catch(() => caches.match(event.request).then((res) => res || caches.match('/'))),
+    fetch(event.request).catch(() =>
+      caches.match(event.request).then((res) =>
+        res || (event.request.mode === 'navigate' ? caches.match('/') : Response.error()),
+      ),
+    ),
   )
 })

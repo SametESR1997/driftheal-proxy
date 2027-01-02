@@ -1,6 +1,6 @@
 # Architecture and Security Boundaries
 
-This document describes the code in v0.7.2. It does not describe roadmap items as implemented features. Future workspace, role, backup/restore, and config-as-code work remains outside this release.
+This document describes the code in v0.7.3. It does not describe roadmap items as implemented features. Future workspace, role, backup/restore, and config-as-code work remains outside this release.
 
 ## System overview
 
@@ -76,7 +76,7 @@ Migrations are ordered and idempotent. Docker runs them before starting the API;
 | `014_legal_acceptance.sql` | Records `legal_accepted_at` and `legal_version` on user accounts (cleared on erasure) |
 | `015_tighten_constraints.sql` | Aligns `max_body_bytes` (1024..1048576) and removes unused `valid`/`healed` event statuses |
 
-The application data model is currently single-owner per account. The workspace, membership, role, environment, and config-as-code model is a v1.0 roadmap item and is not part of v0.7.2.
+The application data model is currently single-owner per account. The workspace, membership, role, environment, and config-as-code model is a v1.0 roadmap item and is not part of v0.7.3.
 
 ## Resource and failure model
 

@@ -133,6 +133,15 @@ if (maintenanceMode) {
   const rawProxyHops = Number(process.env.TRUSTED_PROXY_HOPS ?? 1)
   const trustedProxyHops =
     Number.isFinite(rawProxyHops) && rawProxyHops >= 1 ? Math.floor(rawProxyHops) : 1
+  const parseOptionalPositiveInt = (raw: string | undefined): number | undefined => {
+    if (!raw) return undefined
+    const parsed = Number(raw)
+    return Number.isInteger(parsed) && parsed > 0 ? parsed : undefined
+  }
+  const authRateLimitMax = parseOptionalPositiveInt(process.env.AUTH_RATE_LIMIT_MAX)
+  const webhookRateLimitMax = parseOptionalPositiveInt(process.env.WEBHOOK_RATE_LIMIT_MAX)
+  const webhookAuthFailureRateLimitMax = parseOptionalPositiveInt(process.env.WEBHOOK_AUTH_FAILURE_RATE_LIMIT_MAX)
+  const replayEventsRateLimitMax = parseOptionalPositiveInt(process.env.REPLAY_EVENTS_RATE_LIMIT_MAX)
 
   let shuttingDown = false
   const tunnelHub = new TunnelHub(store)
@@ -236,6 +245,10 @@ if (maintenanceMode) {
     trustProxy: process.env.TRUST_PROXY === '1',
     trustRealIpHeader: process.env.TRUST_REAL_IP_HEADER === '1',
     trustedProxyHops,
+    authRateLimitMax,
+    webhookRateLimitMax,
+    webhookAuthFailureRateLimitMax,
+    replayEventsRateLimitMax,
     urlPolicy: { allowHttpForDev },
     suggestRule,
     notifyDrift,

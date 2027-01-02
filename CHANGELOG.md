@@ -6,6 +6,28 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.7.3] - 2027-01-02
+
+### Security
+
+- Fixed O(n²) catastrophic backtracking in `EMAIL_RE` masking (`src/webhook/mask.ts`) by bounding quantifiers and adding fast character pre-checks across free-text redactors; capped `collectSensitiveValues` node/value counts to prevent event-loop stalls on crafted webhook payloads.
+- Replaced the bypassable JSONata forbidden-function regex with an AST variable check (`$eval`, `$function`, `$sift`, `$reduce`, `$map`, `$each`, `$single`, `$assert`, `$error`) and passed `timeout`, `stack`, and `sequence` limits directly to `jsonata()` in the worker.
+- Capped Ajv drift error summaries at 50 entries (`+ N more` summary), limited Golden Schema `$ref` count to 32, used `Object.hasOwn()` in rename/auto-heal helpers, and escaped JSON Pointer segments in drift paths.
+- Moved step-up and password-change rate limiting before `scrypt` verification, added IP + user rate limiting on `/api/privacy/*`, added per-user rate limiting on `POST /api/rules/:id/test` and `POST /api/endpoints/:id/schema/infer`, and added per-account password-reset email throttling (uniform `200 ok`).
+- Added `event-cursor:` domain separation to pagination cursor HMAC signatures, tightened email/name/endpoint/targetUrl/targetSecret bounds, masked `customers[].name`, `billing_details.name`, `cardholder_name`, numeric Luhn cards, and object keys/drift paths, and added negative caching + JSON-escaped secret checks in the AI rule suggester.
+- Hardened the CLI against sending stored tokens to a different `--api-url` origin override and exited immediately on tunnel HTTP 401/403/404 handshake rejections.
+
+### Fixed
+
+- Fixed web session handling so only `401 unauthorized` (not step-up password/MFA errors) expires the session, decoupled boot `refreshData()` from `api.me()`, preserved auth form fields across errors, disabled empty step-up buttons, cleared suggested schemas on endpoint switch, guarded `loadMoreEvents` concurrency, and caught async handler failures.
+- Fixed CLI-tunnel endpoint settings editing in the web UI by omitting `targetUrl` from `PATCH` payloads when `targetKind !== 'http'`.
+- Fixed CLI `events list` option parsing so documented filters (`--status`, `--endpointId`, `--limit`, `--provider`, `--q`, `--from`, `--to`, `--cursor`) work.
+- Added Turnstile script load timeout, error callback, visible failure notice, and retry button.
+- Fixed Service Worker installation (`Accept: text/html` on `/`), added origin checks, moved inline theme initialization to `/theme-init.js` for strict CSP compliance, added static `Cache-Control` headers, added `Cache-Control: no-store` on `/metrics`, allowed legal page HTML fallback without `Accept: text/html`, added `\|` table escaping in `LegalPage.tsx`, and added the missing `ui.session_revoked` translation in all six locales.
+- Removed hardcoded `BREVO_TEMPLATE_ID: "1"` from `render.yaml`, clamped legacy `max_body_bytes` before tightening `db/015_tighten_constraints.sql`, added `db/016_indexes_and_retention.sql` (DLQ/expiry/retention indexes and removal of redundant `webhook_events_due_idx`), added hard-deletion retention cleanup for old erased events/attempts, expired reset codes, and aged audit logs, and cleared `content_type` and `heal_decision` on erasure.
+- Allowed TOTP `±1` step clock drift (RFC 6238, replay-protected), unpadded RFC 7617 Basic auth base64, response body draining on Telegram/Brevo fetches, advisory locking in `src/db/migrate.ts`, batched Phase 2 rotation in `src/db/encrypt-payloads.ts`, `finally` cleanup in `scripts/load-test.ts`, and listener/observer cleanup on WebGL context loss in the vendored liquid-glass engine.
+- Made `AUTH_RATE_LIMIT_MAX`, `WEBHOOK_RATE_LIMIT_MAX`, `WEBHOOK_AUTH_FAILURE_RATE_LIMIT_MAX`, and `REPLAY_EVENTS_RATE_LIMIT_MAX` configurable via environment variables; updated `docs/openapi.json` request bodies and `docs/security/security-controls.md`; bumped versions and PWA shell cache to `0.7.3`/`v17`.
+
 ## [0.7.2] - 2027-01-01
 
 ### Added

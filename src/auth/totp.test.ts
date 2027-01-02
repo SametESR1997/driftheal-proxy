@@ -12,6 +12,9 @@ describe('TOTP', () => {
     assert.equal(verifyTotp(secret, '287082', 60_000), true)
     assert.equal(verifyTotp(secret, '287082', 89_000), true)
     assert.equal(verifyTotp(secret, '287082', 90_000), false)
+    // RFC 6238 +1 step tolerance (counter=0 at t=29s accepts code from counter=1).
+    assert.equal(verifyTotp(secret, '287082', 29_000), true)
+    assert.equal(verifyTotp(secret, '287082', 120_000), false)
   })
 
   it('rejects malformed secrets and codes and creates an authenticator URI', () => {
