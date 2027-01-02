@@ -13,12 +13,22 @@ type Block =
   | { kind: 'hr' }
 
 function splitTableRow(line: string): string[] {
-  return line
-    .trim()
-    .replace(/^\|/, '')
-    .replace(/\|$/, '')
-    .split('|')
-    .map((cell) => cell.trim())
+  const trimmed = line.trim().replace(/^\|/, '').replace(/(?<!\\)\|$/, '')
+  const cells: string[] = []
+  let current = ''
+  for (let i = 0; i < trimmed.length; i += 1) {
+    if (trimmed[i] === '\\' && trimmed[i + 1] === '|') {
+      current += '|'
+      i += 1
+    } else if (trimmed[i] === '|') {
+      cells.push(current.trim())
+      current = ''
+    } else {
+      current += trimmed[i]
+    }
+  }
+  cells.push(current.trim())
+  return cells
 }
 
 function isTableSeparator(line: string): boolean {

@@ -37,6 +37,9 @@ const SENSITIVE_KEY_EXACT = new Set([
   'family_name',
   'middle_name',
   'customer_name',
+  'cardholder_name',
+  'holder_name',
+  'account_holder_name',
   'client_name',
   'contact_name',
   'recipient_name',
@@ -149,36 +152,54 @@ const SENSITIVE_KEY_EXACT = new Set([
 
 const PERSON_PARENT_KEYS = new Set([
   'customer',
+  'customers',
   'user',
+  'users',
   'buyer',
+  'buyers',
   'recipient',
+  'recipients',
   'contact',
+  'contacts',
   'billing',
+  'billing_details',
   'shipping',
+  'shipping_details',
   'person',
+  'people',
   'owner',
+  'owners',
   'holder',
+  'holders',
   'subscriber',
+  'subscribers',
   'patient',
+  'patients',
   'member',
+  'members',
   'client',
+  'clients',
   'musteri',
 ])
 
 const SENSITIVE_KEY_SUFFIX_RE =
-  /(^|_)(email|e_mail|eposta|phone|phone_number|telefon|mobile|gsm|first_name|firstname|last_name|lastname|surname|full_name|fullname|given_name|family_name|middle_name|customer_name|contact_name|recipient_name|billing_name|shipping_name|city|town|district|neighborhood|sehir|ilce|adres|address|address1|address2|address_line1|address_line2|zip_code|postal_code|ssn|tckn|tc_kimlik|tc_no|kimlik_no|identity_number|citizen_id|password|passwd|secret|token|api_key|apikey|private_key|session_id|recovery_code|backup_code|birth_date|birthdate|date_of_birth|national_id|personal_identifier|client_identifier|payment_reference|card_number|cvv|cvc|iban|account_number|authorization|cookie|signature|ip_address)($|_)/i
+  /(^|_)(email|e_mail|eposta|phone|phone_number|telefon|mobile|gsm|first_name|firstname|last_name|lastname|surname|full_name|fullname|given_name|family_name|middle_name|customer_name|cardholder_name|holder_name|account_holder_name|contact_name|recipient_name|billing_name|shipping_name|city|town|district|neighborhood|sehir|ilce|adres|address|address1|address2|address_line1|address_line2|zip_code|postal_code|ssn|tckn|tc_kimlik|tc_no|kimlik_no|identity_number|citizen_id|password|passwd|secret|token|api_key|apikey|private_key|session_id|recovery_code|backup_code|birth_date|birthdate|date_of_birth|national_id|personal_identifier|client_identifier|payment_reference|card_number|cvv|cvc|iban|account_number|authorization|cookie|signature|ip_address)($|_)/i
 
-const EMAIL_RE = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi
+// Bounded quantifiers prevent O(n^2) catastrophic backtracking on long non-matching inputs.
+const EMAIL_RE = /[A-Z0-9._%+-]{1,64}@[A-Z0-9.-]{1,253}\.[A-Z]{2,24}/gi
 const PHONE_RE = /(?<!\w)(?:\+?\d[\d\s().-]{7,18}\d)(?!\w)/g
 const TCKN_RE = /(?<!\d)[1-9]\d{10}(?!\d)/g
-const BEARER_RE = /\bBearer\s+[A-Za-z0-9._~+/=-]{10,}/gi
-const DB_URL_RE = /\bpostgres(?:ql)?:\/\/[^\s"'<>]+/gi
-const PRIVATE_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g
+const BEARER_RE = /\bBearer\s+[A-Za-z0-9._~+/=-]{10,2048}/gi
+const DB_URL_RE = /\bpostgres(?:ql)?:\/\/[^\s"'<>]{1,512}/gi
+const PRIVATE_KEY_RE = /-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----[\s\S]{0,4096}?-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----/g
 const IBAN_PREFIX_RE = /\b[A-Z]{2}\s?\d{2}/gi
 const CARD_DIGIT_RE = /(?<!\d)(?:\d[ -]?){13,19}(?!\d)/g
+const HAS_DIGIT_RE = /\d/
 
 const MAX_MASK_DEPTH = 12
 const MAX_MASK_NODES = 2000
+const MAX_SENSITIVE_VALUES = 200
+const MAX_COLLECT_NODES = 2000
 const MAX_STRING_LENGTH = 4096
 const MAX_CUSTOM_PATHS = 50
 const MAX_PATH_LENGTH = 200
@@ -330,19 +351,32 @@ function redactInlineIbans(text: string): string {
 }
 
 export function redactFreeText(text: string): string {
-  const bounded = text.length > MAX_STRING_LENGTH ? `${text.slice(0, MAX_STRING_LENGTH)}[TRUNCATED]` : text
-  const redacted = bounded
-    .replace(PRIVATE_KEY_RE, '[REDACTED_PRIVATE_KEY]')
-    .replace(DB_URL_RE, '[REDACTED_URL]')
-    .replace(BEARER_RE, 'Bearer [REDACTED_TOKEN]')
-    .replace(EMAIL_RE, '[REDACTED_EMAIL]')
-    .replace(CARD_DIGIT_RE, (candidate) => (luhnLikeCard(candidate) ? '[REDACTED_CARD]' : candidate))
-    .replace(TCKN_RE, (candidate) => (isValidTckn(candidate) ? '[REDACTED_TCKN]' : candidate))
-    .replace(PHONE_RE, (candidate) => {
-      const digits = candidate.replace(/\D/g, '')
-      return digits.length >= 9 && digits.length <= 15 ? '[REDACTED_PHONE]' : candidate
-    })
-  return redactInlineIbans(redacted)
+  let redacted = text.length > MAX_STRING_LENGTH ? `${text.slice(0, MAX_STRING_LENGTH)}[TRUNCATED]` : text
+  if (redacted.includes('PRIVATE KEY')) {
+    redacted = redacted.replace(PRIVATE_KEY_RE, '[REDACTED_PRIVATE_KEY]')
+  }
+  if (redacted.includes('://')) {
+    redacted = redacted.replace(DB_URL_RE, '[REDACTED_URL]')
+  }
+  if (redacted.length >= 17 && /bearer/i.test(redacted)) {
+    redacted = redacted.replace(BEARER_RE, 'Bearer [REDACTED_TOKEN]')
+  }
+  if (redacted.includes('@')) {
+    redacted = redacted.replace(EMAIL_RE, '[REDACTED_EMAIL]')
+  }
+  if (redacted.length >= 9 && HAS_DIGIT_RE.test(redacted)) {
+    redacted = redacted
+      .replace(CARD_DIGIT_RE, (candidate) => (luhnLikeCard(candidate) ? '[REDACTED_CARD]' : candidate))
+      .replace(TCKN_RE, (candidate) => (isValidTckn(candidate) ? '[REDACTED_TCKN]' : candidate))
+      .replace(PHONE_RE, (candidate) => {
+        const digits = candidate.replace(/\D/g, '')
+        return digits.length >= 9 && digits.length <= 15 ? '[REDACTED_PHONE]' : candidate
+      })
+    if (redacted.length >= 15) {
+      redacted = redactInlineIbans(redacted)
+    }
+  }
+  return redacted
 }
 
 export function sanitizeHeadersForStorage(headers: Headers): Record<string, string> {
@@ -366,7 +400,7 @@ export function maskForLogOrAi(value: unknown, options: MaskOptions = {}): unkno
     maxNodes: options.maxNodes ?? MAX_MASK_NODES,
     compiledPaths,
   }
-  return maskNode(value, 0, [], new WeakSet<object>(), state)
+  return maskNode(value, 0, [], undefined, new WeakSet<object>(), state)
 }
 
 interface MaskState {
@@ -376,10 +410,20 @@ interface MaskState {
   compiledPaths: string[][]
 }
 
+function setSafeOutputKey(output: Record<string, unknown>, key: string, value: unknown): void {
+  Object.defineProperty(output, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  })
+}
+
 function maskNode(
   value: unknown,
   depth: number,
   segments: string[],
+  parentKey: string | undefined,
   seen: WeakSet<object>,
   state: MaskState,
 ): unknown {
@@ -398,6 +442,9 @@ function maskNode(
     if (isValidTckn(asText)) {
       return '[REDACTED_TCKN]'
     }
+    if (asText.length >= 13 && asText.length <= 16 && luhnLikeCard(asText)) {
+      return '[REDACTED_CARD]'
+    }
     return value
   }
   if (value === null || typeof value !== 'object') {
@@ -415,21 +462,26 @@ function maskNode(
         if (matchesCustomPath(nextSegments, state.compiledPaths)) {
           return '[REDACTED]'
         }
-        return maskNode(item, depth + 1, nextSegments, seen, state)
+        // Preserve the enclosing object key so e.g. customers[0].name is still masked.
+        return maskNode(item, depth + 1, nextSegments, parentKey, seen, state)
       })
     }
 
-    const parentKey = segments.length > 0 ? segments[segments.length - 1] : undefined
     const output: Record<string, unknown> = {}
     for (const [key, entry] of Object.entries(value)) {
       const nextSegments = [...segments, key]
+      const redactedKey = redactFreeText(key)
+      const outKey =
+        redactedKey !== key && Object.hasOwn(output, redactedKey)
+          ? `${redactedKey}_${state.nodes}`
+          : redactedKey
       if (
         isSensitiveKeyWithContext(key, parentKey) ||
         matchesCustomPath(nextSegments, state.compiledPaths)
       ) {
-        output[key] = '[REDACTED]'
+        setSafeOutputKey(output, outKey, '[REDACTED]')
       } else {
-        output[key] = maskNode(entry, depth + 1, nextSegments, seen, state)
+        setSafeOutputKey(output, outKey, maskNode(entry, depth + 1, nextSegments, key, seen, state))
       }
     }
     return output
@@ -442,8 +494,16 @@ export function collectSensitiveValues(value: unknown, customPaths: string[] = [
   const compiledPaths = customPaths.filter((p) => CUSTOM_PATH_RE.test(p)).map(parseCustomPath)
   const found = new Set<string>()
   const seen = new WeakSet<object>()
-  const walk = (node: unknown, depth: number, segments: string[], forceSensitive: boolean) => {
-    if (depth > MAX_MASK_DEPTH) return
+  let visited = 0
+  const walk = (
+    node: unknown,
+    depth: number,
+    segments: string[],
+    parentKey: string | undefined,
+    forceSensitive: boolean,
+  ) => {
+    if (depth > MAX_MASK_DEPTH || visited >= MAX_COLLECT_NODES || found.size >= MAX_SENSITIVE_VALUES) return
+    visited += 1
     if (typeof node === 'string') {
       if (forceSensitive && node.length >= 6) {
         found.add(node)
@@ -452,7 +512,7 @@ export function collectSensitiveValues(value: unknown, customPaths: string[] = [
     }
     if (typeof node === 'number' && Number.isFinite(node)) {
       const asText = String(node)
-      if ((forceSensitive && asText.length >= 6) || isValidTckn(asText)) {
+      if ((forceSensitive && asText.length >= 6) || isValidTckn(asText) || (Number.isSafeInteger(node) && node > 0 && asText.length >= 13 && asText.length <= 16 && luhnLikeCard(asText))) {
         found.add(asText)
       }
       return
@@ -461,21 +521,22 @@ export function collectSensitiveValues(value: unknown, customPaths: string[] = [
     seen.add(node)
     if (Array.isArray(node)) {
       for (let i = 0; i < node.length; i += 1) {
+        if (visited >= MAX_COLLECT_NODES || found.size >= MAX_SENSITIVE_VALUES) break
         const next = [...segments, String(i)]
-        walk(node[i], depth + 1, next, forceSensitive || matchesCustomPath(next, compiledPaths))
+        walk(node[i], depth + 1, next, parentKey, forceSensitive || matchesCustomPath(next, compiledPaths))
       }
       return
     }
-    const parentKey = segments.length > 0 ? segments[segments.length - 1] : undefined
     for (const [key, entry] of Object.entries(node)) {
+      if (visited >= MAX_COLLECT_NODES || found.size >= MAX_SENSITIVE_VALUES) break
       const next = [...segments, key]
       const sensitive =
         forceSensitive ||
         isSensitiveKeyWithContext(key, parentKey) ||
         matchesCustomPath(next, compiledPaths)
-      walk(entry, depth + 1, next, sensitive)
+      walk(entry, depth + 1, next, key, sensitive)
     }
   }
-  walk(value, 0, [], false)
+  walk(value, 0, [], undefined, false)
   return Array.from(found)
 }

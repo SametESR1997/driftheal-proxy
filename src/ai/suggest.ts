@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import type { DriftFieldChange, JsonSchema } from '../schema/drift.ts'
 import { runSafeJsonataTransform } from '../transform/jsonata.ts'
 import { collectSensitiveValues, maskForLogOrAi } from '../webhook/mask.ts'
@@ -27,6 +28,8 @@ export interface AiSuggesterConfig {
 
 const DEFAULT_AI_TIMEOUT_MS = 10_000
 const MAX_EXPLANATION_LENGTH = 280
+const NEGATIVE_CACHE_TTL_MS = 5 * 60_000
+const NEGATIVE_CACHE_MAX_SIZE = 500
 
 function extractJsonObject(raw: string): { jsonataExpression: string; explanation: string } | null {
   const trimmed = raw.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '')
@@ -52,8 +55,35 @@ function extractJsonObject(raw: string): { jsonataExpression: string; explanatio
 export function createAiRuleSuggester(config: AiSuggesterConfig): RuleSuggester {
   const fetchFn = config.fetchImpl ?? fetch
   const timeoutMs = config.timeoutMs ?? DEFAULT_AI_TIMEOUT_MS
+  const negativeCache = new Map<string, number>()
+
+  const cacheKeyOf = (input: SuggestRuleInput) =>
+    createHash('sha256')
+      .update(JSON.stringify({ schema: input.goldenSchema, errors: input.driftErrors }))
+      .digest('hex')
+
+  const rememberFailure = (key: string) => {
+    const now = Date.now()
+    if (negativeCache.size >= NEGATIVE_CACHE_MAX_SIZE) {
+      for (const [k, exp] of negativeCache) {
+        if (exp <= now) negativeCache.delete(k)
+      }
+      if (negativeCache.size >= NEGATIVE_CACHE_MAX_SIZE) {
+        const oldest = negativeCache.keys().next().value
+        if (oldest !== undefined) negativeCache.delete(oldest)
+      }
+    }
+    negativeCache.set(key, now + NEGATIVE_CACHE_TTL_MS)
+  }
 
   return async (input: SuggestRuleInput): Promise<RuleSuggestion | null> => {
+    const negKey = cacheKeyOf(input)
+    const expiresAt = negativeCache.get(negKey)
+    if (expiresAt !== undefined) {
+      if (expiresAt > Date.now()) return null
+      negativeCache.delete(negKey)
+    }
+
     // Mask all built-in and endpoint-custom sensitive values before data leaves the server.
     const maskedSample = maskForLogOrAi(input.payload, { customPaths: input.maskPaths })
     const serializedRequest = JSON.stringify({
@@ -77,9 +107,15 @@ export function createAiRuleSuggester(config: AiSuggesterConfig): RuleSuggester 
       ],
     })
 
-    // Defense-in-depth: abort if any collected sensitive string survived redaction.
+    // Defense-in-depth: abort if any collected sensitive string (raw or JSON-escaped) survived redaction.
     const sensitiveValues = collectSensitiveValues(input.payload, input.maskPaths)
-    if (sensitiveValues.some((secret) => serializedRequest.includes(secret))) {
+    if (
+      sensitiveValues.some((secret) => {
+        if (serializedRequest.includes(secret)) return true
+        const escaped = JSON.stringify(secret).slice(1, -1)
+        return escaped !== secret && serializedRequest.includes(escaped)
+      })
+    ) {
       return null
     }
 
@@ -97,20 +133,31 @@ export function createAiRuleSuggester(config: AiSuggesterConfig): RuleSuggester 
         },
         body: serializedRequest,
       })
-      if (!response.ok) return null
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {})
+        rememberFailure(negKey)
+        return null
+      }
       const body = (await response.json()) as {
         choices?: Array<{ message?: { content?: string } }>
       }
       content = body.choices?.[0]?.message?.content ?? null
     } catch {
+      rememberFailure(negKey)
       return null
     } finally {
       clearTimeout(timer)
     }
 
-    if (!content) return null
+    if (!content) {
+      rememberFailure(negKey)
+      return null
+    }
     const candidate = extractJsonObject(content)
-    if (!candidate) return null
+    if (!candidate) {
+      rememberFailure(negKey)
+      return null
+    }
 
     // Always verify AI proposals inside the sandboxed JSONata worker against the Golden Schema.
     const verified = await runSafeJsonataTransform({
@@ -118,7 +165,10 @@ export function createAiRuleSuggester(config: AiSuggesterConfig): RuleSuggester 
       payload: maskedSample,
       goldenSchema: input.goldenSchema,
     })
-    if (!verified.ok) return null
+    if (!verified.ok) {
+      rememberFailure(negKey)
+      return null
+    }
 
     return {
       expression: candidate.jsonataExpression,

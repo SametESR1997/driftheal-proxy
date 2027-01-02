@@ -12,9 +12,8 @@
 
 DO $$
 BEGIN
-  IF EXISTS (SELECT 1 FROM endpoints WHERE max_body_bytes > 1048576) THEN
-    RAISE EXCEPTION 'Cannot tighten endpoints_max_body_bytes_check while rows exceed 1048576 bytes';
-  END IF;
+  -- Clamp legacy pre-0.7.2 rows above the 1 MiB global body limit so upgrades never crash-loop.
+  UPDATE endpoints SET max_body_bytes = 1048576 WHERE max_body_bytes > 1048576;
   ALTER TABLE endpoints DROP CONSTRAINT IF EXISTS endpoints_max_body_bytes_check;
   ALTER TABLE endpoints
     ADD CONSTRAINT endpoints_max_body_bytes_check

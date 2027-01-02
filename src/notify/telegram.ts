@@ -132,7 +132,7 @@ export function createTelegramNotifier(config: TelegramConfig): DriftNotifier {
       .join('\n\n')
 
     try {
-      await fetchWithTimeout(fetchFn, `https://api.telegram.org/bot${config.botToken}/sendMessage`, {
+      const res = await fetchWithTimeout(fetchFn, `https://api.telegram.org/bot${config.botToken}/sendMessage`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
@@ -148,6 +148,14 @@ export function createTelegramNotifier(config: TelegramConfig): DriftNotifier {
           },
         }),
       }, timeoutMs)
+      try {
+        const body = (await res.json()) as { ok?: boolean }
+        if (!res.ok || body?.ok === false) {
+          console.warn(`Warning: Telegram sendMessage failed with HTTP ${res.status}`)
+        }
+      } catch {
+        if (!res.ok) console.warn(`Warning: Telegram sendMessage failed with HTTP ${res.status}`)
+      }
     } catch {
       // Never fail webhook processing if an outbound alert cannot be sent.
     }
@@ -161,11 +169,12 @@ export async function answerTelegramCallback(
 ): Promise<void> {
   const fetchFn = config.fetchImpl ?? fetch
   try {
-    await fetchWithTimeout(fetchFn, `https://api.telegram.org/bot${config.botToken}/answerCallbackQuery`, {
+    const res = await fetchWithTimeout(fetchFn, `https://api.telegram.org/bot${config.botToken}/answerCallbackQuery`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ callback_query_id: callbackQueryId, text }),
     }, config.timeoutMs ?? DEFAULT_TELEGRAM_TIMEOUT_MS)
+    await res.body?.cancel().catch(() => {})
   } catch {
     // Best-effort acknowledgement to Telegram UI.
   }

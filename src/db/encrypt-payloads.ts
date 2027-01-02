@@ -188,68 +188,85 @@ async function main() {
     if (batchCount < BATCH_SIZE) break
   }
 
-  // Phase 2: Optional key rotation re-encryption.
+  // Phase 2: Optional key rotation re-encryption in bounded batches.
   if (rotateKeys && failed === 0) {
-    const client = await pool.connect()
-    try {
-      await client.query('BEGIN')
-      const { rows } = await client.query(
-        `SELECT id, owner_id, raw_body_sha256, raw_body_encrypted, transformed_body_encrypted
-         FROM webhook_events
-         WHERE status <> 'erased'
-           AND (raw_body_encrypted IS NOT NULL OR transformed_body_encrypted IS NOT NULL)
-         FOR UPDATE SKIP LOCKED`,
-      )
-      for (const row of rows) {
-        const eventId = String(row.id)
-        const ownerId = String(row.owner_id)
-        let changed = false
-        let nextRawEnc = row.raw_body_encrypted as string | null
-        let nextTransformedEnc = row.transformed_body_encrypted as string | null
-
-        if (nextRawEnc && !isEncryptedWithActiveKey(nextRawEnc, keyRing)) {
-          const aad = { eventId, ownerId, kind: 'raw_body' as const }
-          const rawBytes = decryptPayloadBytes(nextRawEnc, aad, keyRing)
-          const reEnc = encryptPayloadBytes(rawBytes, aad, keyRing)
-          assert.deepEqual(decryptPayloadBytes(reEnc, aad, keyRing), rawBytes)
-          nextRawEnc = reEnc
-          changed = true
+    let lastId = '00000000-0000-0000-0000-000000000000'
+    while (true) {
+      const client = await pool.connect()
+      let batchCount = 0
+      try {
+        await client.query('BEGIN')
+        const { rows } = await client.query(
+          `SELECT id, owner_id, raw_body_sha256, raw_body_encrypted, transformed_body_encrypted
+           FROM webhook_events
+           WHERE status <> 'erased'
+             AND id > $1::uuid
+             AND (raw_body_encrypted IS NOT NULL OR transformed_body_encrypted IS NOT NULL)
+           ORDER BY id ASC
+           LIMIT $2
+           FOR UPDATE SKIP LOCKED`,
+          [lastId, BATCH_SIZE],
+        )
+        batchCount = rows.length
+        if (batchCount === 0) {
+          await client.query('ROLLBACK')
+          break
         }
-        if (nextTransformedEnc && !isEncryptedWithActiveKey(nextTransformedEnc, keyRing)) {
-          const aad = { eventId, ownerId, kind: 'transformed_body' as const }
-          const val = decryptPayloadJson(nextTransformedEnc, aad, keyRing)
-          const reEnc = encryptPayloadJson(val, aad, keyRing)
-          assert.deepEqual(decryptPayloadJson(reEnc, aad, keyRing), val)
-          nextTransformedEnc = reEnc
-          changed = true
-        }
+        lastId = String(rows[rows.length - 1].id)
+        for (const row of rows) {
+          const eventId = String(row.id)
+          const ownerId = String(row.owner_id)
+          let changed = false
+          let nextRawEnc = row.raw_body_encrypted as string | null
+          let nextTransformedEnc = row.transformed_body_encrypted as string | null
 
-        if (changed) {
-          if (!dryRun) {
-            await client.query(
-              `UPDATE webhook_events
-               SET raw_body_encrypted = $2,
-                   transformed_body_encrypted = $3
-               WHERE id = $1`,
-              [eventId, nextRawEnc, nextTransformedEnc],
-            )
+          if (nextRawEnc && !isEncryptedWithActiveKey(nextRawEnc, keyRing)) {
+            const aad = { eventId, ownerId, kind: 'raw_body' as const }
+            const rawBytes = decryptPayloadBytes(nextRawEnc, aad, keyRing)
+            const reEnc = encryptPayloadBytes(rawBytes, aad, keyRing)
+            assert.deepEqual(decryptPayloadBytes(reEnc, aad, keyRing), rawBytes)
+            nextRawEnc = reEnc
+            changed = true
           }
-          rotated += 1
+          if (nextTransformedEnc && !isEncryptedWithActiveKey(nextTransformedEnc, keyRing)) {
+            const aad = { eventId, ownerId, kind: 'transformed_body' as const }
+            const val = decryptPayloadJson(nextTransformedEnc, aad, keyRing)
+            const reEnc = encryptPayloadJson(val, aad, keyRing)
+            assert.deepEqual(decryptPayloadJson(reEnc, aad, keyRing), val)
+            nextTransformedEnc = reEnc
+            changed = true
+          }
+
+          if (changed) {
+            if (!dryRun) {
+              await client.query(
+                `UPDATE webhook_events
+                 SET raw_body_encrypted = $2,
+                     transformed_body_encrypted = $3
+                 WHERE id = $1`,
+                [eventId, nextRawEnc, nextTransformedEnc],
+              )
+            }
+            rotated += 1
+          }
         }
-      }
-      if (dryRun) {
+        if (dryRun) {
+          await client.query('ROLLBACK')
+        } else {
+          await client.query('COMMIT')
+        }
+      } catch (err) {
         await client.query('ROLLBACK')
-      } else {
-        await client.query('COMMIT')
+        failed += 1
+        console.error(`Rotation failed: ${err instanceof Error ? err.message : 'rotate_error'}`)
+        process.exitCode = 1
+        break
+      } finally {
+        client.release()
       }
-    } catch (err) {
-      await client.query('ROLLBACK')
-      failed += 1
-      console.error(`Rotation failed: ${err instanceof Error ? err.message : 'rotate_error'}`)
-      process.exitCode = 1
-    } finally {
-      client.release()
+      if (batchCount < BATCH_SIZE) break
     }
+    console.warn('Note: rows locked by live workers during rotation are skipped; run --verify-only before removing previous keys.')
 
     // Re-encrypt endpoint credentials and both active/pending TOTP seeds.
     if (failed === 0) {

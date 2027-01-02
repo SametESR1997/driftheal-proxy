@@ -3,6 +3,7 @@ import { join, relative } from 'node:path'
 
 const roots = ['src', 'packages/cli/src', 'web/src']
 const inventory = new Map([
+  ['src/ai/suggest.ts', 'SHA-256 cache keys for negative AI suggestion caching'],
   ['src/app-helpers.ts', 'HMAC-SHA256 cursor signatures; CSPRNG for recovery codes'],
   ['src/app.ts', 'master-key keyed login and reset-code digests'],
   ['src/auth/totp.ts', 'CSPRNG TOTP seed; RFC 6238 HMAC-SHA1; constant-time code comparison'],
@@ -37,7 +38,7 @@ const discovered = new Set()
 for (const root of roots) {
   for (const path of await walk(root)) {
     const source = await readFile(path, 'utf8')
-    if (/from\s*['"](?:node:)?crypto['"]|require\(\s*['"](?:node:)?crypto['"]|\bcrypto\.subtle\b/.test(source)) {
+    if (/from\s*['"](?:node:)?crypto(?:\/subtle)?['"]|require\(\s*['"](?:node:)?crypto(?:\/subtle)?['"]|import\(\s*['"](?:node:)?crypto(?:\/subtle)?['"]\)|\bcrypto\.subtle\b/.test(source)) {
       discovered.add(relative('.', path).replaceAll('\\', '/'))
     }
   }

@@ -53,9 +53,14 @@ import { LEGAL_VERSION } from './legal-version.ts'
 import { isLocale } from './locale.ts'
 import {
   EVENT_ID_RE,
+  MAX_ENDPOINT_NAME_LENGTH,
+  MAX_TARGET_SECRET_LENGTH,
+  MAX_TARGET_URL_LENGTH,
+  MAX_USER_NAME_LENGTH,
   createRecoveryCodes,
   decodeEventCursor,
   encodeEventCursor,
+  isValidEmail,
   normalizeRecoveryCode,
   normalizeSupportEmail,
   parseAuthInput,
@@ -175,16 +180,17 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
     mfaCode: string,
     action: string,
   ) => {
+    // Rate limit before running scrypt so repeated wrong-password attempts cannot burn CPU.
+    const limit = mfaRateLimit(action, userId)
+    if (!limit.allowed) {
+      return { ok: false as const, error: 'rate_limited', status: 429 as const, retryAfterSec: limit.retryAfterSec }
+    }
     const user = await store.findUserById(userId)
     if (!user || user.erasedAtIso || !user.passwordHash) {
       return { ok: false as const, error: 'unauthorized', status: 401 as const }
     }
     if (!currentPassword || currentPassword.length > 256 || !(await verifyPassword(currentPassword, user.passwordHash))) {
       return { ok: false as const, error: 'invalid_current_password', status: 401 as const }
-    }
-    const limit = mfaRateLimit(action, user.id)
-    if (!limit.allowed) {
-      return { ok: false as const, error: 'rate_limited', status: 429 as const, retryAfterSec: limit.retryAfterSec }
     }
     if (!mfaCode) return { ok: false as const, error: 'mfa_required', status: 401 as const }
     if (!user.totpEnabledAtIso || !await verifyUserMfa(user, mfaCode, true)) {
@@ -196,6 +202,21 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
   const passwordResetRequestLimit = createRateLimiter({
     windowMs: 15 * 60_000,
     maxRequests: 3,
+    nowMs,
+  })
+  const passwordResetEmailLimit = createRateLimiter({
+    windowMs: 5 * 60_000,
+    maxRequests: 1,
+    nowMs,
+  })
+  const privacyRateLimit = createRateLimiter({
+    windowMs: 15 * 60_000,
+    maxRequests: 10,
+    nowMs,
+  })
+  const computeHeavyRateLimit = createRateLimiter({
+    windowMs: 60_000,
+    maxRequests: 20,
     nowMs,
   })
   const authenticatedWebhookRateLimit = createRateLimiter({
@@ -398,6 +419,7 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
     if (!safeEqual(authHeader, expected)) {
       return c.json({ error: 'unauthorized' }, 401)
     }
+    c.header('Cache-Control', 'no-store')
     c.header('content-type', 'text/plain; version=0.0.4; charset=utf-8')
     return c.body(metrics.formatPrometheus())
   })
@@ -723,7 +745,7 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
     const password = typeof body?.password === 'string' ? body.password : ''
     const confirmPassword = typeof body?.confirmPassword === 'string' ? body.confirmPassword : ''
     const locale = isLocale(body?.locale) ? body.locale : 'en'
-    if (!email.includes('@') || !name || password.length < 8 || password.length > 256) {
+    if (!isValidEmail(email) || !name || name.length > MAX_USER_NAME_LENGTH || password.length < 8 || password.length > 256) {
       return c.json({ error: 'invalid_registration' }, 400)
     }
     if (password !== confirmPassword) {
@@ -829,7 +851,7 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
       return c.json({ error: 'captcha_failed' }, 403)
     }
     const email = typeof body?.email === 'string' ? body.email.trim().toLowerCase() : ''
-    if (!email.includes('@')) {
+    if (!isValidEmail(email)) {
       return c.json({ error: 'invalid_email' }, 400)
     }
     const limit = passwordResetRequestLimit(
@@ -839,6 +861,13 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
     if (!limit.allowed) {
       c.header('Retry-After', String(limit.retryAfterSec))
       return c.json({ error: 'rate_limited' }, 429)
+    }
+
+    // Per-account outgoing email throttle (uniform 200 ok response prevents enumeration).
+    const accountLimit = passwordResetEmailLimit('password_reset_email', loginUserRef(email))
+    if (!accountLimit.allowed) {
+      logger.info({ component: 'auth', operation: 'password_reset_request', requestId: c.get('requestId'), outcome: 'accepted' })
+      return c.json({ status: 'ok' })
     }
 
     try {
@@ -894,7 +923,7 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
     const password = typeof body?.password === 'string' ? body.password : ''
     const confirmPassword = typeof body?.confirmPassword === 'string' ? body.confirmPassword : ''
 
-    if (!email.includes('@') || !RESET_CODE_RE.test(code)) {
+    if (!isValidEmail(email) || !RESET_CODE_RE.test(code)) {
       return c.json({ error: 'invalid_or_expired_code' }, 400)
     }
     if (password.length < 8 || password.length > 256) {
@@ -1100,6 +1129,11 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
 
   api.post('/auth/mfa/totp/enable', async (c) => {
     if (c.var.authKind !== 'session') return c.json({ error: 'session_auth_required' }, 403)
+    const limit = mfaRateLimit('totp_enable', c.var.userId)
+    if (!limit.allowed) {
+      c.header('Retry-After', String(limit.retryAfterSec))
+      return c.json({ error: 'rate_limited' }, 429)
+    }
     const body = await readJsonBody(c)
     const currentPassword = typeof body?.currentPassword === 'string' ? body.currentPassword : ''
     const code = typeof body?.code === 'string' ? body.code.trim() : ''
@@ -1109,11 +1143,6 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
     }
     if (!currentPassword || currentPassword.length > 256 || !(await verifyPassword(currentPassword, user.passwordHash))) {
       return c.json({ error: 'invalid_current_password' }, 401)
-    }
-    const limit = mfaRateLimit('totp_enable', user.id)
-    if (!limit.allowed) {
-      c.header('Retry-After', String(limit.retryAfterSec))
-      return c.json({ error: 'rate_limited' }, 429)
     }
     if (!user.totpPendingSecretEncrypted) return c.json({ error: 'mfa_setup_required' }, 409)
     let secret: string
@@ -1145,6 +1174,11 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
 
   api.post('/auth/mfa/totp/recovery-codes/rotate', async (c) => {
     if (c.var.authKind !== 'session' || !c.var.mfaEnabled) return c.json({ error: 'mfa_required' }, 403)
+    const limit = mfaRateLimit('totp_recovery_rotate', c.var.userId)
+    if (!limit.allowed) {
+      c.header('Retry-After', String(limit.retryAfterSec))
+      return c.json({ error: 'rate_limited' }, 429)
+    }
     const body = await readJsonBody(c)
     const currentPassword = typeof body?.currentPassword === 'string' ? body.currentPassword : ''
     const code = typeof body?.totpCode === 'string' ? body.totpCode.trim() : ''
@@ -1152,11 +1186,6 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
     if (!user || user.erasedAtIso || !user.passwordHash) return c.json({ error: 'unauthorized' }, 401)
     if (!currentPassword || currentPassword.length > 256 || !(await verifyPassword(currentPassword, user.passwordHash))) {
       return c.json({ error: 'invalid_current_password' }, 401)
-    }
-    const limit = mfaRateLimit('totp_recovery_rotate', user.id)
-    if (!limit.allowed) {
-      c.header('Retry-After', String(limit.retryAfterSec))
-      return c.json({ error: 'rate_limited' }, 429)
     }
     if (!/^\d{6}$/.test(code) || !await verifyUserMfa(user, code, false)) {
       return c.json({ error: 'invalid_mfa_code' }, 401)
@@ -1188,6 +1217,11 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
   })
 
   api.delete('/auth/sessions/:id', async (c) => {
+    const limit = mfaRateLimit('session_revoke', c.var.userId)
+    if (!limit.allowed) {
+      c.header('Retry-After', String(limit.retryAfterSec))
+      return c.json({ error: 'rate_limited' }, 429)
+    }
     const body = await readJsonBody(c)
     const currentPassword = typeof body?.currentPassword === 'string' ? body.currentPassword : ''
     const mfaCode = typeof body?.mfaCode === 'string' ? body.mfaCode.trim() : ''
@@ -1195,11 +1229,6 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
     if (!user || user.erasedAtIso || !user.passwordHash) return c.json({ error: 'unauthorized' }, 401)
     if (!currentPassword || currentPassword.length > 256 || !(await verifyPassword(currentPassword, user.passwordHash))) {
       return c.json({ error: 'invalid_current_password' }, 401)
-    }
-    const limit = mfaRateLimit('session_revoke', user.id)
-    if (!limit.allowed) {
-      c.header('Retry-After', String(limit.retryAfterSec))
-      return c.json({ error: 'rate_limited' }, 429)
     }
     if (user.totpEnabledAtIso && !await verifyUserMfa(user, mfaCode, true)) {
       return c.json({ error: mfaCode ? 'invalid_mfa_code' : 'mfa_required' }, 401)
@@ -1215,6 +1244,11 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
   })
 
   api.post('/auth/sessions/revoke-others', async (c) => {
+    const limit = mfaRateLimit('sessions_revoke_others', c.var.userId)
+    if (!limit.allowed) {
+      c.header('Retry-After', String(limit.retryAfterSec))
+      return c.json({ error: 'rate_limited' }, 429)
+    }
     const body = await readJsonBody(c)
     const currentPassword = typeof body?.currentPassword === 'string' ? body.currentPassword : ''
     const mfaCode = typeof body?.mfaCode === 'string' ? body.mfaCode.trim() : ''
@@ -1222,11 +1256,6 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
     if (!user || user.erasedAtIso || !user.passwordHash) return c.json({ error: 'unauthorized' }, 401)
     if (!currentPassword || currentPassword.length > 256 || !(await verifyPassword(currentPassword, user.passwordHash))) {
       return c.json({ error: 'invalid_current_password' }, 401)
-    }
-    const limit = mfaRateLimit('sessions_revoke_others', user.id)
-    if (!limit.allowed) {
-      c.header('Retry-After', String(limit.retryAfterSec))
-      return c.json({ error: 'rate_limited' }, 429)
     }
     if (user.totpEnabledAtIso && !await verifyUserMfa(user, mfaCode, true)) {
       return c.json({ error: mfaCode ? 'invalid_mfa_code' : 'mfa_required' }, 401)
@@ -1240,6 +1269,11 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
   })
 
   api.post('/auth/change-password', async (c) => {
+    const limit = mfaRateLimit('password_change', c.var.userId)
+    if (!limit.allowed) {
+      c.header('Retry-After', String(limit.retryAfterSec))
+      return c.json({ error: 'rate_limited' }, 429)
+    }
     const body = await readJsonBody(c)
     const currentPassword = typeof body?.currentPassword === 'string' ? body.currentPassword : ''
     const password = typeof body?.password === 'string' ? body.password : ''
@@ -1321,6 +1355,20 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
     return c.json({ user: { id: user.id, name: user.name, email: user.email, failOpenEnabled: user.failOpenEnabled, locale: user.locale, mfaEnabled: Boolean(user.totpEnabledAtIso) } })
   })
 
+  api.use('/privacy/*', async (c, next) => {
+    const ipLimit = privacyRateLimit(
+      'privacy_ip',
+      clientKeyOf(c.req.raw.headers, c.env?.incoming?.socket?.remoteAddress),
+    )
+    const userLimit = privacyRateLimit('privacy_user', c.var.userId)
+    if (!ipLimit.allowed || !userLimit.allowed) {
+      c.header('Retry-After', String(Math.max(ipLimit.retryAfterSec, userLimit.retryAfterSec)))
+      return c.json({ error: 'rate_limited' }, 429)
+    }
+    await next()
+    return
+  })
+
   api.delete('/privacy/account', async (c) => {
     if (c.var.authKind !== 'session') return c.json({ error: 'session_auth_required' }, 403)
     const body = await readJsonBody(c)
@@ -1384,8 +1432,10 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
       return c.json({ error: 'invalid_max_body_bytes' }, 400)
     }
 
-    if (!name || !VALID_PROVIDERS.has(provider) || !VALID_MODES.has(mode) || !auth ||
+    if (!name || name.length > MAX_ENDPOINT_NAME_LENGTH || !VALID_PROVIDERS.has(provider) || !VALID_MODES.has(mode) || !auth ||
         (targetKind !== 'http' && targetKind !== 'cli_tunnel') ||
+        (targetKind === 'http' && targetUrl.length > MAX_TARGET_URL_LENGTH) ||
+        (targetSecret !== null && targetSecret.length > MAX_TARGET_SECRET_LENGTH) ||
         (driftPolicy !== 'hold' && driftPolicy !== 'deliver_original') ||
         (provider === 'standard_webhooks') !== (auth.type === 'standard_webhooks')) {
       return c.json({ error: 'invalid_endpoint' }, 400)
@@ -1448,7 +1498,11 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
     const body = await readJsonBody(c)
     if (!body) return c.json({ error: 'invalid_json' }, 400)
     const patch: Parameters<DriftHealStore['updateEndpoint']>[2] = {}
-    if (typeof body.name === 'string' && body.name.trim()) patch.name = body.name.trim()
+    if (typeof body.name === 'string' && body.name.trim()) {
+      const nextName = body.name.trim()
+      if (nextName.length > MAX_ENDPOINT_NAME_LENGTH) return c.json({ error: 'invalid_endpoint' }, 400)
+      patch.name = nextName
+    }
     if (typeof body.active === 'boolean') patch.active = body.active
     if (body.mode !== undefined) {
       if (!VALID_MODES.has(body.mode as EndpointMode)) return c.json({ error: 'invalid_mode' }, 400)
@@ -1458,15 +1512,17 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
       const existingEndpoint = await store.findEndpointForOwner(c.req.param('id'), c.var.userId)
       if (!existingEndpoint) return c.json({ error: 'not_found' }, 404)
       if (existingEndpoint.targetKind !== 'http') return c.json({ error: 'tunnel_target_is_configured_by_cli' }, 400)
-      const check = validateTargetUrlSyntax(body.targetUrl.trim(), config.urlPolicy)
+      const nextUrl = body.targetUrl.trim()
+      if (nextUrl.length > MAX_TARGET_URL_LENGTH) return c.json({ error: 'invalid_url' }, 400)
+      const check = validateTargetUrlSyntax(nextUrl, config.urlPolicy)
       if (!check.ok) return c.json({ error: check.reason }, 400)
-      patch.targetUrl = body.targetUrl.trim()
+      patch.targetUrl = nextUrl
     }
     if (body.targetSecret !== undefined) {
       if (body.targetSecret !== null && typeof body.targetSecret !== 'string') {
         return c.json({ error: 'invalid_target_secret' }, 400)
       }
-      if (typeof body.targetSecret === 'string' && body.targetSecret.length > 4096) {
+      if (typeof body.targetSecret === 'string' && body.targetSecret.length > MAX_TARGET_SECRET_LENGTH) {
         return c.json({ error: 'invalid_target_secret' }, 400)
       }
       patch.targetSecretEncrypted = typeof body.targetSecret === 'string' && body.targetSecret
@@ -1548,6 +1604,11 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
   })
 
   api.post('/endpoints/:id/schema/infer', async (c) => {
+    const limit = computeHeavyRateLimit('schema_infer', c.var.userId)
+    if (!limit.allowed) {
+      c.header('Retry-After', String(limit.retryAfterSec))
+      return c.json({ error: 'rate_limited' }, 429)
+    }
     const endpoint = await store.findEndpointForOwner(c.req.param('id'), c.var.userId)
     if (!endpoint) return c.json({ error: 'not_found' }, 404)
     const body = await readJsonBody(c)
@@ -1725,6 +1786,11 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
   })
 
   api.post('/rules/:id/test', async (c) => {
+    const limit = computeHeavyRateLimit('rule_test', c.var.userId)
+    if (!limit.allowed) {
+      c.header('Retry-After', String(limit.retryAfterSec))
+      return c.json({ error: 'rate_limited' }, 429)
+    }
     const rule = await store.findHealingRuleForOwner(c.req.param('id'), c.var.userId)
     if (!rule) return c.json({ error: 'not_found' }, 404)
     const endpoint = await store.findEndpointForOwner(rule.endpointId, c.var.userId)

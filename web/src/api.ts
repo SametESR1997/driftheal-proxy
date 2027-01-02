@@ -109,7 +109,8 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const data = (await res.json().catch(() => ({}))) as Record<string, unknown>
   if (!res.ok) {
     const win = (globalThis as { window?: { dispatchEvent?: (event: Event) => boolean } }).window
-    if (res.status === 401 && typeof win?.dispatchEvent === 'function') {
+    // Only treat actual unauthorized session responses as expired; step-up password/MFA errors keep the session alive.
+    if (res.status === 401 && data.error === 'unauthorized' && typeof win?.dispatchEvent === 'function') {
       win.dispatchEvent(new Event('driftheal:session-expired'))
     }
     throw new Error(String(data.error ?? data.reason ?? `HTTP ${res.status}`))
@@ -210,10 +211,14 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify({ mode }),
     }),
-  updateEndpointSettings: (endpointId: string, targetUrl: string, maskPaths: string[], driftPolicy?: Endpoint['driftPolicy']) =>
+  updateEndpointSettings: (endpointId: string, targetUrl: string | undefined, maskPaths: string[], driftPolicy?: Endpoint['driftPolicy']) =>
     request<{ endpoint: Endpoint }>(`/api/endpoints/${endpointId}`, {
       method: 'PATCH',
-      body: JSON.stringify({ targetUrl, maskPaths, ...(driftPolicy ? { driftPolicy } : {}) }),
+      body: JSON.stringify({
+        ...(targetUrl !== undefined ? { targetUrl } : {}),
+        maskPaths,
+        ...(driftPolicy ? { driftPolicy } : {}),
+      }),
     }),
   updateEndpointAuth: (endpointId: string, auth: Record<string, unknown>) =>
     request<{ endpoint: Endpoint }>(`/api/endpoints/${endpointId}`, {

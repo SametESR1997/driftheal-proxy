@@ -25,7 +25,7 @@ services:
       - key: BREVO_API_KEY
         sync: false
       - key: BREVO_TEMPLATE_ID
-        value: "1"
+        sync: false
       - key: MAIL_FROM_EMAIL
         sync: false
       - key: MAIL_FROM_NAME

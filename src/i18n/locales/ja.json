@@ -175,7 +175,6 @@
   "ui.version_v": "バージョン v",
   "ui.uses": "· 使用回数:",
   "ui.left_parenthesis": "（",
-  "ui.0_7_2": "0.7.2",
   "ui.delivered": "配信済み",
   "ui.drift": "差異",
   "ui.pending": "保留中",
@@ -361,5 +360,9 @@
   "ui.legal_accept_suffix": "。",
   "ui.please_accept_legal_documents": "アカウントを作成するには Terms of Service、Privacy Policy、Disclaimer を確認し同意してください。",
   "ui.back": "戻る",
-  "ui.view_source_on_github": "GitHub で原文を表示"
+  "ui.view_source_on_github": "GitHub で原文を表示",
+  "ui.0_7_3": "0.7.3",
+  "ui.session_revoked": "セッションからサインアウトしました。",
+  "ui.turnstile_load_failed": "人間確認を読み込めませんでした。",
+  "ui.retry_verification": "確認を再試行"
 }

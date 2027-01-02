@@ -5028,18 +5028,27 @@ function createEngine(): GlassEngine | null {
     true,
   )
   // Theme switches (class="dark", data-theme, color-scheme) re-read every colour.
-  new MutationObserver(invalidateAll).observe(document.documentElement, {
+  const themeObserver = new MutationObserver(invalidateAll)
+  themeObserver.observe(document.documentElement, {
     attributes: true,
     attributeFilter: ['class', 'data-theme', 'style'],
   })
-  new MutationObserver(invalidateAll).observe(document.body, { attributes: true, attributeFilter: ['data-theme'], subtree: true })
-  window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', invalidateAll)
+  const bodyObserver = new MutationObserver(invalidateAll)
+  bodyObserver.observe(document.body, { attributes: true, attributeFilter: ['data-theme'], subtree: true })
+  const darkMedia = window.matchMedia('(prefers-color-scheme: dark)')
+  darkMedia.addEventListener('change', invalidateAll)
   // A radial bend scales with the viewport.
   window.addEventListener('resize', invalidateAll, { passive: true })
   /** Every glass goes back to its plain CSS look. `after`: what `getGlassEngine` answers from now on (undefined: it makes another). */
   const giveUp = (after: null | undefined) => {
     if (dead) return
     dead = true
+    window.removeEventListener('keydown', key, true)
+    window.removeEventListener('keyup', key, true)
+    window.removeEventListener('resize', invalidateAll)
+    darkMedia.removeEventListener('change', invalidateAll)
+    themeObserver.disconnect()
+    bodyObserver.disconnect()
     for (const { v } of placed) delete (v.canvas as GlassCanvas).settle
     placed.length = 0
     for (const v of views) {

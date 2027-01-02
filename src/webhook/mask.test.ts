@@ -168,4 +168,41 @@ describe('AI and log PII masking', () => {
     assert.ok(sensitive.includes('905321234567'))
     assert.ok(sensitive.includes(String(validTckn)))
   })
+
+  it('masks person names inside arrays, Stripe billing details, cardholder names, numeric cards, and PII object keys', () => {
+    const masked = maskForLogOrAi({
+      customers: [{ name: 'Ada Lovelace', email: 'ada@example.com' }],
+      billing_details: { name: 'Grace Hopper' },
+      cardholder_name: 'Alan Turing',
+      cardNum: 4111111111111111,
+      'alice@example.com': 'note',
+    }) as Record<string, unknown>
+
+    assert.equal(((masked.customers as Array<Record<string, unknown>>)[0]).name, '[REDACTED]')
+    assert.equal(((masked.customers as Array<Record<string, unknown>>)[0]).email, '[REDACTED]')
+    assert.equal((masked.billing_details as Record<string, unknown>).name, '[REDACTED]')
+    assert.equal(masked.cardholder_name, '[REDACTED]')
+    assert.equal(masked.cardNum, '[REDACTED_CARD]')
+    assert.equal(masked['[REDACTED_EMAIL]'], 'note')
+    assert.equal(Object.hasOwn(masked, 'alice@example.com'), false)
+  })
+
+  it('handles large non-matching strings without catastrophic email regex backtracking and caps collected secrets', () => {
+    const longNonEmail = 'a'.repeat(4096)
+    const bigPayload: Record<string, string> = {}
+    for (let i = 0; i < 240; i += 1) {
+      bigPayload[`field_${i}`] = longNonEmail
+    }
+    const start = performance.now()
+    maskForLogOrAi(bigPayload)
+    const elapsedMs = performance.now() - start
+    assert.ok(elapsedMs < 500, `expected fast masking without ReDoS, took ${elapsedMs.toFixed(1)}ms`)
+
+    const manySecrets: Record<string, string> = {}
+    for (let i = 0; i < 500; i += 1) {
+      manySecrets[`api_key_${i}`] = `secret_value_${i}`
+    }
+    const collected = collectSensitiveValues(manySecrets)
+    assert.ok(collected.length <= 200, `expected bounded sensitive values, got ${collected.length}`)
+  })
 })

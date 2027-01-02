@@ -175,7 +175,6 @@
   "ui.version_v": "Versão v",
   "ui.uses": "· Usos:",
   "ui.left_parenthesis": "(",
-  "ui.0_7_2": "0.7.2",
   "ui.delivered": "Entregues",
   "ui.drift": "Divergências",
   "ui.pending": "Pendentes",
@@ -361,5 +360,9 @@
   "ui.legal_accept_suffix": ".",
   "ui.please_accept_legal_documents": "Leia e aceite os Terms of Service, Privacy Policy e Disclaimer para criar uma conta.",
   "ui.back": "Voltar",
-  "ui.view_source_on_github": "Ver código no GitHub"
+  "ui.view_source_on_github": "Ver código no GitHub",
+  "ui.0_7_3": "0.7.3",
+  "ui.session_revoked": "Sessão encerrada.",
+  "ui.turnstile_load_failed": "Falha ao carregar a verificação humana.",
+  "ui.retry_verification": "Tentar novamente"
 }

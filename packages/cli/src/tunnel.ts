@@ -77,6 +77,7 @@ export async function handleTunnelDeliveryMessage(
       redirect: 'manual',
       signal: AbortSignal.timeout(8_000),
     })
+    await response.body?.cancel().catch(() => {})
     send({ type: 'deliver_result', requestId: message.requestId, statusCode: response.status, errorCode: null })
     return true
   } catch {
@@ -103,8 +104,11 @@ export async function runTunnel(
 
   let stopped = false
   let activeSocket: WebSocket | null = null
+  const sleepCancel: { fn: (() => void) | null } = { fn: null }
+  let fatalError: Error | null = null
   const stop = () => {
     stopped = true
+    sleepCancel.fn?.()
     activeSocket?.close(1000, 'CLI stopped')
   }
   process.once('SIGINT', stop)
@@ -121,6 +125,19 @@ export async function runTunnel(
         })
         activeSocket = socket
         let ready = false
+        socket.on('unexpected-response', (_req, res) => {
+          const status = res.statusCode ?? 0
+          res.resume()
+          if (status === 401 || status === 403 || status === 404) {
+            const err = new Error(`${status}:tunnel_rejected`) as NodeJS.ErrnoException
+            err.code = status === 404 ? 'api' : 'auth'
+            fatalError = err
+            stopped = true
+          }
+          socket.terminate()
+          if (activeSocket === socket) activeSocket = null
+          resolve()
+        })
         socket.on('open', () => {
           attempt = 0
         })
@@ -147,14 +164,24 @@ export async function runTunnel(
         })
         socket.on('error', () => {})
       })
+      if (fatalError) throw fatalError
       if (stopped) break
       attempt += 1
       process.stderr.write(`${messages.reconnecting}\n`)
       await new Promise<void>((resolve) => {
-        setTimeout(resolve, Math.min(30_000, 500 * 2 ** Math.min(attempt, 6)))
+        const timer = setTimeout(() => {
+          sleepCancel.fn = null
+          resolve()
+        }, Math.min(30_000, 500 * 2 ** Math.min(attempt, 6)))
+        sleepCancel.fn = () => {
+          clearTimeout(timer)
+          sleepCancel.fn = null
+          resolve()
+        }
       })
     }
   } finally {
+    sleepCancel.fn?.()
     process.off('SIGINT', stop)
     process.off('SIGTERM', stop)
   }

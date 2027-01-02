@@ -87,6 +87,7 @@ async function main() {
   }
 
   const reports: Array<Record<string, unknown>> = []
+  let createdUserId: string | null = null
   try {
     const suffix = Date.now().toString(36)
     const user = await store.createUser({
@@ -94,6 +95,7 @@ async function main() {
       name: 'Load Tester',
       passwordHash: 'salt:hash',
     })
+    createdUserId = user.id
     const secret = 'load-test-webhook-secret'
     const endpoint = await store.createEndpoint({
       ownerId: user.id,
@@ -325,13 +327,14 @@ async function main() {
       sampleMem()
     })
     reports.push(summarize('jsonata_sandbox', txDurations, txOk, txFail, performance.now() - txStart))
-
-    // D. Cleanup generated data when running on PostgreSQL
-    if (pgPool) {
-      await store.eraseUserAccount(user.id, sha256Hex(user.id), new Date().toISOString())
-    }
   } finally {
-    if (pgPool) await pgPool.end()
+    // D. Cleanup generated data when running on PostgreSQL even if an earlier phase failed.
+    if (pgPool) {
+      if (createdUserId) {
+        await store.eraseUserAccount(createdUserId, sha256Hex(createdUserId), new Date().toISOString()).catch(() => {})
+      }
+      await pgPool.end()
+    }
   }
 
   sampleMem()

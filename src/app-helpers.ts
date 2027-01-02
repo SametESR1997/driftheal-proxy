@@ -22,10 +22,20 @@ import {
   safeEqual,
   type EndpointAuthConfig,
 } from './webhook/auth.ts'
-import { maskForLogOrAi } from './webhook/mask.ts'
+import { maskForLogOrAi, redactFreeText } from './webhook/mask.ts'
 
 export const EVENT_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+export const MAX_EMAIL_LENGTH = 254
+export const MAX_USER_NAME_LENGTH = 100
+export const MAX_ENDPOINT_NAME_LENGTH = 120
+export const MAX_TARGET_URL_LENGTH = 2048
+export const MAX_TARGET_SECRET_LENGTH = 4096
+const SIMPLE_EMAIL_RE = /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/
 const RECOVERY_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+
+export function isValidEmail(value: string): boolean {
+  return value.length >= 3 && value.length <= MAX_EMAIL_LENGTH && SIMPLE_EMAIL_RE.test(value)
+}
 
 export interface AppConfig {
   store: DriftHealStore
@@ -91,7 +101,7 @@ export function sessionDeviceLabel(userAgent: string): string {
 
 export function encodeEventCursor(ownerId: string, receivedAtIso: string, id: string, key: Buffer): string {
   const payload = Buffer.from(JSON.stringify({ ownerId, receivedAtIso, id })).toString('base64url')
-  const signature = createHmac('sha256', key).update(payload).digest('base64url')
+  const signature = createHmac('sha256', key).update(`event-cursor:${payload}`).digest('base64url')
   return `${payload}.${signature}`
 }
 
@@ -99,7 +109,7 @@ export function decodeEventCursor(value: string, ownerId: string, key: Buffer): 
   if (value.length > 2048) return null
   const [payload, signature, extra] = value.split('.')
   if (!payload || !signature || extra !== undefined) return null
-  const expected = createHmac('sha256', key).update(payload).digest('base64url')
+  const expected = createHmac('sha256', key).update(`event-cursor:${payload}`).digest('base64url')
   if (!safeEqual(signature, expected)) return null
   try {
     const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as Record<string, unknown>
@@ -167,7 +177,7 @@ export function sanitizeRule(rule: HealingRuleRecord) {
 
 export function normalizeSupportEmail(value?: string): string | null {
   const email = value?.trim() ?? ''
-  return email.length <= 254 && /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(email) ? email : null
+  return isValidEmail(email) ? email : null
 }
 
 export function sanitizeEvent(ev: WebhookEventRecord, customMaskPaths: string[] = []) {
@@ -180,6 +190,12 @@ export function sanitizeEvent(ev: WebhookEventRecord, customMaskPaths: string[] 
       maskedPayload = '[UNPARSEABLE]'
     }
   }
+  const driftSummary = ev.driftSummary
+    ? ev.driftSummary.map((item) => ({
+        ...item,
+        path: redactFreeText(item.path),
+      }))
+    : null
   return {
     id: ev.id,
     endpointId: ev.endpointId,
@@ -188,7 +204,7 @@ export function sanitizeEvent(ev: WebhookEventRecord, customMaskPaths: string[] 
     authMethod: ev.authMethod,
     idempotencyKey: ev.idempotencyKey,
     schemaFingerprint: ev.schemaFingerprint,
-    driftSummary: ev.driftSummary,
+    driftSummary,
     ruleId: ev.ruleId,
     healDecision: ev.healDecision,
     attemptCount: ev.attemptCount,

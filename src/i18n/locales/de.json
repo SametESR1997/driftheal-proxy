@@ -175,7 +175,6 @@
   "ui.version_v": "Version v",
   "ui.uses": "· Verwendungen:",
   "ui.left_parenthesis": "(",
-  "ui.0_7_2": "0.7.2",
   "ui.delivered": "Zugestellt",
   "ui.drift": "Abweichungen",
   "ui.pending": "Ausstehend",
@@ -361,5 +360,9 @@
   "ui.legal_accept_suffix": " gelesen und akzeptiere sie.",
   "ui.please_accept_legal_documents": "Bitte lies und akzeptiere die Terms of Service, Privacy Policy und Disclaimer, um ein Konto zu erstellen.",
   "ui.back": "Zurück",
-  "ui.view_source_on_github": "Quelle auf GitHub ansehen"
+  "ui.view_source_on_github": "Quelle auf GitHub ansehen",
+  "ui.0_7_3": "0.7.3",
+  "ui.session_revoked": "Sitzung abgemeldet.",
+  "ui.turnstile_load_failed": "Die Sicherheitsprüfung konnte nicht geladen werden.",
+  "ui.retry_verification": "Prüfung erneut versuchen"
 }

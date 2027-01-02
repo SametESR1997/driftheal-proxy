@@ -20,28 +20,40 @@ declare global {
 }
 
 const TURNSTILE_SCRIPT_SRC = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit'
+const TURNSTILE_LOAD_TIMEOUT_MS = 10_000
 
 function loadTurnstileScript(): Promise<void> {
   if (window.turnstile) return Promise.resolve()
   const existing = document.querySelector<HTMLScriptElement>(
     `script[src="${TURNSTILE_SCRIPT_SRC}"]`,
   )
-  if (existing) {
-    return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      reject(new Error('turnstile_load_timeout'))
+    }, TURNSTILE_LOAD_TIMEOUT_MS)
+    const done = (ok: boolean) => {
+      window.clearTimeout(timer)
+      if (ok) resolve()
+      else reject(new Error('turnstile_load_failed'))
+    }
+    if (existing) {
       if (window.turnstile) {
-        resolve()
+        done(true)
         return
       }
-      existing.addEventListener('load', () => resolve(), { once: true })
-    })
-  }
-  return new Promise((resolve, reject) => {
+      existing.addEventListener('load', () => done(true), { once: true })
+      existing.addEventListener('error', () => done(false), { once: true })
+      return
+    }
     const script = document.createElement('script')
     script.src = TURNSTILE_SCRIPT_SRC
     script.async = true
     script.defer = true
-    script.onload = () => resolve()
-    script.onerror = () => reject(new Error('turnstile_load_failed'))
+    script.onload = () => done(true)
+    script.onerror = () => {
+      script.remove()
+      done(false)
+    }
     document.head.appendChild(script)
   })
 }
@@ -49,11 +61,13 @@ function loadTurnstileScript(): Promise<void> {
 export function TurnstileWidget({
   siteKey,
   onToken,
+  onError,
   resetKey,
   theme = 'dark',
 }: {
   siteKey: string
   onToken: (token: string) => void
+  onError?: (failed: boolean) => void
   resetKey: number
   theme?: 'dark' | 'light'
 }) {
@@ -61,14 +75,20 @@ export function TurnstileWidget({
   const widgetIdRef = useRef<string | null>(null)
   const onTokenRef = useRef(onToken)
   onTokenRef.current = onToken
+  const onErrorRef = useRef(onError)
+  onErrorRef.current = onError
 
   useEffect(() => {
     let cancelled = false
     onTokenRef.current('')
+    onErrorRef.current?.(false)
 
     void loadTurnstileScript()
       .then(() => {
-        if (cancelled || !containerRef.current || !window.turnstile) return
+        if (cancelled || !containerRef.current || !window.turnstile) {
+          if (!cancelled) onErrorRef.current?.(true)
+          return
+        }
         if (widgetIdRef.current) {
           window.turnstile.remove(widgetIdRef.current)
           widgetIdRef.current = null
@@ -76,13 +96,22 @@ export function TurnstileWidget({
         widgetIdRef.current = window.turnstile.render(containerRef.current, {
           sitekey: siteKey,
           theme,
-          callback: (token) => onTokenRef.current(token),
+          callback: (token) => {
+            onErrorRef.current?.(false)
+            onTokenRef.current(token)
+          },
           'expired-callback': () => onTokenRef.current(''),
-          'error-callback': () => onTokenRef.current(''),
+          'error-callback': () => {
+            onTokenRef.current('')
+            onErrorRef.current?.(true)
+          },
         })
       })
       .catch(() => {
-        if (!cancelled) onTokenRef.current('')
+        if (!cancelled) {
+          onTokenRef.current('')
+          onErrorRef.current?.(true)
+        }
       })
 
     return () => {
@@ -92,11 +121,12 @@ export function TurnstileWidget({
         widgetIdRef.current = null
       }
     }
-  }, [siteKey])
+  }, [siteKey, theme])
 
   useEffect(() => {
     if (resetKey > 0 && widgetIdRef.current && window.turnstile) {
       onTokenRef.current('')
+      onErrorRef.current?.(false)
       window.turnstile.reset(widgetIdRef.current)
     }
   }, [resetKey])

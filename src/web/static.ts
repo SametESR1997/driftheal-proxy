@@ -5,6 +5,7 @@ import type { Env, Hono } from 'hono'
 const STATIC_EXTENSIONS = new Set([
   '.css', '.html', '.ico', '.jpeg', '.jpg', '.js', '.json', '.png', '.svg', '.webmanifest', '.webp', '.woff', '.woff2',
 ])
+const LEGAL_PATHS = new Set(['/terms', '/privacy', '/disclaimer'])
 const SERVER_OWNED_PREFIXES = ['/api', '/w', '/webhooks']
 const CONTENT_TYPES: Record<string, string> = {
   '.css': 'text/css; charset=utf-8',
@@ -46,6 +47,13 @@ export function registerStaticRoutes<E extends Env>(app: Hono<E>, publicRoot: st
       const contents = await readFile(filePath)
       c.header('Content-Type', CONTENT_TYPES[extension] ?? 'application/octet-stream')
       c.header('X-Content-Type-Options', 'nosniff')
+      if (pathname.startsWith('/assets/')) {
+        c.header('Cache-Control', 'public, max-age=31536000, immutable')
+      } else if (extension === '.html' || extension === '.webmanifest' || pathname === '/sw.js' || pathname === '/theme-init.js') {
+        c.header('Cache-Control', 'no-cache')
+      } else {
+        c.header('Cache-Control', 'public, max-age=3600')
+      }
       if (c.req.method === 'HEAD') return c.body(null)
       return c.body(new Uint8Array(contents))
     } catch {
@@ -59,8 +67,10 @@ export function registerStaticRoutes<E extends Env>(app: Hono<E>, publicRoot: st
       return c.notFound()
     }
     if (pathname.split('/').some((segment) => segment.startsWith('.') && segment.length > 1)) return c.notFound()
-    if (extname(pathname) || !c.req.header('accept')?.includes('text/html')) return c.notFound()
+    const isLegalPage = LEGAL_PATHS.has(pathname)
+    if (extname(pathname) || (!isLegalPage && !c.req.header('accept')?.includes('text/html'))) return c.notFound()
     try {
+      c.header('Cache-Control', 'no-cache')
       return c.html(await readFile(join(publicRoot, 'index.html'), 'utf8'))
     } catch {
       return c.notFound()

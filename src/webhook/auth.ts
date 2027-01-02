@@ -201,12 +201,18 @@ export function verifyBasicAuth(
     return { ok: false, reason: 'invalid_credentials' }
   }
   const encoded = match[1].trim()
-  if (encoded.length === 0 || encoded.length % 4 !== 0 || !STRICT_BASE64_RE.test(encoded)) {
+  if (
+    encoded.length === 0 ||
+    !STRICT_BASE64_RE.test(encoded) ||
+    encoded.length % 4 === 1 ||
+    (encoded.includes('=') && encoded.length % 4 !== 0)
+  ) {
     return { ok: false, reason: 'invalid_credentials' }
   }
+  const padded = encoded.length % 4 === 0 ? encoded : encoded.padEnd(encoded.length + (4 - (encoded.length % 4)), '=')
   let decoded: string
   try {
-    decoded = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.from(encoded, 'base64'))
+    decoded = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.from(padded, 'base64'))
   } catch {
     return { ok: false, reason: 'invalid_credentials' }
   }

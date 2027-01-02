@@ -5,7 +5,11 @@ parentPort.postMessage({ ready: true })
 
 parentPort.on('message', async (job) => {
   try {
-    const expr = jsonata(job.expression)
+    const expr = jsonata(job.expression, {
+      timeout: job.timeoutMs,
+      stack: 512,
+      sequence: 10000,
+    })
     const result = await expr.evaluate(job.payload)
     const serialized = JSON.stringify(result)
     if (serialized === undefined) {

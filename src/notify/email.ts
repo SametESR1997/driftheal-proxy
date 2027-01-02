@@ -162,6 +162,7 @@ export function createBrevoPasswordResetSender(config: BrevoEmailConfig): Passwo
         body: JSON.stringify(payload),
         signal: controller.signal,
       })
+      await res.body?.cancel().catch(() => {})
       return res.ok
     } catch {
       // Never log email addresses, API keys, or reset codes.

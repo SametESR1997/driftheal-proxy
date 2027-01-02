@@ -25,7 +25,7 @@ ENV PORT=3000
 WORKDIR /app
 COPY --from=deps-prod --chown=node:node /app/node_modules ./node_modules
 COPY --from=web-build --chown=node:node /app/dist ./dist
-COPY --chown=node:node package.json TERMS.md PRIVACY.md DISCLAIMER.md ./
+COPY --chown=node:node package.json ./
 COPY --chown=node:node db ./db
 COPY --chown=node:node src ./src
 USER node
