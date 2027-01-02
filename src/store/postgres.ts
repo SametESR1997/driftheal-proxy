@@ -12,8 +12,9 @@ import { defaultMetrics } from '../observability/metrics.ts'
 import { defaultLogger } from '../observability/logger.ts'
 import { safeEqual } from '../webhook/auth.ts'
 import type { NewWebhookEvent } from '../webhook/ingest.ts'
-import { MAX_ACTIVE_SESSIONS_PER_USER, MAX_ENDPOINTS_PER_OWNER } from './types.ts'
+import { LAST_SEEN_UPDATE_INTERVAL_MS, MAX_ACTIVE_SESSIONS_PER_USER, MAX_ENDPOINTS_PER_OWNER } from './types.ts'
 import type {
+  AuditLogFilter,
   AuditLogRecord,
   AuditInput,
   ClaimEventResult,
@@ -27,6 +28,7 @@ import type {
   HealingRuleStatus,
   PasswordResetCodeRecord,
   SessionRecord,
+  UpdateEventResult,
   UserRecord,
   WebhookEventRecord,
   ApiTokenRecord,
@@ -226,7 +228,10 @@ export class PostgresStore implements DriftHealStore {
     }
   }
 
-  private async markEventPayloadFailure(row: Record<string, unknown>): Promise<void> {
+  private async markEventPayloadFailure(
+    row: Record<string, unknown>,
+    source: 'read' | 'claim',
+  ): Promise<void> {
     await this.pool.query(
       `UPDATE webhook_events
        SET status = 'dlq', attempt_count = attempt_count + 1,
@@ -237,9 +242,10 @@ export class PostgresStore implements DriftHealStore {
          AND (status <> 'dlq' OR last_error IS DISTINCT FROM 'payload_decryption_failed')`,
       [String(row.id), Number(row.lease_generation ?? 0), (row.lease_owner as string | null) ?? null],
     )
+    defaultMetrics.incCounter('driftheal_payload_decrypt_failures_total', { outcome: source })
     defaultLogger.error({
       component: 'store', operation: 'decrypt_event_payload', eventId: String(row.id),
-      outcome: 'dlq', errorCode: 'payload_decryption_failed',
+      outcome: 'dlq', errorCode: 'payload_decryption_failed', meta: { source },
     })
   }
 
@@ -247,7 +253,7 @@ export class PostgresStore implements DriftHealStore {
     try {
       return this.mapEvent(row)
     } catch {
-      await this.markEventPayloadFailure(row)
+      await this.markEventPayloadFailure(row, 'read')
       return this.mapEvent(row, true)
     }
   }
@@ -390,12 +396,23 @@ export class PostgresStore implements DriftHealStore {
   }
 
   async findSession(tokenHash: string, nowIso: string): Promise<SessionRecord | null> {
+    const throttleSeconds = Math.floor(LAST_SEEN_UPDATE_INTERVAL_MS / 1000)
     const { rows } = await this.pool.query(
-      `UPDATE sessions SET last_seen_at = $2::timestamptz
+      `WITH touched AS (
+         UPDATE sessions SET last_seen_at = $2::timestamptz
+         WHERE token_hash = $1 AND expires_at > $2::timestamptz
+           AND last_seen_at > $2::timestamptz - interval '60 minutes'
+           AND last_seen_at <= $2::timestamptz - make_interval(secs => $3)
+         RETURNING *
+       )
+       SELECT * FROM touched
+       UNION ALL
+       SELECT * FROM sessions
        WHERE token_hash = $1 AND expires_at > $2::timestamptz
          AND last_seen_at > $2::timestamptz - interval '60 minutes'
-       RETURNING *`,
-      [tokenHash, nowIso],
+         AND NOT EXISTS (SELECT 1 FROM touched)
+       LIMIT 1`,
+      [tokenHash, nowIso, throttleSeconds],
     )
     if (!rows[0]) return null
     return mapSession(rows[0])
@@ -447,14 +464,23 @@ export class PostgresStore implements DriftHealStore {
     return (rowCount ?? 0) > 0
   }
 
-  async enableTotp(userId: string, encryptedSecret: string, recoveryCodeHashes: string[], lastCounter: number, nowIso: string, exceptTokenHash: string): Promise<number | null> {
+  async enableTotp(
+    userId: string,
+    encryptedSecret: string,
+    recoveryCodeHashes: string[],
+    lastCounter: number,
+    nowIso: string,
+    exceptTokenHash: string,
+    expectedPendingSecretEncrypted?: string,
+  ): Promise<number | null> {
     if (!isUuid(userId) || recoveryCodeHashes.length !== 10 || !Number.isSafeInteger(lastCounter) || lastCounter < 0) return null
+    const expectedPending = expectedPendingSecretEncrypted ?? encryptedSecret
     return this.withTransaction(async (client) => {
       const { rowCount } = await client.query(
         `UPDATE users SET totp_secret_encrypted = $2, totp_pending_secret_encrypted = NULL,
            totp_enabled_at = $3::timestamptz, totp_last_counter = $4
          WHERE id = $1 AND erased_at IS NULL AND totp_enabled_at IS NULL
-           AND totp_pending_secret_encrypted = $2`, [userId, encryptedSecret, nowIso, lastCounter],
+           AND totp_pending_secret_encrypted = $5`, [userId, encryptedSecret, nowIso, lastCounter, expectedPending],
       )
       if (!rowCount) return null
       await client.query(`DELETE FROM totp_recovery_codes WHERE user_id = $1`, [userId])
@@ -526,12 +552,35 @@ export class PostgresStore implements DriftHealStore {
     return mapApiToken(rows[0])
   }
 
-  async findApiToken(tokenHash: string, nowIso: string): Promise<ApiTokenRecord | null> {
+  async findApiToken(
+    tokenHash: string,
+    nowIso: string,
+    options?: { touchLastUsed?: boolean },
+  ): Promise<ApiTokenRecord | null> {
+    if (options?.touchLastUsed === false) {
+      const { rows } = await this.pool.query(
+        `SELECT * FROM api_tokens
+         WHERE token_hash = $1 AND revoked_at IS NULL AND expires_at > $2::timestamptz
+         LIMIT 1`,
+        [tokenHash, nowIso],
+      )
+      return rows[0] ? mapApiToken(rows[0]) : null
+    }
+    const throttleSeconds = Math.floor(LAST_SEEN_UPDATE_INTERVAL_MS / 1000)
     const { rows } = await this.pool.query(
-      `UPDATE api_tokens SET last_used_at = $2::timestamptz
+      `WITH touched AS (
+         UPDATE api_tokens SET last_used_at = $2::timestamptz
+         WHERE token_hash = $1 AND revoked_at IS NULL AND expires_at > $2::timestamptz
+           AND (last_used_at IS NULL OR last_used_at <= $2::timestamptz - make_interval(secs => $3))
+         RETURNING *
+       )
+       SELECT * FROM touched
+       UNION ALL
+       SELECT * FROM api_tokens
        WHERE token_hash = $1 AND revoked_at IS NULL AND expires_at > $2::timestamptz
-       RETURNING *`,
-      [tokenHash, nowIso],
+         AND NOT EXISTS (SELECT 1 FROM touched)
+       LIMIT 1`,
+      [tokenHash, nowIso, throttleSeconds],
     )
     return rows[0] ? mapApiToken(rows[0]) : null
   }
@@ -669,7 +718,7 @@ export class PostgresStore implements DriftHealStore {
   }
 
   async createEndpoint(input: CreateEndpointInput): Promise<EndpointRecord> {
-    const id = randomUUID()
+    const id = input.id ?? randomUUID()
     return this.withTransaction(async (client) => {
       const owner = await client.query(
         `SELECT id FROM users WHERE id = $1 AND erased_at IS NULL FOR UPDATE`,
@@ -955,7 +1004,7 @@ export class PostgresStore implements DriftHealStore {
       try {
         events.push(this.mapEvent(row))
       } catch {
-        await this.markEventPayloadFailure(row)
+        await this.markEventPayloadFailure(row, 'claim')
       }
     }
     return events
@@ -1179,7 +1228,8 @@ export class PostgresStore implements DriftHealStore {
     return res.rowCount ?? 0
   }
 
-  async updateEvent(eventId: string, patch: Parameters<DriftHealStore['updateEvent']>[1]): Promise<void> {
+  async updateEvent(eventId: string, patch: Parameters<DriftHealStore['updateEvent']>[1]): Promise<UpdateEventResult> {
+    if (!isUuid(eventId)) return 'not_found'
     const fields: string[] = []
     const values: unknown[] = []
     const push = (column: string, value: unknown) => {
@@ -1197,7 +1247,7 @@ export class PostgresStore implements DriftHealStore {
           [eventId],
         )
         const ownerId = ownerRes.rows[0]?.owner_id ? String(ownerRes.rows[0].owner_id) : null
-        if (!ownerId) return
+        if (!ownerId) return 'not_found'
         const encrypted = encryptPayloadJson(
           patch.transformedBody,
           { eventId, ownerId, kind: 'transformed_body' },
@@ -1220,27 +1270,38 @@ export class PostgresStore implements DriftHealStore {
     if (patch.leaseExpiresAtIso !== undefined) push('lease_expires_at', patch.leaseExpiresAtIso)
     if (patch.leaseOwner !== undefined) push('lease_owner', patch.leaseOwner)
     if (patch.lastError !== undefined) push('last_error', patch.lastError)
-    if (fields.length === 0) return
+    if (fields.length === 0) {
+      const exists = await this.pool.query(`SELECT 1 FROM webhook_events WHERE id = $1 LIMIT 1`, [eventId])
+      return exists.rows[0] ? 'updated' : 'not_found'
+    }
 
     values.push(eventId)
     const idParam = values.length
     let fence = ''
+    let hasFence = false
     if (patch.expectedLeaseGeneration !== undefined) {
       values.push(patch.expectedLeaseGeneration)
       fence += ` AND lease_generation = $${values.length}`
+      hasFence = true
     }
     if (patch.expectedLeaseOwner !== undefined) {
       values.push(patch.expectedLeaseOwner)
       fence += ` AND lease_owner = $${values.length}`
+      hasFence = true
     }
     if (patch.expectedLeaseAtIso !== undefined) {
       values.push(patch.expectedLeaseAtIso)
       fence += ` AND lease_expires_at > $${values.length}::timestamptz`
+      hasFence = true
     }
-    await this.pool.query(
+    const res = await this.pool.query(
       `UPDATE webhook_events SET ${fields.join(', ')} WHERE id = $${idParam}${fence}`,
       values,
     )
+    if ((res.rowCount ?? 0) > 0) return 'updated'
+    if (!hasFence) return 'not_found'
+    const exists = await this.pool.query(`SELECT 1 FROM webhook_events WHERE id = $1 LIMIT 1`, [eventId])
+    return exists.rows[0] ? 'fenced' : 'not_found'
   }
 
   async recordDeliveryAttempt(input: Parameters<DriftHealStore['recordDeliveryAttempt']>[0]): Promise<DeliveryAttemptRecord | null> {
@@ -1458,8 +1519,37 @@ export class PostgresStore implements DriftHealStore {
     )
   }
 
-  async listAuditLogs(): Promise<AuditLogRecord[]> {
-    const { rows } = await this.pool.query(`SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT 200`)
+  async listAuditLogs(filter?: AuditLogFilter): Promise<AuditLogRecord[]> {
+    const conditions: string[] = []
+    const values: unknown[] = []
+    if (filter?.userRef) {
+      values.push(filter.userRef)
+      conditions.push(`user_ref = $${values.length}`)
+    }
+    if (filter?.action) {
+      values.push(filter.action)
+      conditions.push(`action = $${values.length}`)
+    }
+    if (filter?.from) {
+      values.push(filter.from)
+      conditions.push(`created_at >= $${values.length}::timestamptz`)
+    }
+    if (filter?.to) {
+      values.push(filter.to)
+      conditions.push(`created_at <= $${values.length}::timestamptz`)
+    }
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : ''
+    const limit = Math.min(Math.max(filter?.limit ?? 200, 1), 500)
+    const offset = Math.max(filter?.offset ?? 0, 0)
+    values.push(limit, offset)
+    const { rows } = await this.pool.query(
+      `SELECT id, user_ref, action, resource_type, resource_id, metadata, created_at
+       FROM audit_logs
+       ${whereClause}
+       ORDER BY created_at DESC, id DESC
+       LIMIT $${values.length - 1} OFFSET $${values.length}`,
+      values,
+    )
     return rows.map((row) => ({
       id: String(row.id),
       userRef: String(row.user_ref),
@@ -1541,7 +1631,8 @@ export class PostgresStore implements DriftHealStore {
         `UPDATE users
          SET email = NULL, name = NULL, password_hash = NULL,
              totp_secret_encrypted = NULL, totp_pending_secret_encrypted = NULL,
-             totp_enabled_at = NULL, legal_accepted_at = NULL, legal_version = NULL,
+             totp_enabled_at = NULL, totp_last_counter = -1,
+             legal_accepted_at = NULL, legal_version = NULL,
              erased_at = $2::timestamptz
          WHERE id = $1 AND erased_at IS NULL`,
         [userId, nowIso],

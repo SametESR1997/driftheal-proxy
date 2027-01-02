@@ -20,6 +20,7 @@ export type HealingRuleStatus = 'proposed' | 'approved' | 'rejected' | 'supersed
 export type HealingRuleSource = 'manual' | 'deterministic' | 'ai'
 export const MAX_ENDPOINTS_PER_OWNER = 20
 export const MAX_ACTIVE_SESSIONS_PER_USER = 10
+export const LAST_SEEN_UPDATE_INTERVAL_MS = 60_000
 
 export interface HealDecision {
   mode: EndpointMode
@@ -169,6 +170,7 @@ export interface AuditLogRecord {
 }
 
 export interface CreateEndpointInput {
+  id?: string
   ownerId: string
   name: string
   provider: Provider
@@ -215,12 +217,28 @@ export interface CreateRuleInput {
   source?: HealingRuleSource
 }
 
+export interface AuditLogFilter {
+  userRef?: string
+  action?: string
+  from?: string
+  to?: string
+  limit?: number
+  offset?: number
+}
+
 export type ClaimEventResult =
   | { outcome: 'claimed'; event: WebhookEventRecord }
   | { outcome: 'not_found' | 'erased' | 'busy' | 'not_replayable' }
 
 export type QueueEventReplayResult = 'queued' | 'not_found' | 'erased' | 'busy' | 'not_replayable'
 
+export type UpdateEventResult = 'updated' | 'fenced' | 'not_found'
+
+/**
+ * Store contract shared by PostgresStore and MemoryStore.
+ * Note: PostgresStore enforces UUID syntax on ID parameters (returning null / [] / false
+ * for malformed IDs). MemoryStore accepts arbitrary string IDs to simplify unit tests.
+ */
 export interface DriftHealStore extends WebhookStore {
   createUser(input: {
     email: string
@@ -246,7 +264,15 @@ export interface DriftHealStore extends WebhookStore {
   deleteSessionsByUser(userId: string): Promise<void>
 
   setPendingTotpSecret(userId: string, encryptedSecret: string): Promise<boolean>
-  enableTotp(userId: string, encryptedSecret: string, recoveryCodeHashes: string[], lastCounter: number, nowIso: string, exceptTokenHash: string): Promise<number | null>
+  enableTotp(
+    userId: string,
+    encryptedSecret: string,
+    recoveryCodeHashes: string[],
+    lastCounter: number,
+    nowIso: string,
+    exceptTokenHash: string,
+    expectedPendingSecretEncrypted?: string,
+  ): Promise<number | null>
   consumeTotpCounter(userId: string, counter: number, nowIso: string): Promise<boolean>
   consumeTotpRecoveryCode(userId: string, codeHash: string, nowIso: string): Promise<boolean>
   replaceTotpRecoveryCodes(userId: string, recoveryCodeHashes: string[], nowIso: string, exceptTokenHash: string): Promise<number | null>
@@ -258,7 +284,11 @@ export interface DriftHealStore extends WebhookStore {
     scopes: ApiTokenScope[]
     expiresAtIso: string
   }): Promise<ApiTokenRecord>
-  findApiToken(tokenHash: string, nowIso: string): Promise<ApiTokenRecord | null>
+  findApiToken(
+    tokenHash: string,
+    nowIso: string,
+    options?: { touchLastUsed?: boolean },
+  ): Promise<ApiTokenRecord | null>
   listApiTokensByOwner(ownerId: string): Promise<Array<Omit<ApiTokenRecord, 'tokenHash'>>>
   revokeApiToken(tokenId: string, ownerId: string, nowIso: string): Promise<boolean>
 
@@ -361,7 +391,7 @@ export interface DriftHealStore extends WebhookStore {
       expectedLeaseAtIso?: string
       lastError: string | null
     }>,
-  ): Promise<void>
+  ): Promise<UpdateEventResult>
 
   recordDeliveryAttempt(input: RecordDeliveryAttemptInput): Promise<DeliveryAttemptRecord | null>
   listDeliveryAttempts(eventId: string): Promise<DeliveryAttemptRecord[]>
@@ -383,7 +413,7 @@ export interface DriftHealStore extends WebhookStore {
   incrementRuleUsage(ruleId: string): Promise<void>
 
   recordAudit(input: AuditInput): Promise<void>
-  listAuditLogs(): Promise<AuditLogRecord[]>
+  listAuditLogs(filter?: AuditLogFilter): Promise<AuditLogRecord[]>
 
   purgeExpiredEvents(nowIso: string): Promise<number>
   purgeExpiredEventsForOwner(ownerId: string, nowIso: string): Promise<number>

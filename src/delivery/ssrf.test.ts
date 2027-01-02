@@ -321,7 +321,9 @@ describe('delivery worker retry & DLQ', () => {
     const store = new MemoryStore()
     const masterKey = generateMasterKey()
     const user = await store.createUser({ email: 'a@example.com', name: 'A', passwordHash: 'x:y' })
+    const endpointId = 'ep-ssrf-1'
     const endpoint = await store.createEndpoint({
+      id: endpointId,
       ownerId: user.id,
       name: 'EP',
       provider: 'custom',
@@ -330,6 +332,7 @@ describe('delivery worker retry & DLQ', () => {
       authConfigEncrypted: encryptSecret(
         JSON.stringify({ type: 'shared_secret', headerName: 'x-webhook-secret', secret: 's' }),
         masterKey,
+        { scope: 'endpoint', id: endpointId, ownerId: user.id, purpose: 'auth_config' },
       ),
       targetSecretEncrypted: null,
       mode: 'safe',

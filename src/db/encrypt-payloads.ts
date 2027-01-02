@@ -10,13 +10,14 @@ import {
   parsePreviousMasterKeys,
 } from '../crypto/payload.ts'
 import { parseMasterKey, sha256Hex } from '../crypto/secrets.ts'
-import { rotateStoredSecrets, verifyStoredSecrets } from './secret-rotation.ts'
+import { migrateSecretsToV2, rotateStoredSecrets, verifyStoredSecrets } from './secret-rotation.ts'
 import { normalizeDatabaseUrl } from './config.ts'
 
 const args = new Set(process.argv.slice(2))
 const dryRun = args.has('--dry-run')
 const verifyOnly = args.has('--verify-only')
 const rotateKeys = args.has('--rotate')
+const migrateSecretsV2 = args.has('--migrate-secrets-v2')
 const BATCH_SIZE = 100
 
 const rawDatabaseUrl = process.env.DATABASE_URL_UNPOOLED || process.env.DATABASE_URL
@@ -90,9 +91,11 @@ async function main() {
       verified += secretVerification.verified
       failed += secretVerification.failures.length
       for (const item of secretVerification.failures) {
-        console.error(`Verification failed for ${item.table} record ${item.id} field ${item.column}: not encrypted with active key`)
+        console.error(`Verification failed for ${item.table} record ${item.id} field ${item.column}: not encrypted with active key and v2 AAD context`)
       }
-      console.log(`Verification complete: verified=${verified} failed=${failed}`)
+      console.log(
+        `Verification complete: verified=${verified} failed=${failed} secretsTotal=${secretVerification.total} secretsV1Remaining=${secretVerification.v1Remaining}`,
+      )
       if (failed > 0) process.exitCode = 1
       return
     } finally {
@@ -188,6 +191,38 @@ async function main() {
     if (batchCount < BATCH_SIZE) break
   }
 
+  // Phase 1b: Optional standalone Secret v2 AAD migration (v1 -> v2 envelope with context AAD).
+  if (migrateSecretsV2 && !rotateKeys && failed === 0) {
+    const secretClient = await pool.connect()
+    try {
+      await secretClient.query('BEGIN')
+      const secretResult = await migrateSecretsToV2(secretClient, activeKey, previousKeys, dryRun)
+      migrated += secretResult.migratedFromV1
+      if (secretResult.failures.length > 0) {
+        failed += secretResult.failures.length
+        for (const item of secretResult.failures) {
+          console.error(`Secret v2 migration failed for ${item.table} record ${item.id} field ${item.column}`)
+        }
+        await secretClient.query('ROLLBACK')
+        process.exitCode = 1
+      } else if (dryRun) {
+        await secretClient.query('ROLLBACK')
+      } else {
+        await secretClient.query('COMMIT')
+      }
+      console.log(
+        `Secret v2 migration summary (dryRun=${dryRun}): total=${secretResult.total} migratedFromV1=${secretResult.migratedFromV1} alreadyV2=${secretResult.verified} v1Remaining=${secretResult.v1Remaining} failed=${secretResult.failures.length}`,
+      )
+    } catch (err) {
+      await secretClient.query('ROLLBACK')
+      failed += 1
+      console.error(`Secret v2 migration failed: ${err instanceof Error ? err.message : 'migrate_error'}`)
+      process.exitCode = 1
+    } finally {
+      secretClient.release()
+    }
+  }
+
   // Phase 2: Optional key rotation re-encryption in bounded batches.
   if (rotateKeys && failed === 0) {
     let lastId = '00000000-0000-0000-0000-000000000000'
@@ -275,6 +310,9 @@ async function main() {
         await secretClient.query('BEGIN')
         const secretResult = await rotateStoredSecrets(secretClient, activeKey, previousKeys, dryRun)
         rotated += secretResult.rotated
+        console.log(
+          `Stored secret rotation summary (dryRun=${dryRun}): total=${secretResult.total} rotated=${secretResult.rotated} migratedFromV1=${secretResult.migratedFromV1} v1Remaining=${secretResult.v1Remaining} verified=${secretResult.verified} failed=${secretResult.failures.length}`,
+        )
         if (secretResult.failures.length > 0) {
           failed += secretResult.failures.length
           for (const item of secretResult.failures) {

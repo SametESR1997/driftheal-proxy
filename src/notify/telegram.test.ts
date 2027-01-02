@@ -77,7 +77,9 @@ describe('Telegram alerts & secure callback authorization', () => {
     })
 
     const user = await store.createUser({ email: 'tg@example.com', name: 'TG', passwordHash: 'a:b', locale: 'de' })
+    const epId = 'ep-tg-1'
     const ep = await store.createEndpoint({
+      id: epId,
       ownerId: user.id,
       name: 'Orders TG',
       provider: 'custom',
@@ -86,6 +88,7 @@ describe('Telegram alerts & secure callback authorization', () => {
       authConfigEncrypted: encryptSecret(
         JSON.stringify({ type: 'shared_secret', headerName: 'x-webhook-secret', secret: 'src' }),
         masterKey,
+        { scope: 'endpoint', id: epId, ownerId: user.id, purpose: 'auth_config' },
       ),
       targetSecretEncrypted: null,
       mode: 'safe',
@@ -202,7 +205,9 @@ describe('Telegram alerts & secure callback authorization', () => {
     const notify = createTelegramNotifier(telegramConfig)
     const app = createApp({ store, masterKey, telegram: telegramConfig, notifyDrift: notify })
 
+    const epBId = 'ep-tg-b'
     const epB = await store.createEndpoint({
+      id: epBId,
       ownerId: ownerB.id,
       name: 'B EP',
       provider: 'custom',
@@ -211,6 +216,7 @@ describe('Telegram alerts & secure callback authorization', () => {
       authConfigEncrypted: encryptSecret(
         JSON.stringify({ type: 'shared_secret', headerName: 'x-webhook-secret', secret: 's' }),
         masterKey,
+        { scope: 'endpoint', id: epBId, ownerId: ownerB.id, purpose: 'auth_config' },
       ),
       targetSecretEncrypted: null,
       mode: 'safe',

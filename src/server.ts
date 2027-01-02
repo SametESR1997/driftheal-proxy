@@ -10,6 +10,7 @@ import { processDueEvents } from './delivery/worker.ts'
 import { createBrevoPasswordResetSender, loadBrevoEmailConfigFromEnv } from './notify/email.ts'
 import { createTelegramNotifier, loadTelegramConfigFromEnv } from './notify/telegram.ts'
 import { normalizeDatabaseUrl } from './db/config.ts'
+import { parseMaintenanceRetryAfterSec } from './maintenance.ts'
 import { defaultLogger, sanitizeErrorCode } from './observability/logger.ts'
 import { defaultMetrics } from './observability/metrics.ts'
 import { MemoryStore } from './store/memory.ts'
@@ -38,6 +39,7 @@ if (maintenanceMode) {
     supportEmail: process.env.MAIL_SUPPORT_EMAIL?.trim() || undefined,
     logger,
     maintenanceMode: true,
+    maintenanceRetryAfterSec: parseMaintenanceRetryAfterSec(process.env.MAINTENANCE_RETRY_AFTER_SEC),
   })
   const server = serve({
     fetch: app.fetch,
@@ -100,7 +102,10 @@ if (maintenanceMode) {
 
   const purgeExpiredData = async () => {
     try {
-      await store.purgeExpiredEvents(new Date().toISOString())
+      const purgedEvents = await store.purgeExpiredEvents(new Date().toISOString())
+      if (purgedEvents > 0) {
+        defaultMetrics.incCounter('driftheal_retention_purged_total', { outcome: 'events' }, purgedEvents)
+      }
     } catch (err) {
       logger.error({
         component: 'retention',
@@ -110,7 +115,10 @@ if (maintenanceMode) {
       })
     }
     try {
-      await store.purgeExpiredSessions(new Date().toISOString())
+      const purgedSessions = await store.purgeExpiredSessions(new Date().toISOString())
+      if (purgedSessions > 0) {
+        defaultMetrics.incCounter('driftheal_retention_purged_total', { outcome: 'sessions' }, purgedSessions)
+      }
     } catch (err) {
       logger.error({
         component: 'retention',
@@ -140,6 +148,7 @@ if (maintenanceMode) {
   }
   const authRateLimitMax = parseOptionalPositiveInt(process.env.AUTH_RATE_LIMIT_MAX)
   const webhookRateLimitMax = parseOptionalPositiveInt(process.env.WEBHOOK_RATE_LIMIT_MAX)
+  const webhookPreAuthRateLimitMax = parseOptionalPositiveInt(process.env.WEBHOOK_PRE_AUTH_RATE_LIMIT_MAX)
   const webhookAuthFailureRateLimitMax = parseOptionalPositiveInt(process.env.WEBHOOK_AUTH_FAILURE_RATE_LIMIT_MAX)
   const replayEventsRateLimitMax = parseOptionalPositiveInt(process.env.REPLAY_EVENTS_RATE_LIMIT_MAX)
 
@@ -247,6 +256,7 @@ if (maintenanceMode) {
     trustedProxyHops,
     authRateLimitMax,
     webhookRateLimitMax,
+    webhookPreAuthRateLimitMax,
     webhookAuthFailureRateLimitMax,
     replayEventsRateLimitMax,
     urlPolicy: { allowHttpForDev },

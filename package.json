@@ -1,6 +1,6 @@
 {
   "name": "driftheal-proxy",
-  "version": "0.7.3",
+  "version": "0.7.4",
   "description": "Webhook proxy and reliability dashboard with schema drift detection, durable delivery, scoped CLI access, and owner-operated WSS tunnels.",
   "repository": {
     "type": "git",

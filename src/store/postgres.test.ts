@@ -267,14 +267,55 @@ describe('PostgresStore SQL contract', () => {
     await store.listEventsForOwner(ownerId, { query: 'wh-123', limit: 50 })
     assert.ok(calls[1].text.includes('idempotency_key = $2::text'))
 
-    await store.updateEvent(eventId, {
+    const updateOutcome = await store.updateEvent(eventId, {
       status: 'delivered',
       expectedLeaseGeneration: 7,
       expectedLeaseOwner: 'worker-a',
       expectedLeaseAtIso: '2026-12-27T00:00:00.000Z',
     })
+    assert.equal(updateOutcome, 'not_found')
     assert.ok(calls[2].text.includes('lease_generation = $3'))
     assert.ok(calls[2].text.includes('lease_owner = $4'))
     assert.ok(calls[2].text.includes('lease_expires_at > $5::timestamptz'))
+  })
+
+  it('returns fenced when updateEvent misses the lease predicate on an existing row', async () => {
+    const fakePool: PgQueryable = {
+      async query(text) {
+        if (text.startsWith('UPDATE webhook_events')) return { rows: [], rowCount: 0 }
+        if (text.startsWith('SELECT 1 FROM webhook_events')) return { rows: [{ '?column?': 1 }], rowCount: 1 }
+        return { rows: [], rowCount: 0 }
+      },
+    }
+    const store = new PostgresStore(fakePool, createPayloadKeyRing(generateMasterKey()))
+    const outcome = await store.updateEvent('00000000-0000-4000-8000-000000000002', {
+      status: 'delivered',
+      expectedLeaseGeneration: 1,
+      expectedLeaseOwner: 'stale-worker',
+      expectedLeaseAtIso: '2026-12-27T00:00:00.000Z',
+    })
+    assert.equal(outcome, 'fenced')
+  })
+
+  it('uses a read-only SELECT for api token heartbeat validation and throttles last_seen/last_used writes', async () => {
+    const calls: Array<{ text: string; values: unknown[] }> = []
+    const fakePool: PgQueryable = {
+      async query(text, values = []) {
+        calls.push({ text, values })
+        return { rows: [], rowCount: 0 }
+      },
+    }
+    const store = new PostgresStore(fakePool, createPayloadKeyRing(generateMasterKey()))
+    await store.findApiToken('tok-hash', '2027-01-01T00:00:00.000Z', { touchLastUsed: false })
+    assert.match(calls[0].text, /^SELECT \* FROM api_tokens/)
+    assert.doesNotMatch(calls[0].text, /UPDATE api_tokens/)
+
+    await store.findApiToken('tok-hash', '2027-01-01T00:00:00.000Z')
+    assert.match(calls[1].text, /WITH touched AS/)
+    assert.match(calls[1].text, /last_used_at <= \$2::timestamptz - make_interval\(secs => \$3\)/)
+
+    await store.findSession('sess-hash', '2027-01-01T00:00:00.000Z')
+    assert.match(calls[2].text, /WITH touched AS/)
+    assert.match(calls[2].text, /last_seen_at <= \$2::timestamptz - make_interval\(secs => \$3\)/)
   })
 })

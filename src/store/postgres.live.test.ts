@@ -1,12 +1,31 @@
 import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
 import { describe, it } from 'node:test'
 import pg from 'pg'
 import { createPayloadKeyRing } from '../crypto/payload.ts'
 import { encryptSecret, generateMasterKey, sha256Hex } from '../crypto/secrets.ts'
+import { registerStoreParitySuite } from './parity-suite.ts'
 import { PostgresStore } from './postgres.ts'
 
 const databaseUrl = process.env.DATABASE_URL
 const requireLivePg = process.env.REQUIRE_LIVE_PG === '1'
+
+if (databaseUrl) {
+  registerStoreParitySuite('PostgresStore', {
+    async createStore() {
+      const pool = new pg.Pool({ connectionString: databaseUrl })
+      const masterKey = generateMasterKey()
+      const store = new PostgresStore(pool, createPayloadKeyRing(masterKey))
+      return {
+        store,
+        masterKey,
+        async cleanup() {
+          await pool.end()
+        },
+      }
+    },
+  })
+}
 
 describe('PostgresStore live integration', { skip: !databaseUrl && !requireLivePg }, () => {
   it('supports encrypted payloads, atomic replay/lease concurrency, idempotency, rule versioning, tenant isolation, retention purge, and GDPR erasure', async () => {
@@ -53,12 +72,19 @@ describe('PostgresStore live integration', { skip: !databaseUrl && !requireLiveP
       assert.ok(await store.purgeExpiredSessions(new Date().toISOString()) >= 1)
       assert.equal(await store.findSession(expiredSessionTokenHash, new Date().toISOString()), null)
 
+      const endpointId = randomUUID()
       const authEncrypted = encryptSecret(
         JSON.stringify({ type: 'shared_secret', headerName: 'x-webhook-secret', secret: 'pg-src' }),
         masterKey,
+        { scope: 'endpoint', id: endpointId, ownerId: userA.id, purpose: 'auth_config' },
       )
-      const targetEncrypted = encryptSecret('pg-dst', masterKey)
+      const targetEncrypted = encryptSecret(
+        'pg-dst',
+        masterKey,
+        { scope: 'endpoint', id: endpointId, ownerId: userA.id, purpose: 'target_secret' },
+      )
       const endpoint = await store.createEndpoint({
+        id: endpointId,
         ownerId: userA.id,
         name: 'PG Orders',
         provider: 'stripe',
@@ -156,12 +182,13 @@ describe('PostgresStore live integration', { skip: !databaseUrl && !requireLiveP
       assert.ok(await store.findNextDueEventAt(claimNowIso))
       assert.ok(await store.countQueueEvents() >= 1)
       assert.ok(await store.countDlqEvents() >= 0)
-      await store.updateEvent(eventId, {
+      const fencedResult = await store.updateEvent(eventId, {
         status: 'delivered',
         expectedLeaseGeneration: (w1[0] ?? w2[0]).leaseGeneration,
         expectedLeaseOwner: activeOwner,
         expectedLeaseAtIso: new Date(Date.parse(claimNowIso) + 31_000).toISOString(),
       })
+      assert.equal(fencedResult, 'fenced')
       assert.equal((await store.findEventById(eventId))?.status, 'accepted')
 
       // Atomic password reset attempt counter caps parallel guesses at 5.
@@ -360,8 +387,18 @@ describe('PostgresStore live integration', { skip: !databaseUrl && !requireLiveP
       assert.equal(erasedEvent?.rawBody.byteLength, 0)
       assert.equal(erasedEvent?.transformedBody, null)
 
-      const audits = await store.listAuditLogs()
+      const audits = await store.listAuditLogs({ userRef: userARef })
       assert.ok(audits.some((a) => a.action === 'account.erased' && a.userRef === userARef))
+
+      // Verify PostgreSQL CHECK constraints enforce max_body_bytes and event status.
+      await assert.rejects(
+        () => pool.query(`UPDATE endpoints SET max_body_bytes = 99999999 WHERE id = $1`, [endpoint.id]),
+        (err: unknown) => typeof err === 'object' && err !== null && (err as { code?: string }).code === '23514',
+      )
+      await assert.rejects(
+        () => pool.query(`UPDATE webhook_events SET status = 'valid' WHERE id = $1`, [eventId]),
+        (err: unknown) => typeof err === 'object' && err !== null && (err as { code?: string }).code === '23514',
+      )
     } finally {
       await pool.end()
     }

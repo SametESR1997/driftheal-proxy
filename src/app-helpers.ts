@@ -58,6 +58,7 @@ export interface AppConfig {
   trustedProxyHops?: number
   authRateLimitMax?: number
   webhookRateLimitMax?: number
+  webhookPreAuthRateLimitMax?: number
   webhookAuthFailureRateLimitMax?: number
   replayEventsRateLimitMax?: number
   checkReady?: () => Promise<boolean>
@@ -65,6 +66,7 @@ export interface AppConfig {
   metrics?: MetricsRegistry
   logger?: Logger
   maintenanceMode?: boolean
+  maintenanceRetryAfterSec?: number
   requireTotpMfa?: boolean
 }
 
@@ -126,7 +128,14 @@ export function sanitizeEndpoint(ep: EndpointRecord, masterKey?: Buffer, previou
   let standardAuth: Partial<{ algorithm: 'v1' | 'v2a'; endpointId: string }> = {}
   if (ep.authType === 'standard_webhooks' && ep.authConfigEncrypted && masterKey) {
     try {
-      const auth = JSON.parse(decryptSecretWithKeyRing(ep.authConfigEncrypted, masterKey, previousMasterKeys)) as {
+      const auth = JSON.parse(
+        decryptSecretWithKeyRing(
+          ep.authConfigEncrypted,
+          masterKey,
+          { scope: 'endpoint', id: ep.id, ownerId: ep.ownerId, purpose: 'auth_config' },
+          previousMasterKeys,
+        ),
+      ) as {
         algorithm?: 'v1' | 'v2a'; endpointId?: string
       }
       standardAuth = { algorithm: auth.algorithm, endpointId: auth.endpointId }

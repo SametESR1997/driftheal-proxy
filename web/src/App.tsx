@@ -14,6 +14,8 @@ import {
 } from './api.ts'
 import { TurnstileWidget } from './components/TurnstileWidget.tsx'
 import { LegalPage } from './components/LegalPage.tsx'
+import { BatchReplayControls } from './components/BatchReplayControls.tsx'
+import { AccountErasurePanel } from './components/AccountErasurePanel.tsx'
 import { LEGAL_DOC_LIST, LEGAL_VERSION, legalDocFromPathname, type LegalDocId } from './legal.ts'
 import { validateMaskPathsInput } from './maskPaths.ts'
 import { formatDateTime, formatNumber, isSupportedLocale, LOCALE_NAMES, setActiveLocale, SUPPORTED_LOCALES, translate, translateEnum, translatePlural, translateProvider, type Locale } from './i18n.ts'
@@ -295,7 +297,7 @@ function AuthView({
 }) {
   const [mode, setMode] = useState<AuthMode>('login')
   const [publicConfig, setPublicConfig] = useState<AppPublicConfig>({
-    appVersion: '0.7.3',
+    appVersion: '0.7.4',
     legalVersion: LEGAL_VERSION,
     turnstileSiteKey: null,
     passwordResetEnabled: false,
@@ -1314,37 +1316,11 @@ function EventsTab({
   const searchId = useId()
   const [selectedIds, setSelectedIds] = useState<string[]>([])
   const [batchPreview, setBatchPreview] = useState<string | null>(null)
-  const [batchBusy, setBatchBusy] = useState(false)
   const updateSelection = (id: string, selected: boolean) => {
     setBatchPreview(null)
     setSelectedIds((current) => selected
       ? current.includes(id) || current.length >= 25 ? current : [...current, id]
       : current.filter((item) => item !== id))
-  }
-  const previewBatch = async () => {
-    setBatchBusy(true)
-    try {
-      const result = await onReplayBatch(selectedIds, true)
-      setBatchPreview(translate('ui.batch_preview_eligible_skipped', {
-        eligible: formatNumber(result.eligibleCount ?? 0),
-        skipped: formatNumber(result.skippedCount),
-      }))
-    } finally {
-      setBatchBusy(false)
-    }
-  }
-  const queueBatch = async () => {
-    setBatchBusy(true)
-    try {
-      const result = await onReplayBatch(selectedIds, false)
-      setBatchPreview(translate('ui.batch_preview_queued_skipped', {
-        queued: formatNumber(result.acceptedCount ?? 0),
-        skipped: formatNumber(result.skippedCount),
-      }))
-      setSelectedIds([])
-    } finally {
-      setBatchBusy(false)
-    }
   }
   return (
     <>
@@ -1376,13 +1352,13 @@ function EventsTab({
             <option value="erased">{translate("event_status.erased")}</option>
           </select>
         </div>
-        <div className="row" style={{ marginTop: 12 }}>
-          <button type="button" className="secondary" disabled={!selectedIds.length || batchBusy} onClick={() => void previewBatch()}>
-            {translate("ui.preview_batch")}{selectedIds.length}{translate("ui.right_parenthesis")}</button>
-          <button type="button" disabled={!selectedIds.length || batchBusy || !batchPreview} onClick={() => void queueBatch()}>
-            {translate("ui.queue_eligible_events")}</button>
-          {batchPreview ? <span className="muted" aria-live="polite">{batchPreview}</span> : null}
-        </div>
+        <BatchReplayControls
+          selectedIds={selectedIds}
+          batchPreview={batchPreview}
+          onBatchPreviewChange={setBatchPreview}
+          onClearSelection={() => setSelectedIds([])}
+          onReplayBatch={onReplayBatch}
+        />
       </section>
       {events.length === 0 ? (
         <section className="card">
@@ -1535,24 +1511,6 @@ function PrivacyTab({
   onPurge: () => Promise<void>
   onErase: (input: { currentPassword: string; mfaCode: string }) => Promise<void>
 }) {
-  const [confirmErase, setConfirmErase] = useState(false)
-  const [currentPassword, setCurrentPassword] = useState('')
-  const [mfaCode, setMfaCode] = useState('')
-  const [pending, setPending] = useState(false)
-  const [error, setError] = useState(false)
-  const passwordId = useId()
-  const mfaId = useId()
-  const erase = async () => {
-    setPending(true)
-    setError(false)
-    try {
-      await onErase({ currentPassword, mfaCode })
-    } catch {
-      setError(true)
-    } finally {
-      setPending(false)
-    }
-  }
   return (
     <section className="card">
       <h2>{translate("ui.privacy_and_data_erasure")}</h2>
@@ -1563,30 +1521,7 @@ function PrivacyTab({
       <div className="row">
         <button type="button" className="secondary" onClick={() => void onPurge()}>
           {translate("ui.purge_expired_events")}</button>
-        {!confirmErase ? (
-          <button type="button" className="danger" onClick={() => setConfirmErase(true)}>
-            {translate("ui.erase_account_and_data")}</button>
-        ) : (
-          <div className="settings-password-row">
-            <div className="field">
-              <label htmlFor={passwordId}>{translate('ui.current_password_to_confirm')}</label>
-              <input id={passwordId} type="password" autoComplete="current-password" value={currentPassword} onChange={(event) => setCurrentPassword(event.target.value)} />
-            </div>
-            <div className="field">
-              <label htmlFor={mfaId}>{translate('ui.authenticator_or_recovery_code')}</label>
-              <input id={mfaId} value={mfaCode} autoComplete="one-time-code" onChange={(event) => setMfaCode(event.target.value)} />
-            </div>
-            {error ? <div className="notice error" role="alert">{translate('ui.sensitive_action_failed')}</div> : null}
-            <div className="row">
-              <button type="button" className="danger" disabled={pending || !currentPassword || !mfaCode} onClick={() => void erase()}>
-                {translate(pending ? 'ui.please_wait' : 'ui.confirm_erasure_irreversible')}
-              </button>
-              <button type="button" className="secondary" disabled={pending} onClick={() => setConfirmErase(false)}>
-                {translate('ui.cancel')}
-              </button>
-            </div>
-          </div>
-        )}
+        <AccountErasurePanel onErase={onErase} />
       </div>
     </section>
   )
@@ -2215,7 +2150,7 @@ export function App() {
           </div>
           <h1>{translate("ui.driftheal")}</h1>
           <p className="muted">{translate("ui.loading_your_workspace")}</p>
-          <span className="loading-version">{translate("ui.version")} {" "}{translate("ui.0_7_3")}</span>
+          <span className="loading-version">{translate("ui.version")} {" "}{translate("ui.0_7_4")}</span>
         </section>
       </main>
     )

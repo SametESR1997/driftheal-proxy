@@ -1,0 +1,184 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_DB: driftheal_test
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres_ci_test_only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d driftheal_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      DATABASE_URL: postgresql://postgres:postgres_ci_test_only@127.0.0.1:5432/driftheal_test
+      DATABASE_URL_UNPOOLED: postgresql://postgres:postgres_ci_test_only@127.0.0.1:5432/driftheal_test
+      REQUIRE_LIVE_PG: "1"
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 12.31.0
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - name: Verify tag matches package versions and CHANGELOG
+        id: version
+        env:
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const tag = process.env.GITHUB_REF_NAME || "";
+            if (!/^v\d+\.\d+\.\d+$/.test(tag)) {
+              throw new Error(`Invalid release tag format: ${tag}`);
+            }
+            const version = tag.slice(1);
+            const rootPkg = JSON.parse(fs.readFileSync("package.json", "utf8")).version;
+            const cliPkg = JSON.parse(fs.readFileSync("packages/cli/package.json", "utf8")).version;
+            const openapi = JSON.parse(fs.readFileSync("docs/openapi.json", "utf8")).info.version;
+            const versionTs = fs.readFileSync("src/version.ts", "utf8");
+            const appVersionMatch = /APP_VERSION\s*=\s*[\x27"]([^"\x27]+)[\x27"]/.exec(versionTs);
+            const appVersion = appVersionMatch ? appVersionMatch[1] : "";
+            const changelog = fs.readFileSync("CHANGELOG.md", "utf8");
+            const hasSection = new RegExp(`^## \\[${version.replace(/\./g, "\\.")}\\]`, "m").test(changelog);
+            const checks = { rootPkg, cliPkg, openapi, appVersion };
+            for (const [name, actual] of Object.entries(checks)) {
+              if (actual !== version) {
+                throw new Error(`Version mismatch for ${name}: expected ${version}, got ${actual}`);
+              }
+            }
+            if (!hasSection) {
+              throw new Error(`CHANGELOG.md missing section ## [${version}]`);
+            }
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `version=${version}\n`);
+            console.log(`Version checks passed for v${version}`);
+          '
+      - run: pnpm install --frozen-lockfile
+      - name: Audit production dependencies
+        run: pnpm audit --prod --audit-level=high
+      - run: pg_isready -h 127.0.0.1 -p 5432 -U postgres -d driftheal_test
+      - run: pnpm run db:migrate
+      - name: Verify SQL migrations are idempotent
+        run: pnpm run db:migrate
+      - run: pnpm run check:i18n
+      - run: pnpm run check:crypto
+      - run: pnpm run check:asvs
+      - run: pnpm run typecheck
+      - run: pnpm run lint
+      - run: pnpm test
+      - run: pnpm run test:load
+      - run: pnpm run build:web
+      - run: pnpm run build:cli
+
+  docker:
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Normalize image name
+        id: image
+        run: |
+          echo "name=ghcr.io/$(echo '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+      - name: Build and push versioned image (no latest tag)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.image.outputs.name }}:${{ needs.verify.outputs.version }}
+          labels: |
+            org.opencontainers.image.version=${{ needs.verify.outputs.version }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+
+  cli:
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 12.31.0
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          registry-url: https://registry.npmjs.org
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run build:cli
+      - name: Publish driftheal-cli with provenance when token is configured
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "$NODE_AUTH_TOKEN" ]; then
+            echo "NPM_TOKEN not configured; skipping npm publish."
+            exit 0
+          fi
+          npm publish ./packages/cli --access public --provenance
+
+  release:
+    needs: [verify, docker, cli]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Extract changelog notes
+        id: notes
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const version = process.env.VERSION;
+            const changelog = fs.readFileSync("CHANGELOG.md", "utf8");
+            const lines = changelog.split(/\r?\n/);
+            const start = lines.findIndex((line) => line.startsWith(`## [${version}]`));
+            let body = `DriftHeal Proxy v${version}`;
+            if (start !== -1) {
+              const rest = lines.slice(start + 1);
+              const nextHeading = rest.findIndex((line) => line.startsWith("## ["));
+              const section = (nextHeading === -1 ? rest : rest.slice(0, nextHeading)).join("\n").trim();
+              if (section) body = section;
+            }
+            fs.writeFileSync("release-notes.md", body + "\n", "utf8");
+          '
+      - name: Create draft GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          gh release create "$TAG" \
+            --draft \
+            --title "DriftHeal Proxy v${VERSION}" \
+            --notes-file release-notes.md

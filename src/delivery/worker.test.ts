@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import { encryptSecret, generateMasterKey, sha256Hex } from '../crypto/secrets.ts'
+import { MetricsRegistry } from '../observability/metrics.ts'
 import { MemoryStore } from '../store/memory.ts'
 import {
   computeJitteredBackoffMs,
@@ -15,7 +16,9 @@ async function setupFixture(opts?: { goldenSchema?: Record<string, unknown> | nu
   const masterKey = generateMasterKey()
   const userA = await store.createUser({ email: 'a@example.com', name: 'A', passwordHash: 'x:y' })
   const userB = await store.createUser({ email: 'b@example.com', name: 'B', passwordHash: 'x:y' })
+  const endpointId = 'ep-worker-1'
   const endpoint = await store.createEndpoint({
+    id: endpointId,
     ownerId: userA.id,
     name: 'EP',
     provider: 'custom',
@@ -24,6 +27,7 @@ async function setupFixture(opts?: { goldenSchema?: Record<string, unknown> | nu
     authConfigEncrypted: encryptSecret(
       JSON.stringify({ type: 'shared_secret', headerName: 'x-webhook-secret', secret: 's' }),
       masterKey,
+      { scope: 'endpoint', id: endpointId, ownerId: userA.id, purpose: 'auth_config' },
     ),
     targetSecretEncrypted: null,
     mode: 'safe',
@@ -219,10 +223,16 @@ describe('replay atomicity and race conditions', () => {
 describe('bounded delivery concurrency', () => {
   it('runs different endpoints concurrently while preserving per-endpoint order', async () => {
     const { store, masterKey, userA, endpoint } = await setupFixture()
+    const otherEndpointId = 'ep-worker-2'
     const otherEndpoint = await store.createEndpoint({
+      id: otherEndpointId,
       ownerId: userA.id, name: 'EP 2', provider: 'custom', targetUrl: 'https://hooks.example.com/receive-2',
       authType: 'shared_secret',
-      authConfigEncrypted: encryptSecret(JSON.stringify({ type: 'shared_secret', headerName: 'x-hook-secret', secret: 's' }), masterKey),
+      authConfigEncrypted: encryptSecret(
+        JSON.stringify({ type: 'shared_secret', headerName: 'x-hook-secret', secret: 's' }),
+        masterKey,
+        { scope: 'endpoint', id: otherEndpointId, ownerId: userA.id, purpose: 'auth_config' },
+      ),
       targetSecretEncrypted: null, mode: 'safe', goldenSchema: null, retentionDays: 30,
       maxBodyBytes: 1024 * 1024,
     })
@@ -444,7 +454,9 @@ describe('worker lease separation and crash recovery', () => {
 
   it('isolates poison events so another tenant healthy event still delivers in the same batch', async () => {
     const { store, masterKey, userB, endpoint: epA, eventId: poisonId } = await setupFixture()
+    const epBId = 'ep-worker-b'
     const epB = await store.createEndpoint({
+      id: epBId,
       ownerId: userB.id,
       name: 'EP B',
       provider: 'shopify',
@@ -453,6 +465,7 @@ describe('worker lease separation and crash recovery', () => {
       authConfigEncrypted: encryptSecret(
         JSON.stringify({ type: 'shared_secret', headerName: 'x-webhook-secret', secret: 's' }),
         masterKey,
+        { scope: 'endpoint', id: epBId, ownerId: userB.id, purpose: 'auth_config' },
       ),
       targetSecretEncrypted: null,
       mode: 'safe',
@@ -585,5 +598,58 @@ describe('worker lease separation and crash recovery', () => {
     assert.equal(after?.status, 'delivered')
     assert.equal(after?.healDecision, null)
     assert.equal(after?.driftSummary, null)
+  })
+
+  it('detects fenced updateEvent after delivery, increments metrics, logs warning, and preserves newer lease state', async () => {
+    const { store, masterKey, eventId } = await setupFixture()
+    const [claimed] = await store.listDueEvents('2026-12-26T10:00:00.000Z', 1, 30_000, 'stale-worker')
+    assert.ok(claimed)
+
+    const metrics = new MetricsRegistry()
+    const logs: Array<Record<string, unknown>> = []
+    const logger = {
+      debug: (e: Record<string, unknown>) => logs.push(e),
+      info: (e: Record<string, unknown>) => logs.push(e),
+      warn: (e: Record<string, unknown>) => logs.push(e),
+      error: (e: Record<string, unknown>) => logs.push(e),
+    }
+
+    const outcome = await processSingleEvent(claimed, {
+      store,
+      masterKey,
+      metrics,
+      logger: logger as never,
+      nowMs: () => Date.parse('2026-12-26T10:00:05.000Z'),
+      deliver: async () => {
+        // Simulate lease expiration and takeover by a newer worker mid-flight before final updateEvent.
+        await store.recoverExpiredLeases('2026-12-26T10:01:00.000Z')
+        await store.listDueEvents('2026-12-26T10:01:00.000Z', 1, 30_000, 'fresh-worker')
+        // Keep the stale recordDeliveryAttempt path passing once so we specifically exercise the post_delivery updateEvent fence.
+        const origRecord = store.recordDeliveryAttempt.bind(store)
+        store.recordDeliveryAttempt = async (input) => {
+          store.recordDeliveryAttempt = origRecord
+          return {
+            id: 'attempt-stale',
+            eventId: input.eventId,
+            attemptNumber: input.attemptNumber,
+            statusCode: input.statusCode,
+            errorCode: input.errorCode,
+            durationMs: input.durationMs,
+            attemptedAtIso: input.attemptedAtIso,
+          }
+        }
+        return { ok: true, statusCode: 200, errorCode: null, durationMs: 12 }
+      },
+    })
+
+    assert.equal(outcome, 'skipped')
+    assert.equal(metrics.getCounter('driftheal_fenced_events_total', { outcome: 'post_delivery' }), 1)
+    assert.equal(metrics.getCounter('driftheal_deliveries_succeeded_total', { provider: 'custom', mode: 'safe' }), 0)
+    assert.ok(logs.some((entry) => entry.operation === 'update_event' && entry.outcome === 'fenced'))
+
+    const current = await store.findEventById(eventId)
+    assert.equal(current?.status, 'accepted')
+    assert.equal(current?.leaseOwner, 'fresh-worker')
+    assert.equal(current?.leaseGeneration, 2)
   })
 })
