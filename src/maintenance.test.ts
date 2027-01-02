@@ -24,7 +24,7 @@ describe('maintenance mode', () => {
 
     const health = await app.request('/health')
     assert.equal(health.status, 200)
-    assert.deepEqual(await health.json(), { status: 'ok', version: '0.7.3' })
+    assert.deepEqual(await health.json(), { status: 'ok', version: '0.7.4' })
 
     const root = await app.request('/', { headers: { accept: 'text/html' } })
     assert.equal(root.status, 503)
@@ -58,5 +58,18 @@ describe('maintenance mode', () => {
     }
 
     assert.equal(storeTouched, false)
+  })
+
+  it('supports configurable Retry-After with a 300-second default', async () => {
+    assert.equal(MAINTENANCE_RETRY_AFTER_SEC, 300)
+    const app = createApp({
+      store: new MemoryStore(),
+      masterKey: generateMasterKey(),
+      maintenanceMode: true,
+      maintenanceRetryAfterSec: 120,
+    })
+    const res = await app.request('/ready')
+    assert.equal(res.status, 503)
+    assert.equal(res.headers.get('retry-after'), '120')
   })
 })

@@ -6,6 +6,33 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.7.4] - 2027-01-02
+
+### Security
+
+- Upgraded endpoint and TOTP secret encryption to context-bound `v2:` AES-256-GCM envelopes with AAD binding scope, resource ID, owner ID, and purpose (`auth_config`, `target_secret`, `totp_active`, `totp_pending`), rejecting cross-endpoint, cross-owner, and cross-purpose ciphertext substitution. Kept controlled, metered `v1:` fallback reads (`driftheal_secret_v1_fallback_total`) and added standalone `pnpm run db:encrypt-payloads -- --migrate-secrets-v2` migration with summary counts and non-destructive failure handling.
+- Re-encrypted TOTP secrets from `totp_pending` to `totp_active` context on `POST /api/auth/mfa/totp/enable` while preserving atomic `totp_pending_secret_encrypted` TOCTOU protection.
+- Added pre-auth IP rate limiting (`WEBHOOK_PRE_AUTH_RATE_LIMIT_MAX`, default 300/min) on `POST /w/:endpointId` before endpoint lookup so unknown endpoint IDs cannot bypass rate limiting or amplify database reads.
+- Bounded Ajv drift validation CPU/memory by running fast-fail (`allErrors: false`) validation first and enforcing a payload node budget before invoking `allErrors: true` diagnostics.
+
+### Fixed
+
+- Changed `updateEvent` in both `PostgresStore` and `MemoryStore` to return explicit `'updated' | 'fenced' | 'not_found'` outcomes. Updated every worker, batch-error release, and replay-release update site to check the result, record `driftheal_fenced_events_total` (bounded low-cardinality labels), emit structured fence-loss warnings, and avoid claiming stale transitions.
+- Reduced unnecessary database writes on `findSession` and `findApiToken` using atomic CTE 60-second write thresholds; switched `TunnelHub` heartbeat checks to read-only token validation (`{ touchLastUsed: false }`) so heartbeats no longer pollute `last_used_at`.
+- Added shared store parity test suite (`src/store/parity-suite.ts`) covering both `MemoryStore` and `PostgresStore`, aligned `findPendingRuleByFingerprint` / `findRejectedRuleByFingerprint` ordering to `version DESC`, aligned `purgeExpiredEvents` / `purgeExpiredEventsForOwner` scoping and `content_type`/`totp_last_counter` erasure cleanup, and added PostgreSQL CHECK constraint and `EXPLAIN`-verified index tests.
+- Added filtered, paginated `listAuditLogs(filter?)` support (single-owner model; no ad-hoc admin HTTP role) and documented read-only parameterized SQL operator runbook queries.
+- Added `db/017_rule_backfill_index.sql` partial index (`webhook_events_drift_backfill_idx`) for `requeueDriftedEventsForRule` on `drift_detected` rows and dropped redundant `webhook_events_queue_idx` after `EXPLAIN (ANALYZE, BUFFERS)` verification against PostgreSQL 18.7.
+- Extracted `BatchReplayControls` and `AccountErasurePanel` web components with controller double-submit/error/cancel regression tests (`src/web/critical-flows.test.ts`).
+- Lowered maintenance mode default `Retry-After` from `3600` to `300` seconds and made it configurable via `MAINTENANCE_RETRY_AFTER_SEC`.
+- Added `driftheal_payload_decrypt_failures_total` and `driftheal_retention_purged_total` metrics; updated `docs/architecture.md`, `docs/security/security-controls.md`, and bumped versions to `0.7.4` with automatic Vite service-worker shell cache hashing.
+
+### Added
+
+- Added `docs/operations.md` (maintenance mode, per-process scaling limits, DLQ inspection/replay, post-deploy health checklist, read-path decryption note, operator audit log SQL runbook, and known limitations).
+- Added `docs/security/key-rotation.md` with separate verified runbooks for Secret v2 AAD migration, master key rotation, and `015`–`017` migration/restore interactions.
+- Added `.nvmrc` (`26`) and tag-based `.github/workflows/release.yml` (version/CHANGELOG parity check, full CI/Postgres verification, versioned GHCR image push without `latest`, provenance-capable guarded npm CLI publish, and draft GitHub Release creation titled `DriftHeal Proxy v<version>`).
+- Added explicit `pg_isready` verification step to `.github/workflows/ci.yml`.
+
 ## [0.7.3] - 2027-01-02
 
 ### Security

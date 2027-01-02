@@ -160,6 +160,15 @@ describe('CLI WSS tunnel', () => {
     await once(client, 'open')
     await readyMessage
 
+    const seenOptions: Array<{ touchLastUsed?: boolean } | undefined> = []
+    const origFind = store.findApiToken.bind(store)
+    store.findApiToken = async (hash, nowIso, options) => {
+      seenOptions.push(options)
+      return origFind(hash, nowIso, options)
+    }
+    await (hub as unknown as { heartbeat(): Promise<void> }).heartbeat()
+    assert.deepEqual(seenOptions, [{ touchLastUsed: false }])
+
     store.findApiToken = async () => { throw new Error('temporary_database_error') }
     await assert.doesNotReject(() => (hub as unknown as { heartbeat(): Promise<void> }).heartbeat())
     assert.equal(client.readyState, WebSocket.OPEN)

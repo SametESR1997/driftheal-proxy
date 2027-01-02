@@ -361,7 +361,7 @@
   "ui.please_accept_legal_documents": "Bitte lies und akzeptiere die Terms of Service, Privacy Policy und Disclaimer, um ein Konto zu erstellen.",
   "ui.back": "Zurück",
   "ui.view_source_on_github": "Quelle auf GitHub ansehen",
-  "ui.0_7_3": "0.7.3",
+  "ui.0_7_4": "0.7.4",
   "ui.session_revoked": "Sitzung abgemeldet.",
   "ui.turnstile_load_failed": "Die Sicherheitsprüfung konnte nicht geladen werden.",
   "ui.retry_verification": "Prüfung erneut versuchen"

@@ -188,4 +188,19 @@ describe('safe JSONata runner', () => {
     assert.equal(refCheck.ok, false)
     if (!refCheck.ok) assert.equal(refCheck.reason, 'schema_too_many_refs')
   })
+
+  it('bounds Ajv validation work on oversized invalid payloads before allErrors expansion', () => {
+    const strictSchema = {
+      type: 'object',
+      additionalProperties: false,
+      properties: { id: { type: 'string' } },
+      required: ['id'],
+    }
+    const hugePayload: Record<string, number> = {}
+    for (let i = 0; i < 1500; i += 1) hugePayload[`k_${i}`] = i
+    const outcome = validateAgainstGoldenSchema(strictSchema, hugePayload)
+    assert.equal(outcome.valid, false)
+    assert.ok(outcome.errors.length <= 2)
+    assert.ok(outcome.errors.some((err) => err.expected === 'bounded_validation'))
+  })
 })

@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "DriftHeal Proxy API",
-    "version": "0.7.3",
+    "version": "0.7.4",
     "description": "HTTP API for DriftHeal Proxy webhook ingestion, schema drift review, healing rules, durable delivery, replay, account security, scoped API tokens, and privacy controls. Note: WebSocket tunnel upgrades are served at wss://<host>/api/tunnels/{endpointId} using an API token with the tunnels:open scope."
   },
   "servers": [

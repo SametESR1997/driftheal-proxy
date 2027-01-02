@@ -621,7 +621,14 @@ describe('Hono app integration', () => {
     assert.equal(updateDestinationSettings.status, 200)
     const updatedEndpoint = await store.findEndpointById(endpointId)
     assert.equal(updatedEndpoint?.retentionDays, 90)
-    assert.equal(decryptSecret(String(updatedEndpoint?.targetSecretEncrypted), masterKey), 'rotated-downstream-secret')
+    assert.equal(
+      decryptSecret(
+        String(updatedEndpoint?.targetSecretEncrypted),
+        masterKey,
+        { scope: 'endpoint', id: endpointId, ownerId: updatedEndpoint!.ownerId, purpose: 'target_secret' },
+      ),
+      'rotated-downstream-secret',
+    )
     const invalidRetention = await app.request(`/api/endpoints/${endpointId}`, {
       method: 'PATCH', headers: { cookie: cookieA, 'content-type': 'application/json' },
       body: JSON.stringify({ retentionDays: 366 }),
@@ -971,7 +978,7 @@ describe('Hono app integration', () => {
       },
     })
     const publicConfig = await app.request('/api/config')
-    assert.equal((await publicConfig.json() as { appVersion: string }).appVersion, '0.7.3')
+    assert.equal((await publicConfig.json() as { appVersion: string }).appVersion, '0.7.4')
     const unauthenticatedToggle = await app.request('/api/settings/fail-open', {
       method: 'PATCH',
       headers: { 'content-type': 'application/json' },
@@ -1184,7 +1191,9 @@ describe('Hono app integration', () => {
     const store = new MemoryStore()
     const masterKey = generateMasterKey()
     const owner = await store.createUser({ email: 'hook-limit@example.com', name: 'Hook Limit', passwordHash: 'a:b' })
+    const endpointId = 'ep-hook-limit'
     const endpoint = await store.createEndpoint({
+      id: endpointId,
       ownerId: owner.id,
       name: 'Rate limited endpoint',
       provider: 'custom',
@@ -1193,6 +1202,7 @@ describe('Hono app integration', () => {
       authConfigEncrypted: encryptSecret(
         JSON.stringify({ type: 'shared_secret', headerName: 'x-webhook-secret', secret: 'valid-secret' }),
         masterKey,
+        { scope: 'endpoint', id: endpointId, ownerId: owner.id, purpose: 'auth_config' },
       ),
       targetSecretEncrypted: null,
       mode: 'safe',
@@ -1340,7 +1350,9 @@ describe('Hono app integration', () => {
 
     // Endpoint encrypted with oldKey still accepts webhooks and delivers targetSecret after master key rotation.
     const user = await store.createUser({ email: 'rot@example.com', name: 'Rot', passwordHash: 'a:b' })
+    const epId = 'ep-rotated-1'
     const ep = await store.createEndpoint({
+      id: epId,
       ownerId: user.id,
       name: 'Rotated EP',
       provider: 'custom',
@@ -1349,8 +1361,13 @@ describe('Hono app integration', () => {
       authConfigEncrypted: encryptSecret(
         JSON.stringify({ type: 'shared_secret', headerName: 'x-webhook-secret', secret: 'src-old' }),
         oldKey,
+        { scope: 'endpoint', id: epId, ownerId: user.id, purpose: 'auth_config' },
       ),
-      targetSecretEncrypted: encryptSecret('dst-old', oldKey),
+      targetSecretEncrypted: encryptSecret(
+        'dst-old',
+        oldKey,
+        { scope: 'endpoint', id: epId, ownerId: user.id, purpose: 'target_secret' },
+      ),
       mode: 'safe',
       goldenSchema: null,
       retentionDays: 30,
@@ -1419,7 +1436,9 @@ describe('Hono app integration', () => {
     const store = new MemoryStore()
     const masterKey = generateMasterKey()
     const owner = await store.createUser({ email: 'direct-rl@example.com', name: 'Direct RL', passwordHash: 'a:b' })
+    const epId = 'ep-direct-rl'
     const ep = await store.createEndpoint({
+      id: epId,
       ownerId: owner.id,
       name: 'Direct RL EP',
       provider: 'custom',
@@ -1428,6 +1447,7 @@ describe('Hono app integration', () => {
       authConfigEncrypted: encryptSecret(
         JSON.stringify({ type: 'shared_secret', headerName: 'x-webhook-secret', secret: 'good' }),
         masterKey,
+        { scope: 'endpoint', id: epId, ownerId: owner.id, purpose: 'auth_config' },
       ),
       targetSecretEncrypted: null,
       mode: 'safe',
@@ -1639,5 +1659,32 @@ describe('Hono app integration', () => {
     })
     assert.equal(erasedReplay.status, 409)
     assert.equal(((await erasedReplay.json()) as { error: string }).error, 'erased')
+  })
+
+  it('rate limits unknown /w/:endpointId requests before looking up the endpoint', async () => {
+    const store = new MemoryStore()
+    let lookups = 0
+    const origFind = store.findEndpointById.bind(store)
+    store.findEndpointById = async (id) => {
+      lookups += 1
+      return origFind(id)
+    }
+    const app = createApp({
+      store,
+      masterKey: generateMasterKey(),
+      trustProxy: true,
+      webhookPreAuthRateLimitMax: 2,
+    })
+    const send = () => app.request('/w/00000000-0000-4000-8000-000000000999', {
+      method: 'POST',
+      headers: { 'x-forwarded-for': '198.51.100.77', 'content-type': 'application/json' },
+      body: '{}',
+    })
+    assert.equal((await send()).status, 404)
+    assert.equal((await send()).status, 404)
+    const blocked = await send()
+    assert.equal(blocked.status, 429)
+    assert.ok(blocked.headers.get('retry-after'))
+    assert.equal(lookups, 2)
   })
 })

@@ -1,4 +1,4 @@
-import { createHmac, randomBytes, randomInt } from 'node:crypto'
+import { createHmac, randomBytes, randomInt, randomUUID } from 'node:crypto'
 import { Hono, type Context } from 'hono'
 import { bodyLimit } from 'hono/body-limit'
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie'
@@ -31,8 +31,8 @@ import {
   GITHUB_REPO_URL,
   MAINTENANCE_HTML,
   MAINTENANCE_MESSAGE,
-  MAINTENANCE_RETRY_AFTER_SEC,
   isJsonMaintenancePath,
+  parseMaintenanceRetryAfterSec,
 } from './maintenance.ts'
 import { defaultLogger, sanitizeErrorCode } from './observability/logger.ts'
 import { defaultMetrics } from './observability/metrics.ts'
@@ -154,7 +154,12 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
     if (!user.totpEnabledAtIso || !user.totpSecretEncrypted) return false
     if (/^\d{6}$/.test(value)) {
       try {
-        const secret = decryptSecretWithKeyRing(user.totpSecretEncrypted, masterKey, previousMasterKeys)
+        const secret = decryptSecretWithKeyRing(
+          user.totpSecretEncrypted,
+          masterKey,
+          { scope: 'user', id: user.id, ownerId: user.id, purpose: 'totp_active' },
+          previousMasterKeys,
+        )
         const counter = matchTotpCounter(secret, value, nowMs())
         return counter !== null && await store.consumeTotpCounter(user.id, counter, new Date(nowMs()).toISOString())
       } catch {
@@ -222,6 +227,11 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
   const authenticatedWebhookRateLimit = createRateLimiter({
     windowMs: 60_000,
     maxRequests: config.webhookRateLimitMax ?? 120,
+    nowMs,
+  })
+  const webhookPreAuthRateLimit = createRateLimiter({
+    windowMs: 60_000,
+    maxRequests: config.webhookPreAuthRateLimitMax ?? 300,
     nowMs,
   })
   const webhookAuthFailureRateLimit = createRateLimiter({
@@ -333,10 +343,11 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
 
   app.get('/health', (c) => c.json({ status: 'ok', version: APP_VERSION }))
 
+  const maintenanceRetryAfterSec = parseMaintenanceRetryAfterSec(config.maintenanceRetryAfterSec)
   if (config.maintenanceMode) {
     app.all('*', (c) => {
       c.header('Cache-Control', 'no-store')
-      c.header('Retry-After', String(MAINTENANCE_RETRY_AFTER_SEC))
+      c.header('Retry-After', String(maintenanceRetryAfterSec))
       const path = new URL(c.req.url).pathname
       const accept = c.req.header('accept') ?? ''
       if (isJsonMaintenancePath(path, c.req.method, accept)) {
@@ -432,6 +443,21 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
       onError: (c) => c.json({ status: 'error', reason: 'payload_too_large' }, 413),
     }),
     async (c) => {
+      const preAuthLimit = webhookPreAuthRateLimit(
+        'webhook_pre_auth',
+        clientKeyOf(c.req.raw.headers, c.env?.incoming?.socket?.remoteAddress),
+      )
+      if (!preAuthLimit.allowed) {
+        c.header('Retry-After', String(preAuthLimit.retryAfterSec))
+        logger.warn({
+          component: 'webhook',
+          operation: 'pre_auth_rate_limit',
+          requestId: c.get('requestId'),
+          outcome: 'rejected',
+          errorCode: 'rate_limited',
+        })
+        return c.json({ status: 'error', reason: 'rate_limited' }, 429)
+      }
       const endpointId = c.req.param('endpointId')
       const record = await store.findEndpointById(endpointId)
       if (!record || !record.active) {
@@ -444,7 +470,12 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
       }
       try {
         auth = JSON.parse(
-          decryptSecretWithKeyRing(record.authConfigEncrypted, masterKey, previousMasterKeys),
+          decryptSecretWithKeyRing(
+            record.authConfigEncrypted,
+            masterKey,
+            { scope: 'endpoint', id: record.id, ownerId: record.ownerId, purpose: 'auth_config' },
+            previousMasterKeys,
+          ),
         ) as EndpointAuthConfig
       } catch {
         return c.json({ status: 'error', reason: 'auth_not_configured' }, 500)
@@ -817,7 +848,12 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
       let mfaValid = false
       if (/^\d{6}$/.test(mfaCode) && user.totpSecretEncrypted) {
         try {
-          const secret = decryptSecretWithKeyRing(user.totpSecretEncrypted, masterKey, previousMasterKeys)
+          const secret = decryptSecretWithKeyRing(
+            user.totpSecretEncrypted,
+            masterKey,
+            { scope: 'user', id: user.id, ownerId: user.id, purpose: 'totp_active' },
+            previousMasterKeys,
+          )
           const counter = matchTotpCounter(secret, mfaCode, nowMs())
           mfaValid = counter !== null && await store.consumeTotpCounter(user.id, counter, new Date(nowMs()).toISOString())
         } catch {
@@ -1119,7 +1155,12 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
     }
     if (user.totpEnabledAtIso) return c.json({ error: 'mfa_already_enabled' }, 409)
     const secret = generateTotpSecret()
-    const encryptedSecret = encryptSecret(secret, masterKey)
+    const encryptedSecret = encryptSecret(secret, masterKey, {
+      scope: 'user',
+      id: user.id,
+      ownerId: user.id,
+      purpose: 'totp_pending',
+    })
     if (!await store.setPendingTotpSecret(user.id, encryptedSecret)) {
       return c.json({ error: 'mfa_setup_unavailable' }, 409)
     }
@@ -1147,7 +1188,12 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
     if (!user.totpPendingSecretEncrypted) return c.json({ error: 'mfa_setup_required' }, 409)
     let secret: string
     try {
-      secret = decryptSecretWithKeyRing(user.totpPendingSecretEncrypted, masterKey, previousMasterKeys)
+      secret = decryptSecretWithKeyRing(
+        user.totpPendingSecretEncrypted,
+        masterKey,
+        { scope: 'user', id: user.id, ownerId: user.id, purpose: 'totp_pending' },
+        previousMasterKeys,
+      )
     } catch {
       return c.json({ error: 'mfa_setup_unavailable' }, 409)
     }
@@ -1156,8 +1202,20 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
     const recoveryCodes = createRecoveryCodes()
     const hashes = recoveryCodes.map((value) => sha256Hex(`${user.id}:recovery:${normalizeRecoveryCode(value)}`))
     const enabledAtIso = new Date(nowMs()).toISOString()
+    const encryptedActiveSecret = encryptSecret(secret, masterKey, {
+      scope: 'user',
+      id: user.id,
+      ownerId: user.id,
+      purpose: 'totp_active',
+    })
     const revokedSessions = await store.enableTotp(
-      user.id, user.totpPendingSecretEncrypted, hashes, acceptedCounter, enabledAtIso, c.var.sessionTokenHash,
+      user.id,
+      encryptedActiveSecret,
+      hashes,
+      acceptedCounter,
+      enabledAtIso,
+      c.var.sessionTokenHash,
+      user.totpPendingSecretEncrypted,
     )
     if (revokedSessions === null) return c.json({ error: 'mfa_setup_unavailable' }, 409)
     await store.recordAudit({
@@ -1462,15 +1520,29 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
 
     let endpoint: EndpointRecord
     try {
+      const endpointId = randomUUID()
       endpoint = await store.createEndpoint({
+        id: endpointId,
         ownerId: c.var.userId,
         name,
         provider,
         targetKind,
         targetUrl,
         authType: auth.type,
-        authConfigEncrypted: encryptSecret(JSON.stringify(auth), masterKey),
-        targetSecretEncrypted: targetSecret ? encryptSecret(targetSecret, masterKey) : null,
+        authConfigEncrypted: encryptSecret(JSON.stringify(auth), masterKey, {
+          scope: 'endpoint',
+          id: endpointId,
+          ownerId: c.var.userId,
+          purpose: 'auth_config',
+        }),
+        targetSecretEncrypted: targetSecret
+          ? encryptSecret(targetSecret, masterKey, {
+              scope: 'endpoint',
+              id: endpointId,
+              ownerId: c.var.userId,
+              purpose: 'target_secret',
+            })
+          : null,
         mode,
         goldenSchema,
         maskPaths,
@@ -1526,7 +1598,12 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
         return c.json({ error: 'invalid_target_secret' }, 400)
       }
       patch.targetSecretEncrypted = typeof body.targetSecret === 'string' && body.targetSecret
-        ? encryptSecret(body.targetSecret, masterKey)
+        ? encryptSecret(body.targetSecret, masterKey, {
+            scope: 'endpoint',
+            id: c.req.param('id'),
+            ownerId: c.var.userId,
+            purpose: 'target_secret',
+          })
         : null
     }
     if (body.retentionDays !== undefined) {
@@ -1573,7 +1650,12 @@ export function createApp(config: AppConfig): Hono<AppEnv> {
         return c.json({ error: 'invalid_auth' }, 400)
       }
       patch.authType = auth.type
-      patch.authConfigEncrypted = encryptSecret(JSON.stringify(auth), masterKey)
+      patch.authConfigEncrypted = encryptSecret(JSON.stringify(auth), masterKey, {
+        scope: 'endpoint',
+        id: existingEndpoint.id,
+        ownerId: existingEndpoint.ownerId,
+        purpose: 'auth_config',
+      })
     }
 
     const updated = await store.updateEndpoint(c.req.param('id'), c.var.userId, patch)

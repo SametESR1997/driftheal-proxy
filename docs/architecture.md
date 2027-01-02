@@ -1,6 +1,6 @@
 # Architecture and Security Boundaries
 
-This document describes the code in v0.7.3. It does not describe roadmap items as implemented features. Future workspace, role, backup/restore, and config-as-code work remains outside this release.
+This document describes the code in v0.7.4. It does not describe roadmap items as implemented features. Future workspace, role, backup/restore, and config-as-code work remains outside this release.
 
 ## System overview
 
@@ -75,8 +75,10 @@ Migrations are ordered and idempotent. Docker runs them before starting the API;
 | `013_revoked_healing_rules.sql` | Allows the owner to revoke an approved healing rule |
 | `014_legal_acceptance.sql` | Records `legal_accepted_at` and `legal_version` on user accounts (cleared on erasure) |
 | `015_tighten_constraints.sql` | Aligns `max_body_bytes` (1024..1048576) and removes unused `valid`/`healed` event statuses |
+| `016_indexes_and_retention.sql` | DLQ/expiry/erased/reset/audit indexes and drops redundant `webhook_events_due_idx` |
+| `017_rule_backfill_index.sql` | Partial index supporting `requeueDriftedEventsForRule` on `drift_detected` rows; drops redundant `webhook_events_queue_idx` |
 
-The application data model is currently single-owner per account. The workspace, membership, role, environment, and config-as-code model is a v1.0 roadmap item and is not part of v0.7.3.
+The application data model is currently single-owner per account. The workspace, membership, role, environment, and config-as-code model is a v1.0 roadmap item and is not part of v0.7.4.
 
 ## Resource and failure model
 
@@ -90,7 +92,7 @@ The application data model is currently single-owner per account. The workspace,
 
 - Provider signatures are checked before JSON parsing. Incoming provider credentials are never forwarded.
 - SSRF filtering and DNS pinning apply to outbound webhook delivery. Redirects are disabled.
-- Payload, endpoint-secret, and TOTP-seed encryption uses AES-256-GCM; the rotation command re-encrypts all three with the active key and verify-only checks every stored encrypted field before the previous key can be removed.
+- Payload, endpoint-secret, and TOTP-seed encryption uses AES-256-GCM with versioned `v2:` envelopes and context-bound AAD (`endpoint:<id>|owner:<ownerId>|auth_config|target_secret` and `user:<id>|owner:<ownerId>|totp_active|totp_pending`); the CLI supports independent `--migrate-secrets-v2`, `--rotate`, and `--verify-only` checks.
 - Event views, logs, Telegram messages, and optional AI prompts use masked data. Raw payloads and credentials are not intentionally logged.
 - Static serving is limited to files beneath the built public root and to an extension allowlist. Missing asset paths, hidden paths, and API/webhook/tunnel paths never return the PWA index.
 - Production browser security headers, CSP reporting, same-origin response policy, and no-store API responses are covered by `src/app.test.ts` and `src/web/static.test.ts`.
@@ -110,4 +112,4 @@ pnpm run build:web
 pnpm run build:cli
 ```
 
-See [README](../README.md) for setup and configuration, [Provider Guide](providers-guide.md) for provider walkthroughs, and the [ASVS matrix](security/asvs-5.0.0-matrix.md) for requirement-level evidence and limitations.
+See [README](../README.md) for setup and configuration, [Operations Runbook](operations.md) for day-two operation, [Key Rotation](security/key-rotation.md) for secret migration and rotation, [Provider Guide](providers-guide.md) for provider walkthroughs, and the [ASVS matrix](security/asvs-5.0.0-matrix.md) for requirement-level evidence and limitations.

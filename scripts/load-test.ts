@@ -10,7 +10,7 @@
  *   DATABASE_URL=postgresql://... node scripts/load-test.ts --smoke
  */
 import { performance } from 'node:perf_hooks'
-import { createHash, createHmac, generateKeyPairSync, sign, type KeyObject } from 'node:crypto'
+import { createHash, createHmac, generateKeyPairSync, randomUUID, sign, type KeyObject } from 'node:crypto'
 import pg from 'pg'
 import { createApp } from '../src/app.ts'
 import { createPayloadKeyRing } from '../src/crypto/payload.ts'
@@ -97,7 +97,9 @@ async function main() {
     })
     createdUserId = user.id
     const secret = 'load-test-webhook-secret'
+    const endpointId = randomUUID()
     const endpoint = await store.createEndpoint({
+      id: endpointId,
       ownerId: user.id,
       name: 'Load EP',
       provider: 'custom',
@@ -106,6 +108,7 @@ async function main() {
       authConfigEncrypted: encryptSecret(
         JSON.stringify({ type: 'shared_secret', headerName: 'x-webhook-secret', secret }),
         masterKey,
+        { scope: 'endpoint', id: endpointId, ownerId: user.id, purpose: 'auth_config' },
       ),
       targetSecretEncrypted: null,
       mode: 'safe',
@@ -205,7 +208,9 @@ async function main() {
         const publicDer = pair.publicKey.export({ format: 'der', type: 'spki' })
         currentKey = `whpk_${Buffer.from(publicDer).subarray(-32).toString('base64')}`
       }
+      const stdDbId = randomUUID()
       const standardEndpoint = await store.createEndpoint({
+        id: stdDbId,
         ownerId: user.id,
         name: `Standard ${algorithm.toUpperCase()} load test`,
         provider: 'standard_webhooks',
@@ -214,7 +219,7 @@ async function main() {
         authConfigEncrypted: encryptSecret(JSON.stringify({
           type: 'standard_webhooks', algorithm, currentKey,
           ...(algorithm === 'v2a' ? { endpointId: standardEndpointId } : {}),
-        }), masterKey),
+        }), masterKey, { scope: 'endpoint', id: stdDbId, ownerId: user.id, purpose: 'auth_config' }),
         targetSecretEncrypted: null,
         mode: 'safe',
         goldenSchema: null,

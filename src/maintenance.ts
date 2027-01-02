@@ -3,7 +3,15 @@ export const GITHUB_REPO_URL = 'https://github.com/SametESR1997/driftheal-proxy'
 export const MAINTENANCE_MESSAGE =
   'DriftHeal Proxy is temporarily unavailable while we perform critical maintenance and reliability improvements. Please try again later.'
 
-export const MAINTENANCE_RETRY_AFTER_SEC = 3600
+export const MAINTENANCE_RETRY_AFTER_SEC = 300
+
+export function parseMaintenanceRetryAfterSec(raw?: string | number): number {
+  const value = typeof raw === 'number' ? raw : raw ? Number(raw.trim()) : NaN
+  if (!Number.isInteger(value) || value < 30 || value > 86_400) {
+    return MAINTENANCE_RETRY_AFTER_SEC
+  }
+  return value
+}
 
 export const MAINTENANCE_HTML = `<!doctype html>
 <html lang="en">

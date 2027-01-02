@@ -21,8 +21,13 @@ export const MAX_SCHEMA_BYTES = 64 * 1024
 export const MAX_SCHEMA_DEPTH = 32
 export const MAX_SCHEMA_REFS = 32
 export const MAX_DRIFT_ERRORS = 50
+export const MAX_DIAGNOSTIC_PAYLOAD_NODES = 1000
 const MAX_SCHEMA_CACHE_SIZE = 200
-const compiledSchemaCache = new Map<string, ValidateFunction>()
+interface CompiledSchemaPair {
+  fast: ValidateFunction
+  detailed: ValidateFunction
+}
+const compiledSchemaCache = new Map<string, CompiledSchemaPair>()
 
 const SCHEMA_MAP_KEYWORDS = ['properties', '$defs', 'definitions', 'dependentSchemas'] as const
 const SCHEMA_SINGLE_KEYWORDS = [
@@ -165,7 +170,7 @@ export function validateJsonSchemaInput(
   return { ok: true, key: createHash('sha256').update(serialized).digest('hex') }
 }
 
-function getCompiledValidator(schema: JsonSchema): ValidateFunction {
+function getCompiledValidator(schema: JsonSchema): CompiledSchemaPair {
   const checked = validateJsonSchemaInput(schema)
   if (!checked.ok) {
     throw new Error(checked.reason)
@@ -178,22 +183,47 @@ function getCompiledValidator(schema: JsonSchema): ValidateFunction {
     compiledSchemaCache.set(key, cached)
     return cached
   }
-  // Use a fresh Ajv instance per cache miss so DB-deserialized objects never leak memory
+  // Use fresh Ajv instances per cache miss so DB-deserialized objects never leak memory
   // and repeated schemas declaring the same $id never collide.
-  const compiler = new Ajv2020({
+  const fastCompiler = new Ajv2020({
+    allErrors: false,
+    strict: false,
+    validateFormats: false,
+  })
+  const detailedCompiler = new Ajv2020({
     allErrors: true,
     strict: false,
     validateFormats: false,
   })
-  const validate = compiler.compile(schema)
+  const pair: CompiledSchemaPair = {
+    fast: fastCompiler.compile(schema),
+    detailed: detailedCompiler.compile(schema),
+  }
   if (compiledSchemaCache.size >= MAX_SCHEMA_CACHE_SIZE) {
     const oldestKey = compiledSchemaCache.keys().next().value
     if (oldestKey !== undefined) {
       compiledSchemaCache.delete(oldestKey)
     }
   }
-  compiledSchemaCache.set(key, validate)
-  return validate
+  compiledSchemaCache.set(key, pair)
+  return pair
+}
+
+function exceedsNodeBudget(value: unknown, maxNodes: number): boolean {
+  let visited = 0
+  const stack: unknown[] = [value]
+  while (stack.length > 0) {
+    const current = stack.pop()
+    visited += 1
+    if (visited > maxNodes) return true
+    if (!current || typeof current !== 'object') continue
+    if (Array.isArray(current)) {
+      for (const item of current) stack.push(item)
+    } else {
+      for (const child of Object.values(current as Record<string, unknown>)) stack.push(child)
+    }
+  }
+  return false
 }
 
 export function __getCompiledSchemaCacheSizeForTest(): number {
@@ -430,12 +460,28 @@ export function validateAgainstGoldenSchema(
   payload: unknown,
 ): ValidationOutcome {
   const fingerprint = schemaFingerprint(payload, schema)
-  const validate = getCompiledValidator(schema)
-  const valid = Boolean(validate(payload))
+  const validators = getCompiledValidator(schema)
+  // Run fast-fail validation first so valid payloads and huge invalid payloads
+  // never incur unbounded Ajv allErrors allocation/CPU cost.
+  if (validators.fast(payload)) {
+    return { valid: true, fingerprint, errors: [] }
+  }
+  if (exceedsNodeBudget(payload, MAX_DIAGNOSTIC_PAYLOAD_NODES)) {
+    const first = mapAjvErrors(validators.fast.errors)
+    return {
+      valid: false,
+      fingerprint,
+      errors: [
+        ...first,
+        { path: '/', kind: 'schema_error', expected: 'bounded_validation' },
+      ],
+    }
+  }
+  validators.detailed(payload)
   return {
-    valid,
+    valid: false,
     fingerprint,
-    errors: valid ? [] : mapAjvErrors(validate.errors),
+    errors: mapAjvErrors(validators.detailed.errors),
   }
 }
 

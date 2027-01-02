@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto'
 import { safeEqual } from '../webhook/auth.ts'
 import type { NewWebhookEvent } from '../webhook/ingest.ts'
-import { MAX_ACTIVE_SESSIONS_PER_USER, MAX_ENDPOINTS_PER_OWNER } from './types.ts'
+import { LAST_SEEN_UPDATE_INTERVAL_MS, MAX_ACTIVE_SESSIONS_PER_USER, MAX_ENDPOINTS_PER_OWNER } from './types.ts'
 import type {
+  AuditLogFilter,
   AuditLogRecord,
   ClaimEventResult,
   CreateEndpointInput,
@@ -14,6 +15,7 @@ import type {
   HealingRuleRecord,
   PasswordResetCodeRecord,
   SessionRecord,
+  UpdateEventResult,
   UserRecord,
   WebhookEventRecord,
   ApiTokenRecord,
@@ -136,13 +138,18 @@ export class MemoryStore implements DriftHealStore {
   async findSession(tokenHash: string, nowIso: string): Promise<SessionRecord | null> {
     const session = this.sessions.get(tokenHash)
     if (!session) return null
-    if (session.expiresAtIso <= nowIso || Date.parse(session.lastSeenAtIso) <= Date.parse(nowIso) - 60 * 60_000) {
+    const nowMs = Date.parse(nowIso)
+    const lastSeenMs = Date.parse(session.lastSeenAtIso)
+    if (session.expiresAtIso <= nowIso || lastSeenMs <= nowMs - 60 * 60_000) {
       this.sessions.delete(tokenHash)
       return null
     }
-    const updated = { ...session, lastSeenAtIso: nowIso }
-    this.sessions.set(tokenHash, updated)
-    return updated
+    if (lastSeenMs <= nowMs - LAST_SEEN_UPDATE_INTERVAL_MS) {
+      const updated = { ...session, lastSeenAtIso: nowIso }
+      this.sessions.set(tokenHash, updated)
+      return updated
+    }
+    return session
   }
 
   async deleteSession(tokenHash: string): Promise<void> {
@@ -193,9 +200,26 @@ export class MemoryStore implements DriftHealStore {
     return true
   }
 
-  async enableTotp(userId: string, encryptedSecret: string, recoveryCodeHashes: string[], lastCounter: number, nowIso: string, exceptTokenHash: string): Promise<number | null> {
+  async enableTotp(
+    userId: string,
+    encryptedSecret: string,
+    recoveryCodeHashes: string[],
+    lastCounter: number,
+    nowIso: string,
+    exceptTokenHash: string,
+    expectedPendingSecretEncrypted?: string,
+  ): Promise<number | null> {
     const user = this.users.get(userId)
-    if (!user || user.erasedAtIso || !user.totpPendingSecretEncrypted || user.totpEnabledAtIso) return null
+    const expectedPending = expectedPendingSecretEncrypted ?? encryptedSecret
+    if (
+      !user ||
+      user.erasedAtIso ||
+      !user.totpPendingSecretEncrypted ||
+      user.totpEnabledAtIso ||
+      user.totpPendingSecretEncrypted !== expectedPending
+    ) {
+      return null
+    }
     this.users.set(userId, {
       ...user, totpSecretEncrypted: encryptedSecret, totpPendingSecretEncrypted: null,
       totpEnabledAtIso: nowIso, totpLastCounter: lastCounter,
@@ -242,12 +266,22 @@ export class MemoryStore implements DriftHealStore {
     return record
   }
 
-  async findApiToken(tokenHash: string, nowIso: string): Promise<ApiTokenRecord | null> {
+  async findApiToken(
+    tokenHash: string,
+    nowIso: string,
+    options?: { touchLastUsed?: boolean },
+  ): Promise<ApiTokenRecord | null> {
     const record = [...this.apiTokens.values()].find((candidate) => candidate.tokenHash === tokenHash)
     if (!record || record.revokedAtIso || record.expiresAtIso <= nowIso) return null
-    const updated = { ...record, lastUsedAtIso: nowIso }
-    this.apiTokens.set(record.id, updated)
-    return updated
+    if (options?.touchLastUsed === false) return record
+    const nowMs = Date.parse(nowIso)
+    const lastUsedMs = record.lastUsedAtIso ? Date.parse(record.lastUsedAtIso) : -Infinity
+    if (lastUsedMs <= nowMs - LAST_SEEN_UPDATE_INTERVAL_MS) {
+      const updated = { ...record, lastUsedAtIso: nowIso }
+      this.apiTokens.set(record.id, updated)
+      return updated
+    }
+    return record
   }
 
   async listApiTokensByOwner(ownerId: string): Promise<Array<Omit<ApiTokenRecord, 'tokenHash'>>> {
@@ -341,8 +375,8 @@ export class MemoryStore implements DriftHealStore {
     if (ownedCount >= MAX_ENDPOINTS_PER_OWNER) throw new Error('endpoint_limit_reached')
     const now = new Date().toISOString()
     const record: EndpointRecord = {
-      id: randomUUID(),
       ...input,
+      id: input.id ?? randomUUID(),
       targetKind: input.targetKind ?? 'http',
       maskPaths: input.maskPaths ? [...input.maskPaths] : [],
       driftPolicy: input.driftPolicy ?? 'hold',
@@ -698,18 +732,19 @@ export class MemoryStore implements DriftHealStore {
     return recovered
   }
 
-  async updateEvent(eventId: string, patch: Parameters<DriftHealStore['updateEvent']>[1]): Promise<void> {
+  async updateEvent(eventId: string, patch: Parameters<DriftHealStore['updateEvent']>[1]): Promise<UpdateEventResult> {
     const existing = this.events.get(eventId)
-    if (!existing) return
-    if (patch.expectedLeaseGeneration !== undefined && existing.leaseGeneration !== patch.expectedLeaseGeneration) return
-    if (patch.expectedLeaseOwner !== undefined && existing.leaseOwner !== patch.expectedLeaseOwner) return
+    if (!existing) return 'not_found'
+    if (patch.expectedLeaseGeneration !== undefined && existing.leaseGeneration !== patch.expectedLeaseGeneration) return 'fenced'
+    if (patch.expectedLeaseOwner !== undefined && existing.leaseOwner !== patch.expectedLeaseOwner) return 'fenced'
     if (patch.expectedLeaseAtIso !== undefined &&
-        (!existing.leaseExpiresAtIso || existing.leaseExpiresAtIso <= patch.expectedLeaseAtIso)) return
+        (!existing.leaseExpiresAtIso || existing.leaseExpiresAtIso <= patch.expectedLeaseAtIso)) return 'fenced'
     const safePatch = { ...patch }
     delete safePatch.expectedLeaseGeneration
     delete safePatch.expectedLeaseOwner
     delete safePatch.expectedLeaseAtIso
     this.events.set(eventId, { ...existing, ...safePatch })
+    return 'updated'
   }
 
   async recordDeliveryAttempt(input: Parameters<DriftHealStore['recordDeliveryAttempt']>[0]): Promise<DeliveryAttemptRecord | null> {
@@ -778,12 +813,14 @@ export class MemoryStore implements DriftHealStore {
     schemaFingerprint: string,
   ): Promise<HealingRuleRecord | null> {
     return (
-      Array.from(this.rules.values()).find(
-        (r) =>
-          r.endpointId === endpointId &&
-          r.schemaFingerprint === schemaFingerprint &&
-          r.status === 'proposed',
-      ) ?? null
+      Array.from(this.rules.values())
+        .filter(
+          (r) =>
+            r.endpointId === endpointId &&
+            r.schemaFingerprint === schemaFingerprint &&
+            r.status === 'proposed',
+        )
+        .sort((a, b) => b.version - a.version)[0] ?? null
     )
   }
 
@@ -792,10 +829,14 @@ export class MemoryStore implements DriftHealStore {
     schemaFingerprint: string,
   ): Promise<HealingRuleRecord | null> {
     return (
-      Array.from(this.rules.values()).find(
-        (r) => r.endpointId === endpointId &&
-          r.schemaFingerprint === schemaFingerprint && r.status === 'rejected',
-      ) ?? null
+      Array.from(this.rules.values())
+        .filter(
+          (r) =>
+            r.endpointId === endpointId &&
+            r.schemaFingerprint === schemaFingerprint &&
+            r.status === 'rejected',
+        )
+        .sort((a, b) => b.version - a.version)[0] ?? null
     )
   }
 
@@ -866,8 +907,16 @@ export class MemoryStore implements DriftHealStore {
     })
   }
 
-  async listAuditLogs(): Promise<AuditLogRecord[]> {
-    return [...this.audits]
+  async listAuditLogs(filter?: AuditLogFilter): Promise<AuditLogRecord[]> {
+    const limit = Math.min(Math.max(filter?.limit ?? 200, 1), 500)
+    const offset = Math.max(filter?.offset ?? 0, 0)
+    return this.audits
+      .filter((entry) => !filter?.userRef || entry.userRef === filter.userRef)
+      .filter((entry) => !filter?.action || entry.action === filter.action)
+      .filter((entry) => !filter?.from || entry.createdAtIso >= filter.from)
+      .filter((entry) => !filter?.to || entry.createdAtIso <= filter.to)
+      .sort((a, b) => b.createdAtIso.localeCompare(a.createdAtIso) || b.id.localeCompare(a.id))
+      .slice(offset, offset + limit)
   }
 
   async purgeExpiredEvents(nowIso: string): Promise<number> {
@@ -878,6 +927,7 @@ export class MemoryStore implements DriftHealStore {
           ...ev,
           rawBody: new Uint8Array(),
           idempotencyKey: null,
+          contentType: null,
           transformedBody: null,
           safeHeaders: {},
           driftSummary: null,
@@ -891,6 +941,22 @@ export class MemoryStore implements DriftHealStore {
         erased += 1
       }
     }
+    const graceCutoff = Date.parse(nowIso) - 30 * 86_400_000
+    for (const [id, ev] of this.events.entries()) {
+      if (ev.status === 'erased' && ev.erasedAtIso && Date.parse(ev.erasedAtIso) <= graceCutoff) {
+        this.events.delete(id)
+        this.attempts.delete(id)
+      }
+    }
+    for (const [codeId, code] of this.resetCodes.entries()) {
+      if (code.expiresAtIso <= nowIso) this.resetCodes.delete(codeId)
+    }
+    const auditCutoff = Date.parse(nowIso) - 365 * 86_400_000
+    for (let i = this.audits.length - 1; i >= 0; i -= 1) {
+      if (Date.parse(this.audits[i].createdAtIso) <= auditCutoff) {
+        this.audits.splice(i, 1)
+      }
+    }
     return erased
   }
 
@@ -902,6 +968,7 @@ export class MemoryStore implements DriftHealStore {
         ...event,
         rawBody: new Uint8Array(),
         idempotencyKey: null,
+        contentType: null,
         transformedBody: null,
         safeHeaders: {},
         driftSummary: null,
@@ -913,22 +980,6 @@ export class MemoryStore implements DriftHealStore {
         erasedAtIso: nowIso,
       })
       erased += 1
-    }
-    for (const [codeId, code] of this.resetCodes.entries()) {
-      if (code.expiresAtIso <= nowIso) this.resetCodes.delete(codeId)
-    }
-    const graceCutoff = Date.parse(nowIso) - 30 * 86_400_000
-    for (const [id, ev] of this.events.entries()) {
-      if (ev.status === 'erased' && ev.erasedAtIso && Date.parse(ev.erasedAtIso) <= graceCutoff) {
-        this.events.delete(id)
-        this.attempts.delete(id)
-      }
-    }
-    const auditCutoff = Date.parse(nowIso) - 365 * 86_400_000
-    for (let i = this.audits.length - 1; i >= 0; i -= 1) {
-      if (Date.parse(this.audits[i].createdAtIso) <= auditCutoff) {
-        this.audits.splice(i, 1)
-      }
     }
     return erased
   }
@@ -1006,6 +1057,7 @@ export class MemoryStore implements DriftHealStore {
           ...ev,
           rawBody: new Uint8Array(),
           idempotencyKey: null,
+          contentType: null,
           transformedBody: null,
           ruleId: null,
           safeHeaders: {},

@@ -19,7 +19,9 @@ async function createEndpointAndEvent(mode: 'safe' | 'auto_heal', payload: Recor
   const store = new MemoryStore()
   const masterKey = generateMasterKey()
   const user = await store.createUser({ email: 'ah@example.com', name: 'AH', passwordHash: 'x:y' })
+  const endpointId = `ep-ah-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
   const endpoint = await store.createEndpoint({
+    id: endpointId,
     ownerId: user.id,
     name: 'Orders',
     provider: 'stripe',
@@ -28,6 +30,7 @@ async function createEndpointAndEvent(mode: 'safe' | 'auto_heal', payload: Recor
     authConfigEncrypted: encryptSecret(
       JSON.stringify({ type: 'shared_secret', headerName: 'x-webhook-secret', secret: 's' }),
       masterKey,
+      { scope: 'endpoint', id: endpointId, ownerId: user.id, purpose: 'auth_config' },
     ),
     targetSecretEncrypted: null,
     mode,

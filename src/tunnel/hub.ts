@@ -304,7 +304,7 @@ export class TunnelHub {
       }
       try {
         const [token, endpoint] = await Promise.all([
-          this.store.findApiToken(connection.tokenHash, new Date(this.nowMs()).toISOString()),
+          this.store.findApiToken(connection.tokenHash, new Date(this.nowMs()).toISOString(), { touchLastUsed: false }),
           this.store.findEndpointForOwner(connection.endpointId, connection.ownerId),
         ])
         if (!token || !token.scopes.includes('tunnels:open') || !endpoint || !endpoint.active || endpoint.targetKind !== 'cli_tunnel') {

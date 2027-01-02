@@ -361,7 +361,7 @@
   "ui.please_accept_legal_documents": "Please read and accept the Terms of Service, Privacy Policy, and Disclaimer to create an account.",
   "ui.back": "Back",
   "ui.view_source_on_github": "View source on GitHub",
-  "ui.0_7_3": "0.7.3",
+  "ui.0_7_4": "0.7.4",
   "ui.session_revoked": "Session signed out.",
   "ui.turnstile_load_failed": "Human verification failed to load.",
   "ui.retry_verification": "Retry verification"
